@@ -10,7 +10,9 @@ simulation testbench makes.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
-    'I' + input words (LE)   -> class (1 byte) + N_OUT int32 logits (LE)
+    'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
+
+n_out is the network's output count, read from meta.hex.
 """
 import argparse
 import struct
@@ -19,8 +21,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-N_OUT = 10
-
 
 def read_hex(path, limit=None):
     out = []
@@ -35,7 +35,6 @@ def read_hex(path, limit=None):
 def load_vectors(mem, n):
     """Images as UART frames plus the golden class and logits for each."""
     in_words, _, n_out = read_hex(mem / "meta.hex")
-    assert n_out == N_OUT
     words = read_hex(mem / "images.hex", n * in_words)
     classes = read_hex(mem / "golden_class.hex", n)
     logits = read_hex(mem / "golden_logits.hex", n * n_out)
@@ -62,7 +61,8 @@ def cmd_ping(args):
 def cmd_run(args):
     frames, classes, logits = load_vectors(args.mem, args.n)
     labels = read_hex(args.mem / "labels.hex", args.n)
-    reply_len = 1 + 4 * N_OUT
+    n_out = len(logits[0])
+    reply_len = 1 + 4 * n_out
     bad = correct = 0
     start = time.time()
     with open_port(args) as port:
@@ -76,7 +76,7 @@ def cmd_run(args):
                 time.sleep(0.3)        # longer than the board's receive timeout
                 port.reset_input_buffer()
                 continue
-            got = list(struct.unpack(f"<{N_OUT}i", reply[1:]))
+            got = list(struct.unpack(f"<{n_out}i", reply[1:]))
             if reply[0] != classes[i] or got != logits[i]:
                 bad += 1
                 if bad <= 10:

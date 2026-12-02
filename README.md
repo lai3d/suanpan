@@ -228,7 +228,7 @@ and uses a delay-oriented ABC script (`syn/abc.script`).
 (Gowin GW2AR-18): on power-up it loads one test image from ROM into the
 accelerator, runs the network, and shows the predicted class on the LEDs. A
 button press runs it again. Over the board's USB serial port a host can also
-send any image and get back the class and all ten logits, which allows the
+send any image and get back the class and every logit, which allows the
 same bit-exact comparison on hardware that the testbench makes in simulation.
 
 The design is built around one compiled network. The compiler writes a small
@@ -249,6 +249,7 @@ nextpnr-himbaechel, gowin_pack):
 | LUT4 (of 20,736) | 3,236 | 3,752 | 3,643 |
 | Timing (27 MHz required) | 79 MHz | 82 MHz | 85 MHz |
 | Routed netlist in gate-level simulation | pass | not run | pass |
+| On the board: images, mismatches with the golden model | 1,000, 0 | not run | 200, 0 |
 
 The residual network does not fit this board: its weights alone need more
 block RAM than the device has.
@@ -269,10 +270,17 @@ What has and has not been checked:
   (`make fpga-gatesim`), using behavioural models of the Gowin block RAM and
   multipliers written for this repo. Those models follow Yosys' own mapping
   conventions; they are not vendor models.
-- **It has not been run on a physical board.** Pin numbers come from Sipeed's
-  example repository; the button's polarity is unverified, so the wrapper
-  re-runs on any change of the button. `tools/host.py` has only been run
-  without a board.
+- **It runs on a physical Tang Nano 20K**, loaded into SRAM with
+  `make fpga-load`. `tools/host.py run` sent test images over the UART and
+  every class and every logit matched the golden model: 1,000 images of the
+  MNIST CNN (985 correct against the labels), 200 of the CIFAR-10 CNN (160
+  correct), and all 200 test inputs of `build/restest`, the small random
+  residual network, which covers the shortcut path and the third buffer on
+  hardware. A round trip takes 142 ms per MNIST image and 826 ms per CIFAR-10
+  image, almost all of it the 115200-baud UART.
+- Not checked on the board: the button (its polarity is unverified, so the
+  wrapper re-runs on any change of the button), the LEDs, and writing to
+  flash (`make fpga-flash`).
 
 UART protocol (8N1, 115200 baud by default; `BAUD=<rate> make fpga` to change):
 

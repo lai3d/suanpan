@@ -10,7 +10,7 @@ numbers to justify it.
 | Stage | What you end up with | Cost | Status in this repo |
 |---|---|---|---|
 | 1. RTL + simulation | A design in Verilog that runs inference in a simulator | Free, open tools | Done |
-| 2. FPGA | The same design running on real hardware | A development board | Bitstream builds; not yet run on a board |
+| 2. FPGA | The same design running on real hardware | A development board | Runs on a Tang Nano 20K, bit-exact against the golden model |
 | 3. ASIC tapeout | An actual chip | From thousands of dollars upward | Not started |
 
 ## Stage 1: RTL and simulation
@@ -54,7 +54,10 @@ supported by an open-source toolchain that runs on macOS and Linux.
 Status: the demo in [`fpga/tangnano20k`](../fpga/tangnano20k) synthesizes,
 places, routes and packs into a bitstream with the open flow, meeting timing
 with a wide margin. A gate-level simulation of the routed netlist gives the
-same answer as the RTL. It has **not** been run on a physical board yet.
+same answer as the RTL. On a physical board, test images sent over the UART
+give exactly the golden model's logits: 1,000 MNIST images, 200 CIFAR-10
+images and 200 inputs of a small residual network, with no mismatch. The
+residual CIFAR-10 network does not fit the board's block RAM.
 
 An FPGA is not a small ASIC. It is slower and far less power-efficient than
 the same design as a custom chip, and FPGA-specific blocks (block RAM, DSP
