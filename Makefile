@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: model sim sim-full wave lint synth test-compiler restest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -93,6 +93,17 @@ fpga-sim: $(NET)/net_params.vh
 	iverilog -g2012 -I$(NET) -o build/tb_fpga.vvp $(RTL) $(FPGA_TOP) tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
+
+# SDRAM controller with the SDRAM model, and the board bring-up test
+sdram-sim:
+	mkdir -p build
+	iverilog -g2012 -o build/tb_sdram.vvp fpga/uart.sv fpga/sdram.sv \
+	    fpga/tangnano20k/sdram_test.sv tb/sdram_model.sv tb/tb_sdram_test.sv
+	vvp -n build/tb_sdram.vvp | tee build/sdram-sim.log
+	@grep -q "RESULT: PASS" build/sdram-sim.log
+
+sdram-test:
+	fpga/tangnano20k/build_sdram_test.sh
 
 # Synthesis, place and route, bitstream -> build/fpga/top.fs
 fpga: $(NET)/net_params.vh
