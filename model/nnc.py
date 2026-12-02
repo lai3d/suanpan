@@ -19,14 +19,19 @@ A network is described by
                   tensor the layer reads (default: the previous one), `add` a
                   tensor of the output's shape that is added before the ReLU
                   (a residual shortcut), or None.
+    linear        optional, the hidden layers that have no ReLU. Their outputs
+                  are signed.
 
-Hidden conv / fc layers are followed by ReLU; the last layer is not.
+Hidden conv / fc layers are followed by ReLU unless they are linear; the last
+layer is not.
 
 Hardware arithmetic (must match rtl/nn_accel.sv exactly):
     acc  = sum(w_int8 * x_int8) + bias_int32
     hidden: y = clamp((acc * M + 2^(S-1)) >> S, 0, 127), M and S per channel
+            (a linear layer clamps to -128..127 instead)
     hidden with a shortcut x (int8 from another layer):
             y = clamp((acc * M + ((x * K) << (S - 14)) + 2^(S-1)) >> S, 0, 127)
+    Stored activations are signed int8; after a ReLU they are 0..127.
     last  : logits = acc (raw int32), class = argmax
     pool  : y = max over the window, per channel
 
@@ -50,9 +55,14 @@ class CompileError(Exception):
 
 
 # ------------------------------------------------------------------ geometry
-def geometry(input_shape, specs, links=None):
+def geometry(input_shape, specs, links=None, linear=()):
     """Resolve every layer to kernel, stride, padding and in/out shapes, and
-    to the tensors it reads (see the module docstring for `links`)."""
+    to the tensors it reads (see the module docstring for `links` and
+    `linear`)."""
+    linear = set(linear)
+    for li in linear:
+        if not 0 <= li < len(specs) - 1 or specs[li][0] == "pool":
+            raise CompileError(f"layer {li}: only a hidden conv / fc layer can be linear")
     shapes = [tuple(input_shape)]
     out = []
     for li, spec in enumerate(specs):
@@ -81,7 +91,8 @@ def geometry(input_shape, specs, links=None):
                 raise CompileError(f"layer {li}: shortcut tensor {add} does not have the "
                                    f"output's shape {oh}x{ow}x{oc}")
         out.append(dict(kind=kind, kh=kh, kw=kw, s=s, p=p, oc=oc,
-                        h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add))
+                        h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add,
+                        relu=kind != "pool" and li < len(specs) - 1 and li not in linear))
         shapes.append((oh, ow, oc))
     if out[-1]["kind"] == "pool":
         raise CompileError("the last layer must produce logits, not a pooled map")
@@ -127,7 +138,7 @@ def float_forward(geo, fparams, a):
         z = im2col(x, g) @ fp[0].T + fp[1]
         if g["add"] is not None:
             z = z + t[g["add"]]
-        t.append(z if li == len(geo) - 1 else np.maximum(z, 0))
+        t.append(np.maximum(z, 0) if g["relu"] else z)
     return t[-1].reshape(len(a), -1)
 
 
@@ -255,7 +266,7 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
 # -------------------------------------------------------------- quantization
 def int_layer(a, g, q, last, skip=None):
     """One layer of the integer reference model. `skip` is the shortcut
-    tensor (int, 0..127) for a layer that has one."""
+    tensor (int8) for a layer that has one."""
     if g["kind"] == "pool":
         return pool_windows(a, g).max(3)
     acc = im2col(a, g) @ q["w"].T + q["b"]
@@ -266,7 +277,7 @@ def int_layer(a, g, q, last, skip=None):
     v = acc * q["M"]
     if skip is not None:
         v = v + np.left_shift(skip * q["K"], q["S"] - SKIP_SHIFT)
-    return np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0, 127)
+    return np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0 if g["relu"] else -128, 127)
 
 
 def requant_factor(f, s_min=1):
@@ -315,7 +326,7 @@ def quantize(geo, fparams, calib_a):
         real = (im2col(x, g) @ q["w"].T + q["b"]) * (s_w * s_in)
         if skip is not None:
             real = real + skip * scale[g["add"]]
-        s_out = np.percentile(np.maximum(real, 0), 99.9) / 127
+        s_out = np.percentile(np.maximum(real, 0) if g["relu"] else np.abs(real), 99.9) / 127
         if s_out <= 0:
             raise CompileError(f"layer {li}: every activation is zero on the "
                                "calibration data")
@@ -369,7 +380,7 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("out_w", 8), ("out_h", 8), ("out_ch", 12), ("w_base", 20),
               ("b_base", 12), ("pool", 1), ("last", 1),
               ("src_buf", 2), ("dst_buf", 2), ("skip_buf", 2), ("skip_en", 1),
-              ("skip_mult", 16)]
+              ("skip_mult", 16), ("lin", 1)]
 CFG_BITS = 208
 
 
@@ -426,7 +437,8 @@ def compile_program(geo, qparams):
                       last=int(last), src_buf=buf[g["src"]],
                       dst_buf=0 if last else buf[li + 1],
                       skip_buf=buf[g["add"]] if has_skip else 0,
-                      skip_en=int(has_skip), skip_mult=q["K"] if has_skip else 0)
+                      skip_en=int(has_skip), skip_mult=q["K"] if has_skip else 0,
+                      lin=int(g["kind"] != "pool" and not last and not g["relu"]))
         if g["kind"] == "pool":
             cfg.append(cfg_word(
                 li, kw=g["kw"], kh=g["kh"], rd_words=1, pix_step=cw,

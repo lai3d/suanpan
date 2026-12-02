@@ -7,8 +7,8 @@ Architectures
     cnn:  28x28x1 -> conv4x4/2 x8 (ReLU) -> conv3x3/2 x16 (ReLU) -> fc 10
           Trained directly in its space-to-depth form: a 2x2 convolution over
           a 14x14x4 input, which is the same arithmetic.
-    stress: hardware corner cases (padding, pooling, 1x1 conv, odd fc width),
-          not meant for accuracy
+    stress: hardware corner cases (padding, pooling, 1x1 conv, odd fc width,
+          layers without ReLU), not meant for accuracy
 
 Quantization, the integer golden model and the memory-image export live in
 nnc.py and are shared with the ONNX path (tools/compile.py). --onnx also
@@ -39,13 +39,16 @@ ARCHS = {
     # convolutions at stride 1 and 2, max pooling over one-word and two-word
     # pixels (the second with an odd input size), a 1x1 convolution whose
     # windows are a single word, a single-channel input padded to 8, and a
-    # fully-connected width that is not a multiple of 8.
+    # fully-connected width that is not a multiple of 8. Layers 2 and 3 are
+    # linear (no ReLU), so layer 3 reads a signed tensor through padding and
+    # the second pooling layer takes the maximum of signed values.
+    # (A shortcut that is signed is covered by build/signtest.)
     # It also opts out of overlap packing, so that the plain one-word-per-pixel
     # first layer and its hardware padding stay covered.
     "stress": {"input": (28, 28, 1), "overlap": False,
                "layers": [("conv", 3, 1, 8, 1), ("pool", 2, 2), ("conv", 1, 1, 8),
                           ("conv", 3, 2, 16, 1), ("pool", 2, 2), ("fc", 20), ("fc", 10)],
-               "epochs": 2, "lr": 0.05},
+               "linear": [2, 3], "epochs": 2, "lr": 0.05},
 }
 
 
@@ -72,7 +75,6 @@ def train(arch, geo, xq, y, mom=0.9, bs=64, seed=0):
     (W, b) with W shaped (out_ch, kh*kw*c), or None for a pooling layer."""
     rng = np.random.default_rng(seed)
     x = prep(arch, xq.astype(np.float32) / 127.0)
-    last = len(geo) - 1
     params = []
     for g in geo:
         if g["kind"] == "pool":
@@ -100,7 +102,7 @@ def train(arch, geo, xq, y, mom=0.9, bs=64, seed=0):
                     cols = nnc.im2col(a, g)
                     z = cols @ params[li][0].T + params[li][1]
                     cache.append((cols, z))
-                    a = z if li == last else np.maximum(z, 0)
+                    a = np.maximum(z, 0) if g["relu"] else z
             z = a.reshape(len(idx), -1)
             z = z - z.max(1, keepdims=True)
             p = np.exp(z)
@@ -117,7 +119,7 @@ def train(arch, geo, xq, y, mom=0.9, bs=64, seed=0):
                     dz = col2im(d.reshape(arg.shape[:3] + (-1,)), g)
                     continue
                 cols, z = cache[li]
-                if li != last:
+                if g["relu"]:
                     dz = dz * (z > 0)
                 flat = dz.reshape(-1, g["oc"])
                 grads = [flat.T @ cols.reshape(-1, cols.shape[-1]), flat.sum(0)]
@@ -150,7 +152,7 @@ def main():
     ap.add_argument("--onnx", type=Path, help="also write the float model as ONNX")
     args = ap.parse_args()
     arch, n_test = ARCHS[args.arch], args.n_test
-    geo = nnc.geometry(arch["input"], arch["layers"])
+    geo = nnc.geometry(arch["input"], arch["layers"], linear=arch.get("linear", ()))
     if arch.get("overlap", True):
         nnc.apply_overlap(geo)
     out = ROOT / "build" / args.arch
@@ -176,7 +178,7 @@ def main():
     print(f"wrote {n_test} test vectors -> {out}")
     if args.onnx:
         import onnx_io
-        onnx_io.to_onnx(args.onnx, *plain_form(arch, fparams))
+        onnx_io.to_onnx(args.onnx, *plain_form(arch, fparams), linear=arch.get("linear", ()))
         print(f"wrote float model -> {args.onnx}")
 
 

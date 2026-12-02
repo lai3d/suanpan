@@ -7,11 +7,12 @@ is how the compiler is tested against itself.
 Supported graph: a chain, optionally with residual connections, of
     Conv            2-D, group 1, no dilation, same padding on every side
     BatchNormalization   directly after a Conv; folded into it
-    Relu            after every hidden Conv / Gemm (before or after a MaxPool)
+    Relu            after a hidden Conv / Gemm (before or after a MaxPool); a
+                    hidden layer without one is linear and its output signed
     MaxPool         no padding, floor rounding
     Add             a residual connection: Conv -> [BatchNormalization] -> Add
-                    -> Relu, where the other input of Add is an earlier tensor
-                    that has already been through ReLU (an identity shortcut)
+                    [-> Relu], where the other input of Add is an earlier
+                    stored tensor (an identity shortcut)
     Flatten / Reshape    before the first Gemm
     Gemm, or MatMul followed by Add
     Dropout, Identity, and a final Softmax / LogSoftmax are ignored
@@ -23,12 +24,12 @@ import numpy as np
 from nnc import CompileError, geometry
 
 
-def to_onnx(path, input_shape, specs, fparams):
+def to_onnx(path, input_shape, specs, fparams, linear=()):
     """Write the float network as ONNX. Input is NCHW, one node per layer."""
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
-    geo = geometry(input_shape, specs)
+    geo = geometry(input_shape, specs, linear=linear)
     h, w, c = input_shape
     nodes, inits = [], []
     cur, flat = "input", False
@@ -62,7 +63,7 @@ def to_onnx(path, input_shape, specs, fparams):
                 "Gemm", [cur, const(f"w{li}", wt.reshape(g["oc"], -1)),
                          const(f"b{li}", fp[1])], [out], transB=1))
         cur = out
-        if not last:
+        if g["relu"]:
             nodes.append(helper.make_node("Relu", [cur], [f"r{li}"]))
             cur = f"r{li}"
 
@@ -79,7 +80,7 @@ def to_onnx(path, input_shape, specs, fparams):
 
 def from_onnx(path):
     """Read an ONNX model.
-    Returns (input_shape (H, W, C), specs, fparams, links); see nnc.py."""
+    Returns (input_shape (H, W, C), specs, fparams, links, linear); see nnc.py."""
     import onnx
     from onnx import helper, numpy_helper
 
@@ -111,6 +112,7 @@ def from_onnx(path):
     vals = {inputs[0].name: dict(tid=0, pending=None, raw=None, shape=(c, h, w),
                                  flat=(h, w) == (1, 1))}
     specs, fparams, relu, links = [], [], [], []
+    raw_used = set()      # layers whose output was read before any ReLU: linear
     ended = False                         # a final Softmax has been seen
 
     def need(cond, node, msg):
@@ -127,10 +129,15 @@ def from_onnx(path):
              "by a supported operator")
         return vals[node.input[i]]
 
-    def activated(node, v):
-        need(v["pending"] is None, node,
-             f"its input comes from layer {v['pending']} without a ReLU; the hardware "
-             "applies ReLU after every hidden layer")
+    def take(node, v):
+        """v is read as it is: a layer still owing its ReLU becomes linear."""
+        li = v["pending"]
+        if li is not None:
+            need(not relu[li], node, f"the output of layer {li} is also used before its ReLU")
+            raw_used.add(li)
+
+    def unread(node, li, what):
+        need(li not in raw_used, node, f"the output of layer {li} is also used before {what}")
 
     def layer(spec, fp, v, shape, weighted):
         specs.append(spec)
@@ -152,7 +159,7 @@ def from_onnx(path):
             vals[out] = value(node)
         elif op == "Conv":
             v = value(node)
-            activated(node, v)
+            take(node, v)
             c, h, w = v["shape"]
             need(not v["flat"] or (h, w) == (1, 1), node,
                  "convolution after the tensor was flattened")
@@ -178,6 +185,7 @@ def from_onnx(path):
             li = v["raw"]
             need(li is not None and specs[li][0] == "conv" and links[li][1] is None, node,
                  "must directly follow a convolution")
+            unread(node, li, "this BatchNormalization")
             gamma, beta, mean, var = (weight(node, i) for i in range(1, 5))
             k = gamma / np.sqrt(var + at.get("epsilon", 1e-5))
             wt, b = fparams[li]
@@ -186,6 +194,7 @@ def from_onnx(path):
         elif op == "Relu":
             v = value(node)
             if v["pending"] is not None:
+                unread(node, v["pending"], "its ReLU")
                 relu[v["pending"]] = True
             vals[out] = dict(v, pending=None, raw=None)      # ReLU of a ReLU is itself
         elif op == "MaxPool":
@@ -207,7 +216,7 @@ def from_onnx(path):
             vals[out] = dict(value(node), flat=True)
         elif op in ("Gemm", "MatMul"):
             v = value(node)
-            activated(node, v)
+            take(node, v)
             c, h, w = v["shape"]
             need(v["flat"], node, "the tensor must be flattened first")
             wt = weight(node, 1)
@@ -240,16 +249,16 @@ def from_onnx(path):
                 continue
             a, b = value(node, 0), value(node, 1)
             # one side is the bare output of a conv / fc layer and absorbs the
-            # add; the other is the shortcut and must already be a stored tensor
-            if a["raw"] is None or (b["raw"] is not None and a["pending"] is None):
+            # add; the other is the shortcut and must already be a stored tensor.
+            # If both are bare outputs, the later layer absorbs it.
+            if a["raw"] is None or (b["raw"] is not None and b["raw"] > a["raw"]):
                 a, b = b, a
             li = a["raw"]
             need(li is not None and links[li][1] is None, node,
                  "one input must come straight from a convolution or fully-connected "
                  "layer (after its BatchNormalization, before its ReLU)")
-            need(b["pending"] is None, node,
-                 "the shortcut must be an activated tensor (an identity shortcut); a "
-                 "projection shortcut without ReLU is not supported")
+            unread(node, li, "this Add")
+            take(node, b)
             need(a["shape"] == b["shape"], node,
                  f"shapes differ: {a['shape']} and {b['shape']}")
             links[li][1] = b["tid"]
@@ -265,13 +274,10 @@ def from_onnx(path):
     weighted = [i for i, sp in enumerate(specs) if sp[0] != "pool"]
     if not weighted:
         raise CompileError("the model has no convolution or fully-connected layer")
-    for i in weighted[:-1]:
-        if not relu[i]:
-            raise CompileError(f"layer {i} ({specs[i][0]}) is not followed by ReLU; "
-                               "the hardware applies ReLU after every hidden layer")
     if relu[weighted[-1]]:
         raise CompileError("the last layer must output raw logits, without ReLU")
     final = vals.get(graph.output[0].name)
     if weighted[-1] != len(specs) - 1 or final is None or final["tid"] != len(specs):
         raise CompileError("the model must end with a convolution or fully-connected layer")
-    return input_shape, specs, fparams, [tuple(l) for l in links]
+    linear = [i for i in weighted[:-1] if not relu[i]]
+    return input_shape, specs, fparams, [tuple(l) for l in links], linear
