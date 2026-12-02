@@ -386,6 +386,25 @@ def cfg_word(layer, **fields):
     return word
 
 
+def cfg_field(word, name):
+    """One field of a layer descriptor built by cfg_word."""
+    pos = 0
+    for n, width in CFG_FIELDS:
+        if n == name:
+            return (word >> pos) & ((1 << width) - 1)
+        pos += width
+    raise KeyError(name)
+
+
+def weight_segments(cfg, n_weights):
+    """(first word, word count) of each layer's weights. A layer's weights
+    run up to the next layer's w_base; pooling layers have none. A design that
+    holds one layer's weights at a time (the FPGA wrapper with the weights in
+    SDRAM) loads these before the layer runs."""
+    bases = [cfg_field(c, "w_base") for c in cfg] + [n_weights]
+    return [(bases[i], bases[i + 1] - bases[i]) for i in range(len(cfg))]
+
+
 def compile_program(geo, qparams):
     """Turn the network into the accelerator's memory images.
 
@@ -542,9 +561,13 @@ def write_net_params(out, req):
         f"localparam int NET_W_AW     = {aw(req['weight_words'])};",
         f"localparam int NET_P_AW     = {aw(req['param_words'])};",
         f"localparam int NET_A_AW     = {aw(req['act_words'])};",
+        # the largest one layer's weights: the weight cache when the weights
+        # live off chip
+        f"localparam int NET_WC_WORDS = {req['wseg_max']};",
+        f"localparam int NET_WC_AW    = {aw(req['wseg_max'])};",
         f'localparam     NET_DIR      = "{rel.as_posix()}";',
     ] + [f'localparam     NET_{n.upper()}_FILE = "{(rel / (n + ".hex")).as_posix()}";'
-         for n in ("weights", "params", "cfg", "demo_image")]
+         for n in ("weights", "params", "cfg", "demo_image", "wseg")]
     (out / "net_params.vh").write_text("\n".join(lines) + "\n")
 
 
@@ -588,5 +611,9 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
     write_hex(out / "golden_logits.hex", logits.reshape(-1), 8)
     # test image 0 as input words, for the FPGA demo ROM
     write_hex(out / "demo_image.hex", pack_words(images[:1]), 16)
+    # per-layer weight segments, {first word [39:20], word count [19:0]}
+    segs = weight_segments(cfg, len(weights))
+    write_hex(out / "wseg.hex", [(b << 20) | c for b, c in segs], 10)
+    req = dict(req, wseg_max=max(1, max(c for _, c in segs)))
     write_net_params(out, req)
     return dict(req, logits=logits, pred=pred, mac_cycles=cycles(geo))

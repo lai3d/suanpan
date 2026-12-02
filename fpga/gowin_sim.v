@@ -235,3 +235,13 @@ module SPX9 (DO, DI, BLKSEL, AD, WRE, CLK, CE, OCE, RESET);
     end
     always @(posedge RESET) if (RESET_MODE == "ASYNC") DO <= 36'd0;
 endmodule
+
+// Bidirectional pad. Yosys' cells_sim.v has `assign I = IO`, so its O is
+// never driven and every read of an inout pin (the SDRAM data bus) is z.
+module IOBUF (O, IO, I, OEN);
+  input  I, OEN;
+  output O;
+  inout  IO;
+  assign IO = OEN ? 1'bz : I;
+  assign O  = IO;
+endmodule

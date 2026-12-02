@@ -1,7 +1,9 @@
 #!/bin/sh
 # Build the Tang Nano 20K demo with the open-source Gowin flow.
-#   usage: [NET=build/cnn] [BAUD=3000000] [OUT=build/fpga] fpga/tangnano20k/build.sh
+#   usage: [NET=build/cnn] [BAUD=3000000] [SDRAM=0] [OUT=build/fpga] fpga/tangnano20k/build.sh
 #          (run from the repo root)
+# SDRAM=1 keeps the weights in the board's SDRAM (see top.sv); the host must
+# then send them after loading the bitstream (tools/host.py weights).
 # NET is the compiled network's directory; its net_params.vh sizes the
 # memories and names the images.
 # Needs yosys, nextpnr-himbaechel and gowin_pack on PATH (OSS CAD Suite),
@@ -10,10 +12,17 @@ set -e
 NET=${NET:-build/cnn}
 OUT=${OUT:-build/fpga}
 BAUD=${BAUD:-3000000}
+SDRAM=${SDRAM:-0}
 CLKS_PER_BIT=$((27000000 / BAUD))
 DEVICE=GW2AR-LV18QN88C8/I7
 FAMILY=GW2A-18C
 mkdir -p $OUT
+
+# With the weights in SDRAM, block RAM holds three activation buffers and the
+# largest layer's weights; the per-channel parameters (a ROM) become logic to make
+# room (the residual CIFAR-10 network needs 44 of 46 blocks that way).
+PARAM_ROM=""
+[ "$SDRAM" = 1 ] && PARAM_ROM='setattr -set ram_style "logic" top/u_accel.u_bmem.mem'
 
 # Block RAMs are limited to 18-bit data. Yosys would otherwise use the 36-bit
 # single-port mode for small wide memories, and nextpnr reports hold violations
@@ -24,9 +33,10 @@ sed 's/widths 1 2 4 9 18 36 per_port;/widths 1 2 4 9 18 per_port;/' \
     "$(yosys-config --datdir)/gowin/brams.txt" > $OUT/brams_no36.txt
 
 yosys -q -l $OUT/synth.log -p "
-    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/tangnano20k/top.sv
-    chparam -set CLKS_PER_BIT $CLKS_PER_BIT top
+    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/top.sv
+    chparam -set CLKS_PER_BIT $CLKS_PER_BIT -set SDRAM $SDRAM top
     synth_gowin -top top -run :map_ram
+    $PARAM_ROM
     memory_libmap -lib +/gowin/lutrams.txt -lib $OUT/brams_no36.txt
     techmap -map +/gowin/lutrams_map.v -map +/gowin/brams_map.v
     synth_gowin -top top -run map_ffram: -json $OUT/top.json
@@ -44,4 +54,5 @@ grep -E "Max frequency" $OUT/pnr.log | tail -1 | sed 's/^Info: //'
 grep -E "(LUT4|DFF|BSRAM|MULT9X9|MULT18X18|RAM16SDP4|ALU):" $OUT/pnr.log | sed 's/^Info: *//'
 echo "network: $NET"
 echo "UART: $BAUD baud ($CLKS_PER_BIT clocks per bit)"
+echo "weights: $([ "$SDRAM" = 1 ] && echo "SDRAM, one layer on chip" || echo "block RAM")"
 echo "bitstream: $OUT/top.fs"

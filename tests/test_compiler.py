@@ -352,7 +352,7 @@ def test_roundtrip_is_byte_identical():
     """train.py's float model -> ONNX -> compile.py must reproduce train.py's
     own export exactly, for every architecture."""
     files = ["weights", "params", "cfg", "meta", "images", "labels",
-             "golden_class", "golden_logits", "demo_image"]
+             "golden_class", "golden_logits", "demo_image", "wseg"]
     for arch in ("cnn", "mlp", "stress"):
         src = ROOT / "build" / arch
         assert (src / "model.onnx").exists(), f"run `make model ARCH={arch}` first"

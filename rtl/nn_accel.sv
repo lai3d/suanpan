@@ -70,6 +70,14 @@
 // from a third. A plain chain alternates between buffers 0 and 1; the third is
 // what lets a residual block keep its input while two layers run. The host
 // loads the input into buffer 0.
+//
+// Off-chip weights (W_EXT = 1): the weight memory then holds one layer at a
+// time and is addressed from 0 within the layer. After reading a layer's
+// descriptor the accelerator waits with wl_wait high; the host writes that
+// layer's weights (w_base onward, as many as the compiler's wseg.hex says)
+// through w_we / w_waddr / w_wdata and pulses wl_ready. Nothing reads the
+// weight memory while wl_wait is high, because the previous layer has
+// drained. With W_EXT = 0 those ports are ignored.
 module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
@@ -85,6 +93,7 @@ module nn_accel #(
     parameter int BUFB_DEPTH = 0,
     parameter int BUFC_DEPTH = 0,
     parameter int B_DEPTH    = 0,
+    parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
     // optional $readmemh images for the weight and parameter memories (ROM use)
     parameter     W_FILE     = "",
     parameter     B_FILE     = ""
@@ -101,6 +110,15 @@ module nn_accel #(
     input  logic                in_we,
     input  logic [A_AW-1:0]     in_addr,
     input  logic [P*8-1:0]      in_data,
+
+    // host: per-layer weight loading (W_EXT = 1 only)
+    output logic                wl_wait,    // waiting for this layer's weights
+    output logic [4:0]          wl_layer,   // layer whose weights are wanted
+    output logic [19:0]         wl_base,    // its first weight word
+    input  logic                wl_ready,   // 1-cycle pulse: weights loaded
+    input  logic                w_we,
+    input  logic [W_AW-1:0]     w_waddr,    // within the layer
+    input  logic [P*8-1:0]      w_wdata,
 
     // control
     input  logic                start,
@@ -124,8 +142,8 @@ module nn_accel #(
     localparam int B_WORDS = (B_DEPTH != 0) ? B_DEPTH    : (1 << B_AW);
 
     // front end: walks layers, output pixels and kernel windows
-    typedef enum logic [2:0] {
-        S_IDLE, S_FETCH, S_LOAD, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE
+    typedef enum logic [3:0] {
+        S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE
     } state_t;
     state_t state;
 
@@ -206,8 +224,19 @@ module nn_accel #(
     logic [A_AW-1:0] dst_addr;
     logic [P*8-1:0] dst_data;
 
+    // With W_EXT the host writes the memory while the front end waits.
+    logic           wm_we;
+    logic [W_AW-1:0] wm_addr;
+    logic [W_AW-1:0] w_origin;   // weight address of the layer's first word
+    assign wm_we    = W_EXT && w_we;
+    assign wm_addr  = wm_we ? w_waddr : w_ptr;
+    assign w_origin = W_EXT ? '0 : c_w_base[W_AW-1:0];
+    assign wl_wait  = (state == S_WWAIT);
+    assign wl_layer = layer;
+    assign wl_base  = c_w_base;
+
     sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
-        .clk, .we(1'b0), .addr(w_ptr), .wdata('0), .rdata(w_q));
+        .clk, .we(wm_we), .addr(wm_addr), .wdata(w_wdata), .rdata(w_q));
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
         .clk, .we(1'b0), .addr(b_ptr), .wdata('0), .rdata(b_q));
@@ -554,11 +583,14 @@ module nn_accel #(
                     c_skb      <= cfg[179:178];
                     c_sken     <= cfg[180];
                     c_skm      <= cfg[196:181];
-                    state      <= S_LAYER;
+                    if (W_EXT) state <= S_WWAIT;
+                    else       state <= S_LAYER;
                 end
 
+                S_WWAIT: if (wl_ready) state <= S_LAYER;
+
                 S_LAYER: begin
-                    w_ptr    <= c_w_base[W_AW-1:0];
+                    w_ptr    <= w_origin;
                     b_ptr    <= c_b_base[B_AW-1:0];
                     och      <= '0;
                     px       <= '0;
@@ -601,7 +633,7 @@ module nn_accel #(
                             b_ptr <= b_ptr + 1'b1;
                         end else begin
                             // next output pixel: same kernels, shifted window
-                            w_ptr <= c_w_base[W_AW-1:0];
+                            w_ptr <= w_origin;
                             b_ptr <= c_b_base[B_AW-1:0];
                             if (!col_end) begin
                                 px <= px + 8'd1;

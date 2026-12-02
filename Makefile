@@ -21,13 +21,13 @@ model $(MEM)/weights.hex:
 
 # Quick check with Icarus Verilog (N images, default 100).
 sim: $(MEM)/weights.hex
-	iverilog -g2012 -o build/tb.vvp $(RTL) $(TB)
+	iverilog -g2012 $(if $(WEXT),-DWEXT) -o build/tb.vvp $(RTL) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) | tee build/sim.log
 	@grep -q "RESULT: PASS" build/sim.log
 
 # Full 10,000-image test set with Verilator (compiled, much faster).
 sim-full: $(MEM)/weights.hex
-	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) \
+	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) \
 	    --top-module tb_nn_accel -o tb $(RTL) $(TB) > build/verilator.log 2>&1 \
 	    || (cat build/verilator.log; exit 1)
 	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) | tee $(VOBJ)/sim-full.log
@@ -82,15 +82,18 @@ cifar10-ci:
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
-FPGA_TOP := fpga/uart.sv fpga/tangnano20k/top.sv
+FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/top.sv
 # Compiled network the FPGA design is built around; its net_params.vh sizes
 # the memories. E.g. `make fpga NET=build/cifar10`.
 NET ?= build/cnn
+# SDRAM=1: weights in the board's SDRAM, one layer on chip (see fpga/tangnano20k/top.sv)
+SDRAM ?= 0
 FPGA_N ?= 3
 
 # RTL simulation of the board wrapper: the LEDs must show the golden class.
 fpga-sim: $(NET)/net_params.vh
-	iverilog -g2012 -I$(NET) -o build/tb_fpga.vvp $(RTL) $(FPGA_TOP) tb/tb_fpga_top.sv
+	iverilog -g2012 -I$(NET) $(if $(filter 1,$(SDRAM)),-DSDRAM) -o build/tb_fpga.vvp \
+	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
 
@@ -107,11 +110,12 @@ sdram-test:
 
 # Synthesis, place and route, bitstream -> build/fpga/top.fs
 fpga: $(NET)/net_params.vh
-	NET=$(NET) fpga/tangnano20k/build.sh
+	NET=$(NET) SDRAM=$(SDRAM) fpga/tangnano20k/build.sh
 
 # Simulate the exact netlist that was placed and routed.
 fpga-gatesim: fpga
-	NET=$(NET) fpga/gatesim.sh build/fpga/top_synth.v tb/tb_fpga_top.sv tb_fpga_top
+	NET=$(NET) IVFLAGS="$(if $(filter 1,$(SDRAM)),-DSDRAM)" \
+	    fpga/gatesim.sh build/fpga/top_synth.v tb/tb_fpga_top.sv tb_fpga_top
 
 # Load the bitstream into the FPGA's SRAM (lost at power-off) ...
 fpga-load:

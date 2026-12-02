@@ -21,8 +21,19 @@
 //         i.e. the image in buffer A's layout        little-endian
 //   'C'                         -> uint32, little-endian: clock cycles the
 //                                  accelerator was busy in the latest run
+//   'W' + NET_W_WORDS*8 bytes   -> 'K'                       (SDRAM = 1 only)
+//         the weights, in weights.hex order, 8 bytes little-endian each
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
 // byte cannot leave the receiver out of step for good.
+//
+// SDRAM = 1 keeps the weights in the board's SDRAM instead of block RAM, for
+// networks whose weights do not fit on chip. The accelerator then holds one
+// layer's weights at a time (NET_WC_WORDS) and, before each layer, the
+// wrapper copies that layer's segment (wseg.hex) from SDRAM. The SDRAM is
+// empty at power-up, so the host sends the weights with 'W' first; until
+// then there is no demo run, and the button does nothing. 'W' is ignored
+// until the SDRAM has finished its power-up sequence (about 0.6 ms). Each 64-bit
+// weight word occupies two 32-bit SDRAM words, low half first.
 //
 // Build with the network's output directory on the include path, e.g.
 // -Ibuild/cnn; the memory images named in net_params.vh are read at synthesis
@@ -30,13 +41,27 @@
 module top #(
     parameter int POR_BITS  = 16,       // power-on reset length (2^POR_BITS cycles)
     parameter int CLKS_PER_BIT = 9,     // 27 MHz / 3,000,000 baud
-    parameter int RX_TIMEOUT   = 3375000  // 125 ms at 27 MHz
+    parameter int RX_TIMEOUT   = 3375000, // 125 ms at 27 MHz
+    parameter bit SDRAM        = 1'b0,    // weights in SDRAM, see above
+    parameter int SDRAM_INIT   = 16384    // SDRAM power-up wait, cycles
 ) (
     input  logic       clk,           // 27 MHz
     input  logic       btn,           // S1
     input  logic       uart_rx,
     output logic       uart_tx,
-    output logic [5:0] led
+    output logic [5:0] led,
+
+    // the GW2AR-18's internal SDRAM; nextpnr places these by name
+    output logic        O_sdram_clk,
+    output logic        O_sdram_cke,
+    output logic        O_sdram_cs_n,
+    output logic        O_sdram_cas_n,
+    output logic        O_sdram_ras_n,
+    output logic        O_sdram_wen_n,
+    output logic [3:0]  O_sdram_dqm,
+    output logic [10:0] O_sdram_addr,
+    output logic [1:0]  O_sdram_ba,
+    inout  wire  [31:0] IO_sdram_dq
 );
     `include "net_params.vh"
     localparam int N_LAYERS = NET_LAYERS;
@@ -86,11 +111,15 @@ module top #(
         .clk, .rst_n, .data(tx_data), .valid(tx_valid), .ready(tx_ready), .tx(uart_tx));
 
     // ------------------------------------------------------------ ROMs
-    logic [207:0] cfg_rom [0:15];
-    logic [63:0]  img_rom [0:IN_WORDS-1];
+    // With the weights in SDRAM there is no demo, so no demo image either.
+    localparam int IMG_DEPTH = SDRAM ? 1 : IN_WORDS;
+    logic [207:0] cfg_rom  [0:15];
+    logic [63:0]  img_rom  [0:IMG_DEPTH-1];
+    logic [39:0]  wseg_rom [0:15];     // {first word, word count} per layer
     initial begin
         $readmemh(NET_CFG_FILE, cfg_rom);
-        $readmemh(NET_DEMO_IMAGE_FILE, img_rom);
+        if (!SDRAM) $readmemh(NET_DEMO_IMAGE_FILE, img_rom);
+        $readmemh(NET_WSEG_FILE, wseg_rom);
     end
 
     // ----------------------------------------------------- accelerator
@@ -102,17 +131,118 @@ module top #(
     logic [7:0]   class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
+    // on-chip weight memory: the whole network, or one layer's worth
+    localparam int WM_AW    = SDRAM ? NET_WC_AW    : NET_W_AW;
+    localparam int WM_WORDS = SDRAM ? NET_WC_WORDS : NET_W_WORDS;
+
+    logic            wl_wait, wl_ready, w_we;
+    logic [4:0]      wl_layer;
+    logic [19:0]     wl_base;
+    logic [WM_AW-1:0] w_waddr;
+    logic [63:0]     w_wdata;
+
     nn_accel #(
-        .W_AW(NET_W_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
-        .W_DEPTH(NET_W_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
+        .W_AW(WM_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
+        .W_DEPTH(WM_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
         .BUFC_DEPTH(NET_C_WORDS), .B_DEPTH(NET_P_WORDS),
-        .W_FILE(NET_WEIGHTS_FILE),
+        .W_EXT(SDRAM),
+        .W_FILE(SDRAM ? "" : NET_WEIGHTS_FILE),
         .B_FILE(NET_PARAMS_FILE)
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
         .start, .num_layers(5'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
+
+    // ----------------------------------------------------------- SDRAM
+    logic        sd_req_valid, sd_req_ready, sd_req_we, sd_rd_valid, sd_init_done;
+    logic [20:0] sd_req_addr;
+    logic [31:0] sd_req_wdata, sd_rd_data;
+
+    // weight upload ('W'): 32-bit words assembled from the UART, one pending
+    logic        up_mode;       // the sequencer is receiving weights
+    logic        up_pend;
+    logic [20:0] up_addr;
+    logic [31:0] up_data;
+
+    // layer loading: two SDRAM reads per weight word, low half first
+    logic        ld_run;
+    logic [20:0] ld_issue, ld_got, ld_total;
+    logic [20:0] ld_base2;
+    logic [31:0] ld_lo;
+
+    assign sd_req_valid = up_mode ? up_pend : (ld_run && ld_issue != ld_total);
+    assign sd_req_we    = up_mode;
+    assign sd_req_addr  = up_mode ? up_addr : ld_base2 + ld_issue;
+    assign sd_req_wdata = up_data;
+
+    generate if (SDRAM) begin : g_sdram
+        sdram #(.INIT_WAIT(SDRAM_INIT)) u_sdram (
+            .clk, .rst_n, .rd_lat(3'd2),
+            .req_valid(sd_req_valid), .req_ready(sd_req_ready), .req_we(sd_req_we),
+            .req_addr(sd_req_addr), .req_wdata(sd_req_wdata),
+            .rd_valid(sd_rd_valid), .rd_data(sd_rd_data), .init_done(sd_init_done),
+            .sdram_clk(O_sdram_clk), .sdram_cke(O_sdram_cke), .sdram_cs_n(O_sdram_cs_n),
+            .sdram_ras_n(O_sdram_ras_n), .sdram_cas_n(O_sdram_cas_n),
+            .sdram_we_n(O_sdram_wen_n), .sdram_addr(O_sdram_addr), .sdram_ba(O_sdram_ba),
+            .sdram_dqm(O_sdram_dqm), .sdram_dq(IO_sdram_dq));
+    end else begin : g_no_sdram
+        // leave the SDRAM deselected
+        assign sd_req_ready = 1'b0;
+        assign sd_rd_valid  = 1'b0;
+        assign sd_rd_data   = '0;
+        assign sd_init_done = 1'b0;
+        assign O_sdram_clk = 1'b0;   assign O_sdram_cke = 1'b0;
+        assign O_sdram_cs_n = 1'b1;  assign O_sdram_ras_n = 1'b1;
+        assign O_sdram_cas_n = 1'b1; assign O_sdram_wen_n = 1'b1;
+        assign O_sdram_dqm = 4'hf;   assign O_sdram_addr = '0;
+        assign O_sdram_ba = '0;
+        assign IO_sdram_dq = 32'bz;
+    end endgenerate
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ld_run   <= 1'b0;
+            ld_issue <= '0;
+            ld_got   <= '0;
+            ld_total <= '0;
+            ld_base2 <= '0;
+            ld_lo    <= '0;
+            wl_ready <= 1'b0;
+            w_we     <= 1'b0;
+            w_waddr  <= '0;
+            w_wdata  <= '0;
+        end else begin
+            wl_ready <= 1'b0;
+            w_we     <= 1'b0;
+            if (!ld_run) begin
+                if (SDRAM && wl_wait && !wl_ready) begin
+                    ld_run   <= 1'b1;
+                    ld_issue <= '0;
+                    ld_got   <= '0;
+                    ld_total <= {wseg_rom[wl_layer[3:0]][19:0], 1'b0};
+                    ld_base2 <= {wl_base[19:0], 1'b0};
+                end
+            end else begin
+                if (!up_mode && sd_req_valid && sd_req_ready) ld_issue <= ld_issue + 1'b1;
+                if (sd_rd_valid) begin
+                    ld_got <= ld_got + 1'b1;
+                    if (!ld_got[0]) begin
+                        ld_lo <= sd_rd_data;
+                    end else begin
+                        w_we    <= 1'b1;
+                        w_waddr <= ld_got[WM_AW:1];
+                        w_wdata <= {sd_rd_data, ld_lo};
+                    end
+                end
+                if (ld_got == ld_total) begin
+                    ld_run   <= 1'b0;
+                    wl_ready <= 1'b1;
+                end
+            end
+        end
+    end
 
     // logits of the latest run, for the UART reply
     logic [31:0] logit_mem [0:15];
@@ -128,7 +258,8 @@ module top #(
 
     // ------------------------------------------------------- sequencer
     typedef enum logic [3:0] {
-        T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG, T_CYC
+        T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG, T_CYC,
+        T_WRX, T_WACK
     } tstate_t;
     tstate_t     tstate;
     logic [11:0] cnt;          // layer index, then input word index
@@ -146,6 +277,12 @@ module top #(
     logic [A_AW-1:0] uw_addr;
     logic [63:0]     uw_data;
     logic [$clog2(RX_TIMEOUT+1)-1:0] tcnt;
+
+    // weight upload: bytes shifted into a 32-bit word, LSB first
+    localparam int UP_WORDS = 2 * NET_W_WORDS;     // 32-bit SDRAM words
+    logic [1:0]  ubcnt;
+    logic [20:0] up_next;                          // next word to assemble
+    assign up_mode = (tstate == T_WRX) || (tstate == T_WACK);
 
     // UART reply: byte 0 is the class, then N_OUT little-endian int32
     localparam int REPLY_LEN = 1 + 4 * N_OUT;
@@ -193,6 +330,11 @@ module top #(
             rcnt        <= '0;
             tx_valid    <= 1'b0;
             tx_data     <= '0;
+            ubcnt       <= '0;
+            up_next     <= '0;
+            up_pend     <= 1'b0;
+            up_addr     <= '0;
+            up_data     <= '0;
         end else begin
             pixel_v    <= (tstate == T_IMG);
             pixel_addr <= cnt[A_AW-1:0];
@@ -203,7 +345,9 @@ module top #(
                 T_CFG: begin
                     if (cnt == 12'(N_LAYERS - 1)) begin
                         cnt    <= '0;
-                        tstate <= T_IMG;
+                        // no demo until the host has sent the weights
+                        if (SDRAM) tstate <= T_IDLE;
+                        else       tstate <= T_IMG;
                     end else begin
                         cnt <= cnt + 1'b1;
                     end
@@ -248,6 +392,12 @@ module top #(
                     end else if (rx_valid && rx_data == "C") begin
                         rcnt   <= '0;
                         tstate <= T_CYC;
+                    end else if (SDRAM && sd_init_done && rx_valid && rx_data == "W") begin
+                        ubcnt   <= '0;
+                        up_next <= '0;
+                        up_pend <= 1'b0;
+                        tcnt    <= '0;
+                        tstate  <= T_WRX;
                     end else if (rx_valid && rx_data == "I") begin
                         have_result <= 1'b0;
                         from_uart   <= 1'b1;
@@ -277,6 +427,35 @@ module top #(
                 end
 
                 T_PONG: if (tx_ready && !tx_valid) begin
+                    tx_data  <= "K";
+                    tx_valid <= 1'b1;
+                    tstate   <= T_IDLE;
+                end
+
+                // A word is written while the next four bytes arrive (a
+                // write takes about ten cycles, four bytes 360 at 3 Mbaud).
+                T_WRX: begin
+                    tcnt <= tcnt + 1'b1;
+                    if (up_pend && sd_req_ready) begin
+                        up_pend <= 1'b0;
+                        if (up_addr == 21'(UP_WORDS - 1)) tstate <= T_WACK;
+                    end
+                    if (rx_valid) begin
+                        tcnt    <= '0;
+                        up_data <= {rx_data, up_data[31:8]};
+                        ubcnt   <= ubcnt + 2'd1;
+                        if (ubcnt == 2'd3) begin
+                            up_pend <= 1'b1;
+                            up_addr <= up_next;
+                            up_next <= up_next + 1'b1;
+                        end
+                    end else if (tcnt == ($bits(tcnt))'(RX_TIMEOUT)) begin
+                        up_pend <= 1'b0;
+                        tstate  <= T_IDLE;               // stalled: drop the command
+                    end
+                end
+
+                T_WACK: if (tx_ready && !tx_valid) begin
                     tx_data  <= "K";
                     tx_valid <= 1'b1;
                     tstate   <= T_IDLE;

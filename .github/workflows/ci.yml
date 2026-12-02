@@ -91,14 +91,24 @@ jobs:
           make resnet-ci PY=python
           make sim-full PY=python MEM=build/resnet-ci N_FULL=4
 
+      - name: Weights loaded layer by layer from outside (W_EXT), restest and stress (Verilator)
+        run: |
+          make sim-full PY=python MEM=build/restest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
+          make sim-full PY=python ARCH=stress N_FULL=1000 WEXT=1 VOBJ=build/obj_wext
+
       - name: Synthesize (SKY130)
         run: make synth
 
       - name: FPGA build of the CIFAR-10 network (place and route only)
         run: make fpga PY=python NET=build/cifar10-ci
 
+      - name: FPGA build of the residual CIFAR-10 network, weights in SDRAM (place and route only)
+        run: make fpga PY=python NET=build/resnet-ci SDRAM=1
+
       - name: FPGA wrapper, RTL simulation
-        run: make fpga-sim PY=python
+        run: |
+          make fpga-sim PY=python
+          make fpga-sim PY=python NET=build/restest SDRAM=1
 
       - name: FPGA build and gate-level simulation (Tang Nano 20K)
         run: make fpga-gatesim PY=python

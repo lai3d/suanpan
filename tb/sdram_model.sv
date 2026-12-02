@@ -74,12 +74,11 @@ module sdram_model #(
         slot = int'(cyc % 8);
         if (rq_v[slot]) begin
             rq_v[slot] = 0;
-            fork begin
-                automatic logic [31:0] d = rq_data[slot];
-                #(T_AC) begin dq_drv = d; dq_en = 1; end
-            end join_none
+            dq_drv <= #(T_AC) rq_data[slot];
+            dq_en  <= #(T_AC) 1'b1;
         end else if (dq_en) begin
-            fork begin #(T_OH) begin dq_en = 0; dq_drv = 'x; end end join_none
+            dq_en  <= #(T_OH) 1'b0;
+            dq_drv <= #(T_OH) 'x;
         end
 
         if (cke && !cs_n) begin

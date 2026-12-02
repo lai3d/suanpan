@@ -3,6 +3,7 @@
     python tools/host.py --port /dev/tty.usbserial-XXXX ping
     python tools/host.py --port /dev/tty.usbserial-XXXX run [--n 100]
     python tools/host.py --port /dev/tty.usbserial-XXXX cycles
+    python tools/host.py --port /dev/tty.usbserial-XXXX --mem build/resnet weights
     python tools/host.py frames [--n 3]         # no board: show what would be sent
 
 `run` sends MNIST test images to the board and compares the returned class
@@ -14,6 +15,8 @@ Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
     'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
     'C'                      -> uint32 (LE): busy clock cycles of the latest run
+    'W' + weight words (LE)  -> 'K'   (bitstreams built with SDRAM=1: the
+                                       weights go to SDRAM, once per power-up)
 
 n_out is the network's output count, read from meta.hex.
 """
@@ -77,6 +80,20 @@ def cmd_cycles(args):
     return 0 if cycles is not None else 1
 
 
+def cmd_weights(args):
+    words = read_hex(args.mem / "weights.hex")
+    data = b"W" + b"".join(struct.pack("<Q", w) for w in words)
+    with open_port(args) as port:
+        port.reset_input_buffer()
+        start = time.time()
+        port.write(data)
+        reply = port.read(1)
+    ok = reply == b"K"
+    print(f"weights: {len(words)} words ({len(data) - 1} bytes) in {time.time() - start:.2f} s:",
+          "ok" if ok else f"FAILED (got {reply!r})")
+    return 0 if ok else 1
+
+
 def cmd_ping(args):
     with open_port(args) as port:
         port.reset_input_buffer()
@@ -131,7 +148,7 @@ def cmd_frames(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["ping", "run", "cycles", "frames"])
+    ap.add_argument("command", choices=["ping", "run", "cycles", "weights", "frames"])
     ap.add_argument("--port", help="serial device of the board's USB bridge")
     ap.add_argument("--baud", type=int, default=3_000_000)
     ap.add_argument("--timeout", type=float, default=2.0)
@@ -141,7 +158,7 @@ def main():
     if args.command != "frames" and not args.port:
         ap.error("--port is required to talk to a board")
     return {"ping": cmd_ping, "run": cmd_run, "cycles": cmd_cycles,
-            "frames": cmd_frames}[args.command](args)
+            "weights": cmd_weights, "frames": cmd_frames}[args.command](args)
 
 
 if __name__ == "__main__":

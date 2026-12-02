@@ -260,8 +260,39 @@ the cycle counts the board reports are exactly the simulated ones. The round
 trip is mostly the UART: an MNIST image is 1,569 bytes, a CIFAR-10 image
 9,249.
 
-The residual network does not fit this board: its weights alone need more
-block RAM than the device has.
+The residual network's weights (130.8 KB) need more block RAM than the
+device has, so it runs with its weights in the 64 Mbit SDRAM inside the
+GW2AR-18 (`make fpga NET=build/resnet SDRAM=1`). The accelerator then keeps
+one layer's weights on chip (4,608 words, the largest layer) and, before each
+layer, the wrapper copies that layer from SDRAM. The SDRAM is volatile, so
+after loading the bitstream the host sends the weights once
+(`tools/host.py weights`, 0.43 s at 3 Mbaud); there is no demo image in this
+mode. On the board:
+
+| Residual CIFAR-10 network, weights in SDRAM | |
+|---|---|
+| Block RAM (of 46) | 44 |
+| LUT4 (of 20,736) | 5,095 |
+| Timing (27 MHz required) | 79 MHz |
+| Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
+| On the board: test images, mismatches with the golden model | 10,000, 0 |
+| On the board: accuracy | 87.72% |
+| Accelerator cycles per inference, read from the board | 2,466,058 (2,164,644 computing, the rest loading weights) |
+| Inference time at 27 MHz | 91.3 ms |
+| Round trip per image over the 3 Mbaud UART | 124.6 ms |
+
+Loading the weights costs 14% on top of the computation, because the SDRAM
+controller (`fpga/sdram.sv`) is deliberately simple: one 32-bit access at a
+time, each with its own row activation, about 9 cycles per access. The
+cycle count in this mode includes the loading, and depends slightly on where
+SDRAM refreshes fall, so it is not exactly the simulated one. To fit the
+cache, the per-channel parameters are built from logic instead of block RAM.
+
+`tb_nn_accel` checks the same mechanism without an FPGA: `make sim WEXT=1`
+builds the accelerator with `W_EXT` set and has the testbench play the
+loader, layer by layer, from `wseg.hex`, which the compiler now writes next
+to the weights. `make sdram-test` builds a separate bitstream that writes and
+reads back the whole SDRAM; it passes on the board.
 
 Sizing matters: with power-of-two memories the CIFAR-10 network needs about
 48 block RAMs and does not fit. Overlap packing costs some of that back: the
@@ -303,6 +334,7 @@ UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 | `P` | `K` |
 | `I` + 196 input words, 8 bytes each, little-endian | class (1 byte) + 10 logits, int32 little-endian |
 | `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
+| `W` + every weight word, 8 bytes each, little-endian (`SDRAM=1` builds only) | `K` |
 
 A command that stalls for 125 ms is dropped, so a lost byte cannot leave the
 link out of step.

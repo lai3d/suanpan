@@ -18,6 +18,11 @@
 // GATE: the synthesized netlist has no parameters, so it runs with the real
 // power-on delay, baud rate and timeout. The stalled-image test is skipped
 // there because the real timeout is millions of cycles.
+//
+// SDRAM (compile with -DSDRAM; the design must be built with SDRAM = 1): the
+// weights live in SDRAM, modelled by tb/sdram_model.sv. The testbench sends
+// them with 'W' first and expects 'K'. There is no demo image, so the
+// power-on and button checks are skipped.
 `timescale 1ns/1ps
 module tb_fpga_top;
     `include "net_params.vh"
@@ -30,15 +35,37 @@ module tb_fpga_top;
     logic [5:0] led;
     always #18.5 clk = ~clk;   // 27 MHz
 
+    wire        s_clk, s_cke, s_cs_n, s_cas_n, s_ras_n, s_we_n;
+    wire [3:0]  s_dqm;
+    wire [10:0] s_addr;
+    wire [1:0]  s_ba;
+    wire [31:0] s_dq;
+`ifdef SDRAM
+    localparam bit USE_SDRAM = 1'b1;
+`else
+    localparam bit USE_SDRAM = 1'b0;
+`endif
+
 `ifdef GATE
     localparam int CPB_DEFAULT = 9;
-    top dut (.clk(clk), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led));
+    top dut (
 `else
     localparam int CPB_DEFAULT = 8;
     localparam int TIMEOUT     = 4000;
-    top #(.POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT)) dut (
-        .clk, .btn, .uart_rx, .uart_tx, .led);
+    top #(.POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT),
+          .SDRAM(USE_SDRAM), .SDRAM_INIT(200)) dut (
 `endif
+        .clk(clk), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led),
+        .O_sdram_clk(s_clk), .O_sdram_cke(s_cke), .O_sdram_cs_n(s_cs_n),
+        .O_sdram_cas_n(s_cas_n), .O_sdram_ras_n(s_ras_n), .O_sdram_wen_n(s_we_n),
+        .O_sdram_dqm(s_dqm), .O_sdram_addr(s_addr), .O_sdram_ba(s_ba),
+        .IO_sdram_dq(s_dq));
+
+    // 2^16 words: twice the weight words of any network this board runs
+    sdram_model #(.MEM_AW(16)) u_mem (
+        .clk(s_clk), .cke(s_cke), .cs_n(s_cs_n), .ras_n(s_ras_n), .cas_n(s_cas_n),
+        .we_n(s_we_n), .addr(s_addr), .ba(s_ba), .dqm(s_dqm), .dq(s_dq));
+    logic [63:0] weights [0:NET_W_WORDS-1];
 
     logic [63:0] images   [0:MAX_N*IN_WORDS-1];
     logic [7:0]  g_class  [0:MAX_N-1];
@@ -132,6 +159,17 @@ module tb_fpga_top;
         end else $display("%0s: cycle count %0d matches the busy LED", what, c);
     endtask
 
+    task automatic upload_weights();
+        logic [7:0] b; logic ok;
+        send_byte("W");
+        for (int w = 0; w < NET_W_WORDS; w++)
+            for (int k = 0; k < 8; k++) send_byte(weights[w][k*8 +: 8]);
+        recv_byte(b, ok, 40 * cpb + 2000);
+        if (!ok || b !== "K") begin
+            $display("FAIL: weight upload answered %0h ok=%0d", b, ok); errors++;
+        end else $display("weights: %0d words uploaded to SDRAM", NET_W_WORDS);
+    endtask
+
     task automatic wait_result(input string what);
         int guard = 0;
         while (led[5] !== 1'b0 && guard < 2000000) begin @(posedge clk); guard++; end
@@ -157,9 +195,21 @@ module tb_fpga_top;
         $readmemh({NET_DIR, "/images.hex"}, images);
         $readmemh({NET_DIR, "/golden_class.hex"}, g_class);
         $readmemh({NET_DIR, "/golden_logits.hex"}, g_logits);
+        $readmemh({NET_DIR, "/weights.hex"}, weights);
 
-        wait_result("power-on");
-        ping("after power-on");
+        if (USE_SDRAM) begin
+            // reset, then the SDRAM's power-up wait ('W' is ignored until then)
+`ifdef GATE
+            repeat (90000) @(posedge clk);
+`else
+            repeat (1000) @(posedge clk);
+`endif
+            ping("after power-on");
+            upload_weights();
+        end else begin
+            wait_result("power-on");
+            ping("after power-on");
+        end
 
         // images 1..n: image 0 is the one already in ROM
         for (int i = 1; i <= n; i++) begin
@@ -178,11 +228,19 @@ module tb_fpga_top;
 `endif
 
         // button: long enough to pass the debouncer, expect the ROM image again
-        clear_busy();
-        btn = 1;
-        while (led[5] === 1'b0) @(posedge clk);
-        wait_result("after button press");
-        check_cycles("after button press");
+        if (!USE_SDRAM) begin
+            clear_busy();
+            btn = 1;
+            while (led[5] === 1'b0) @(posedge clk);
+            wait_result("after button press");
+            check_cycles("after button press");
+        end
+        if (u_mem.errors != 0) begin
+            $display("FAIL: %0d SDRAM protocol errors", u_mem.errors); errors++;
+        end
+        if (USE_SDRAM)
+            $display("SDRAM: %0d writes, %0d reads, %0d refreshes",
+                     u_mem.writes, u_mem.reads, u_mem.refreshes);
 
         if (errors == 0) $display("RESULT: PASS");
         else             $display("RESULT: FAIL");

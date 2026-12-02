@@ -7,6 +7,12 @@
 //   +MEM=<dir>   directory with the exported images (default build/cnn)
 //   +N=<count>   number of images to run (default 100)
 //   +VCD         dump waves to build/tb.vcd
+//
+// WEXT (compile with -DWEXT): the accelerator is built with W_EXT = 1, and
+// the testbench plays the host that loads each layer's weights from wseg.hex
+// into the weight memory while the accelerator waits, as the FPGA wrapper
+// does from SDRAM. The weight memory starts as X, so a word read that was
+// not loaded shows up as a mismatch.
 `timescale 1ns/1ps
 module tb_nn_accel;
     localparam int P          = 8;
@@ -31,17 +37,67 @@ module tb_nn_accel;
     logic [7:0]         class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
+    // per-layer weight loading (WEXT only)
+    localparam int W_AW = 14;
+    logic               wl_wait, wl_ready = 0;
+    logic [4:0]         wl_layer;
+    logic [19:0]        wl_base;
+    logic               w_we = 0;
+    logic [W_AW-1:0]    w_waddr = 0;
+    logic [63:0]        w_wdata = 0;
+
     // GATE: a synthesized netlist has no parameters and no named memories;
     // its weight and bias ROMs are baked in at synthesis time.
 `ifdef GATE
     nn_accel dut (
+`elsif WEXT
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1)) dut (
 `else
-    nn_accel #(.P(P), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
         .start, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
+
+`ifdef WEXT
+    // the host side: all weights, and where each layer's are
+    logic [63:0] wfull [0:(1 << W_AW) - 1];
+    logic [39:0] wseg  [0:MAX_LAYERS-1];
+    bit          wl_busy = 0;
+    int          wl_i, wl_n, wl_delay, wl_bad = 0;
+    longint      wl_loads = 0, wl_words = 0;
+    always @(posedge clk) begin
+        w_we     <= 0;
+        wl_ready <= 0;
+        if (wl_wait && !wl_busy && !wl_ready) begin
+            if (wl_base !== wseg[wl_layer][39:20]) begin
+                if (wl_bad < 10) $display("WEXT: layer %0d asks for base %0d, wseg says %0d",
+                                          wl_layer, wl_base, wseg[wl_layer][39:20]);
+                wl_bad++;
+            end
+            wl_busy  <= 1;
+            wl_i     <= 0;
+            wl_n     <= int'(wseg[wl_layer][19:0]);
+            wl_delay <= 3;          // the SDRAM does not answer at once either
+        end else if (wl_busy) begin
+            if (wl_delay > 0) begin
+                wl_delay <= wl_delay - 1;
+            end else if (wl_i < wl_n) begin
+                w_we    <= 1;
+                w_waddr <= W_AW'(wl_i);
+                w_wdata <= wfull[int'(wseg[wl_layer][39:20]) + wl_i];
+                wl_i    <= wl_i + 1;
+                wl_words++;
+            end else begin
+                wl_ready <= 1;
+                wl_busy  <= 0;
+                wl_loads++;
+            end
+        end
+    end
+`endif
 
     logic [207:0] cfg_rom  [0:MAX_LAYERS-1];
     logic [31:0]  meta     [0:2];            // in_words, n_layers, n_out
@@ -75,7 +131,12 @@ module tb_nn_accel;
             $dumpvars(0, tb_nn_accel);
         end
         // weight and parameter memories are ROM images on the chip
-`ifndef GATE
+`ifdef WEXT
+        $readmemh({mem, "/weights.hex"}, wfull);
+        $readmemh({mem, "/wseg.hex"}, wseg);
+        $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
+`elsif GATE
+`else
         $readmemh({mem, "/weights.hex"}, dut.u_wmem.mem);
         $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
 `endif
@@ -134,7 +195,14 @@ module tb_nn_accel;
         $display("logits checked    : %0d (expected %0d)", logits_seen, n * n_out);
         $display("mismatches        : %0d", errors);
         $display("accuracy vs label : %0d / %0d", correct, n);
+`ifdef WEXT
+        $display("cycles / inference: %0d (including weight loading)", busy_cycles / longint'(n));
+        $display("weight loads      : %0d layers, %0d words per inference",
+                 wl_loads / longint'(n), wl_words / longint'(n));
+        errors += wl_bad;
+`else
         $display("cycles / inference: %0d (compute only)", busy_cycles / longint'(n));
+`endif
         if (errors == 0 && logits_seen == n * n_out) $display("RESULT: PASS");
         else                                         $display("RESULT: FAIL");
         $finish;
