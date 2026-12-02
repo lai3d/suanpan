@@ -29,7 +29,11 @@ jobs:
         run: pip install -r requirements.txt
 
       # Recent Icarus Verilog, Verilator and Yosys in one bundle.
+      # Authenticated, so the action's API call is not rate-limited with
+      # other jobs that share the runner's IP address.
       - uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tool versions
         run: |
