@@ -4,11 +4,15 @@
 // Datapath (per output value):
 //     acc  = sum(w_int8 * x_int8) + bias    P products per cycle
 //     hidden layer: y = clamp((acc * M + 2^(S-1)) >>> S, 0, 127)  -> next buffer
+//                   (a linear layer, without ReLU, clamps to -128..127 instead)
 //     last layer  : raw acc streamed out as a logit, argmax tracked
 //     pooling     : y = lane-wise maximum over the window, written as a word
 //     shortcut    : a hidden layer can add another layer's output x before the
 //                   clamp:  y = clamp((acc * M + ((x * K) << (S-14)) + 2^(S-1)) >>> S, 0, 127)
 // bias, M and S come from one parameter word per output channel; K is per layer.
+// Stored activations are signed int8. A layer with ReLU only produces 0..127,
+// which reads the same as signed, so pooling compares and the shortcut x are
+// always signed.
 //
 // Timing: everything after address generation is a feed-forward pipeline.
 // The MAC loop has four stages (register operands, multiply, adder tree,
@@ -61,6 +65,7 @@
 //     [179:178] skip_buf   activation buffer holding the shortcut tensor
 //     [180]     skip_en    add the shortcut (residual connection)
 //     [196:181] skip_mult  K, the shortcut's scale as a fraction of 2^14
+//     [197]     lin        no ReLU: clamp the output to -128..127, not 0..127
 //
 // Parameter word, one per output channel: [31:0] bias, [47:32] M, [53:48] S.
 //
@@ -161,7 +166,7 @@ module nn_accel #(
     logic [15:0] c_step_y, c_org;
     logic [7:0]  c_in_w, c_in_h, c_ow_last, c_oh_last;
     logic [19:0] c_w_base;
-    logic        c_pool, c_last, c_sken;
+    logic        c_pool, c_last, c_sken, c_lin;
     logic [1:0]  c_src, c_dst, c_skb;   // buffers: read, write, shortcut
     logic [15:0] c_skm;                 // shortcut multiplier K
 
@@ -300,13 +305,12 @@ module nn_accel #(
     dot_unit #(.P(P)) u_dot (.clk, .en(v1), .w(w_r), .x(a_r), .sum(dot));
 
     // ------------------------------------------------------------- pooling
-    // Lane-wise running maximum of the stage-0 words of one window.
-    // Activations are 0..127, so an unsigned compare is enough.
+    // Lane-wise running maximum of the stage-0 words of one window (signed).
     logic [P*8-1:0] pool_acc, pool_y, pw_data;
     logic           pw_v;
     always_comb begin
         for (int k = 0; k < P; k++)
-            pool_y[k*8 +: 8] = (f1 || a_r[k*8 +: 8] > pool_acc[k*8 +: 8])
+            pool_y[k*8 +: 8] = (f1 || $signed(a_r[k*8 +: 8]) > $signed(pool_acc[k*8 +: 8]))
                                ? a_r[k*8 +: 8] : pool_acc[k*8 +: 8];
     end
 
@@ -341,7 +345,7 @@ module nn_accel #(
     logic [15:0]        h_cnt;               // outputs handed off in this layer
     logic [LP-1:0]      p0_lane;             // lane of the shortcut byte
     logic [7:0]         p1_skip;
-    logic [23:0]        p2_sk;               // x * K
+    logic signed [24:0] p2_sk;               // x * K, x signed
     logic [P*8-1:0]     sk_lanes;
     assign sk_addr  = h_cnt[LP +: A_AW];
     assign sk_lanes = sk_q >> {p0_lane, 3'b000};
@@ -398,6 +402,7 @@ module nn_accel #(
             c_b_base    <= '0;
             c_pool      <= 1'b0;
             c_last      <= 1'b0;
+            c_lin       <= 1'b0;
             v0          <= 1'b0;
             v1          <= 1'b0;
             v2          <= 1'b0;
@@ -515,11 +520,11 @@ module nn_accel #(
                 p2_hi <= (35'(p1_pp[3]) <<< 8) + 35'(p1_pp[2]);
                 p2_lo <= (35'(p1_pp[1]) <<< 8) + 35'(p1_pp[0]);
                 p2_s  <= p1_s;
-                p2_sk <= p1_skip * c_skm;
+                p2_sk <= $signed(p1_skip) * $signed({1'b0, c_skm});
             end
             if (pv[2]) begin
                 p3_prod <= (48'(p2_hi) <<< 16) + 48'(p2_lo);
-                p3_rc   <= c_sken ? (48'(p2_sk) + 48'd8192) << (p2_s - 6'(SKIP_SHIFT))
+                p3_rc   <= c_sken ? (48'(p2_sk) + 48'sd8192) <<< (p2_s - 6'(SKIP_SHIFT))
                                   : 48'sd1 <<< (p2_s - 6'd1);
                 p3_s    <= p2_s;
             end
@@ -528,8 +533,16 @@ module nn_accel #(
                 p4_s   <= p3_s;
             end
             if (pv[4]) p5_shf <= p4_rnd >>> p4_s;
-            // negative -> 0; any bit above bit 6 set -> saturate at 127
-            if (pv[5]) q <= p5_shf[47] ? 8'd0 : (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
+            // ReLU: negative -> 0; any bit above bit 6 set -> saturate at 127.
+            // Linear: saturate at -128 / 127 unless bits 47..7 are all equal.
+            if (pv[5]) begin
+                if (!c_lin)
+                    q <= p5_shf[47] ? 8'd0 : (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
+                else if (p5_shf[47])
+                    q <= (&p5_shf[46:7]) ? p5_shf[7:0] : 8'h80;
+                else
+                    q <= (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
+            end
             if (pv[PN-1]) begin
                 out_word <= word_full ? '0 : out_word_n;
                 o_cnt    <= o_cnt + 16'd1;
@@ -583,6 +596,7 @@ module nn_accel #(
                     c_skb      <= cfg[179:178];
                     c_sken     <= cfg[180];
                     c_skm      <= cfg[196:181];
+                    c_lin      <= cfg[197];
                     if (W_EXT) state <= S_WWAIT;
                     else       state <= S_LAYER;
                 end

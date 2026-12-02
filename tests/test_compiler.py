@@ -54,8 +54,8 @@ def conv_ref(x, w, b, stride=1, pad=0):
 
 
 def run_imported(path, x_nchw):
-    shape, specs, fparams, links = onnx_io.from_onnx(path)
-    geo = nnc.geometry(shape, specs, links)
+    shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
+    geo = nnc.geometry(shape, specs, links, linear)
     return nnc.float_forward(geo, fparams, x_nchw.transpose(0, 2, 3, 1))
 
 
@@ -231,8 +231,9 @@ def test_residual_import_matches_reference():
     for swap in (False, True):
         nodes, r = residual_graph(swap)
         path = save(nodes, r, (8, 6, 6))
-        shape, specs, fparams, links = onnx_io.from_onnx(path)
+        shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
         assert links == [(0, None), (1, None), (2, 1), (3, None)], links
+        assert linear == []
         x = rng.random((3, 8, 6, 6)).astype(np.float32)
         r1 = np.maximum(conv_ref(x, r["w1"], r["b1"], 1, 1), 0)
         r2 = np.maximum(conv_ref(r1, r["w2"], r["b2"], 1, 1), 0)
@@ -245,7 +246,7 @@ def test_residual_import_matches_reference():
 
 def test_residual_quantized_and_buffers():
     nodes, r = residual_graph()
-    shape, specs, fparams, links = onnx_io.from_onnx(save(nodes, r, (8, 6, 6)))
+    shape, specs, fparams, links, _ = onnx_io.from_onnx(save(nodes, r, (8, 6, 6)))
     geo = nnc.geometry(shape, specs, links)
     # tensor 1 (the shortcut) must survive layers 1 and 2: three buffers in use
     assert nnc.allocate_buffers(geo) == [0, 1, 0, 2, None]
@@ -273,9 +274,11 @@ def test_residual_quantized_and_buffers():
 
 
 def test_residual_errors():
-    # a shortcut that has not been through ReLU could be negative
+    # the shortcut is conv1's output before its ReLU, while conv2 reads it
+    # after: one stored tensor cannot be both
     nodes, r = residual_graph(shortcut_relu=False)
-    expect_error("identity shortcut", lambda: onnx_io.from_onnx(save(nodes, r, (8, 6, 6))))
+    expect_error("also used before its ReLU",
+                 lambda: onnx_io.from_onnx(save(nodes, r, (8, 6, 6))))
     # four feature maps alive at once: two nested shortcuts
     specs = [("conv", 3, 1, 8, 1)] * 5 + [("fc", 3)]
     links = [(0, None), (1, None), (2, None), (3, 2), (4, 1), (5, None)]
@@ -289,6 +292,70 @@ def test_residual_errors():
     geo = nnc.geometry((6, 6, 8), [("conv", 3, 1, 8, 1), ("conv", 3, 1, 8, 1), ("fc", 3)],
                        [(0, None), (1, 0), (2, None)])
     assert not nnc.input_is_private(geo)
+
+
+def signed_graph():
+    """Layers without ReLU: conv1 (linear) -> relu(conv2) -> conv3 + conv1
+    (linear, a signed shortcut) -> MaxPool of signed values -> fc. The
+    shortcut is the later operand of Add, so the importer must pick conv3 to
+    absorb it by position, not by which side is bare."""
+    r = {k: rand(8, 8, 3, 3) for k in ("w1", "w2", "w3")}
+    r.update({k: rand(8) for k in ("b1", "b2", "b3")})
+    r["fw"], r["fb"] = rand(4, 8 * 3 * 3), rand(4)
+    conv = lambda i, src, dst: helper.make_node(
+        "Conv", [src, f"w{i}", f"b{i}"], [dst], kernel_shape=[3, 3], pads=[1, 1, 1, 1])
+    nodes = [conv(1, "input", "c1"),
+             conv(2, "c1", "c2"), helper.make_node("Relu", ["c2"], ["r2"]),
+             conv(3, "r2", "c3"),
+             helper.make_node("Add", ["c1", "c3"], ["s"]),
+             helper.make_node("MaxPool", ["s"], ["p"], kernel_shape=[2, 2], strides=[2, 2]),
+             helper.make_node("Flatten", ["p"], ["f"], axis=1),
+             helper.make_node("Gemm", ["f", "fw", "fb"], ["y"], transB=1)]
+    return nodes, r
+
+
+def test_linear_layers():
+    """Imported against numpy, then quantized: the integer model must use
+    negative activations and still track the float model."""
+    nodes, r = signed_graph()
+    path = save(nodes, r, (8, 6, 6))
+    shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
+    assert links == [(0, None), (1, None), (2, 1), (3, None), (4, None)], links
+    assert linear == [0, 2], linear
+    x = rng.random((3, 8, 6, 6)).astype(np.float32)
+    c1 = conv_ref(x, r["w1"], r["b1"], 1, 1)
+    r2 = np.maximum(conv_ref(c1, r["w2"], r["b2"], 1, 1), 0)
+    s = conv_ref(r2, r["w3"], r["b3"], 1, 1) + c1
+    p = s[:, :, :6, :6].reshape(3, 8, 3, 2, 3, 2).max((3, 5))
+    ref = p.reshape(3, -1) @ r["fw"].T + r["fb"]
+    assert np.allclose(run_imported(path, x), ref, atol=1e-3)
+
+    geo = nnc.geometry(shape, specs, links, linear)
+    assert [g["relu"] for g in geo] == [False, True, False, False, False]
+    a = rng.integers(0, 128, (400, 6, 6, 8))
+    q = nnc.quantize(geo, fparams, a)
+    t = [a]
+    for li, (g, qq) in enumerate(zip(geo, q)):
+        skip = None if g["add"] is None else t[g["add"]]
+        t.append(nnc.int_layer(t[g["src"]], g, qq, li == len(geo) - 1, skip))
+    for i in (1, 3, 4):                     # the signed tensors use their range
+        assert t[i].min() < -60 and t[i].max() > 60 and t[i].min() >= -128, (i, t[i].min())
+    weights, params, cfg = nnc.compile_program(geo, q)
+    assert [nnc.cfg_field(c, "lin") for c in cfg] == [1, 0, 1, 0, 0]
+    logits = nnc.float_forward(geo, fparams, a / 127.0)
+    top = np.sort(logits, 1)
+    clear = (top[:, -1] - top[:, -2]) > 0.25 * logits.std()
+    _, pred = nnc.golden(geo, q, a)
+    assert (pred == logits.argmax(1))[clear].mean() > 0.97
+
+    # the ONNX writer (chains only) emits no ReLU for them, and reading it
+    # back agrees
+    out = TMP / "lin.onnx"
+    chain = [("conv", 3, 1, 8, 1), ("pool", 2, 2), ("conv", 1, 1, 8), ("fc", 3)]
+    fp = [(rand(8, 72), rand(8)), None, (rand(8, 8), rand(8)), (rand(3, 72), rand(3))]
+    for lin in ([0], [2], [0, 2]):
+        onnx_io.to_onnx(out, (6, 6, 8), chain, fp, linear=lin)
+        assert onnx_io.from_onnx(out)[4] == lin
 
 
 def test_s2d_not_applied_when_unsafe():
@@ -332,8 +399,10 @@ def test_errors_are_explained():
     avg = helper.make_node("AveragePool", ["r"], ["p"], kernel_shape=[2, 2])
     expect_error("unsupported operator AveragePool",
                  lambda: onnx_io.from_onnx(save([conv, relu, avg, flat("p"), gemm], inits, (1, 8, 8))))
-    expect_error("without a ReLU",
-                 lambda: onnx_io.from_onnx(save([conv, flat("c"), gemm], inits, (1, 8, 8))))
+    # a raw output read by the next layer and then put through ReLU
+    expect_error("also used before its ReLU", lambda: onnx_io.from_onnx(save(
+        [conv, helper.make_node("Flatten", ["c"], ["f"], axis=1), gemm,
+         helper.make_node("Relu", ["c"], ["r"])], inits, (1, 8, 8))))
     dil = helper.make_node("Conv", ["input", "w", "b"], ["c"], kernel_shape=[3, 3], dilations=[2, 2])
     expect_error("dilation", lambda: onnx_io.from_onnx(save([dil, relu, flat("r"), gemm], inits, (1, 8, 8))))
     lop = helper.make_node("Conv", ["input", "w", "b"], ["c"], kernel_shape=[3, 3], pads=[1, 0, 1, 0])

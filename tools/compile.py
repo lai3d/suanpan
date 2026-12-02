@@ -62,7 +62,7 @@ def load_data(args):
 
 
 def compile_onnx(args):
-    input_shape, specs, fparams, links = onnx_io.from_onnx(args.model)
+    input_shape, specs, fparams, links, linear = onnx_io.from_onnx(args.model)
     raw_shape = input_shape
     calib, test, labels = load_data(args)
     if calib.shape[1:] != raw_shape or test.shape[1:] != raw_shape:
@@ -71,7 +71,7 @@ def compile_onnx(args):
     notes = []
 
     # float reference on the model exactly as imported
-    geo0 = nnc.geometry(input_shape, specs, links)
+    geo0 = nnc.geometry(input_shape, specs, links, linear)
     private = nnc.input_is_private(geo0)      # may the input layout be changed?
     float_pred = nnc.float_forward(geo0, fparams, test / 127.0).argmax(1)
 
@@ -93,7 +93,7 @@ def compile_onnx(args):
         calib, test = nnc.s2d_input(calib, s2d), nnc.s2d_input(test, s2d)
         notes.append("first convolution rewritten onto a space-to-depth input")
 
-    geo = nnc.geometry(input_shape, specs, links)
+    geo = nnc.geometry(input_shape, specs, links, linear)
     if not args.no_overlap and nnc.apply_overlap(geo):
         notes.append(f"first convolution reads overlap-packed input, "
                      f"{geo[0]['ovl']} pixels per word")

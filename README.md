@@ -132,10 +132,10 @@ What the compiler does:
   which is what the RTL is compared against.
 
 Requirements on the model: one input; a chain of layers, optionally with
-residual connections whose shortcut is an identity (a tensor that has already
-been through ReLU); images scaled to [0, 1] with no other normalization; ReLU
-after every hidden convolution or fully-connected layer; raw logits at the
-end. Anything else is rejected with
+residual connections whose shortcut is an earlier stored tensor; images
+scaled to [0, 1] with no other normalization; a hidden convolution or
+fully-connected layer may be followed by ReLU or not (without it the layer is
+linear and its output signed, -128..127); raw logits at the end. Anything else is rejected with
 an explanation rather than compiled approximately.
 
 The compiler is tested against itself: the networks trained by
@@ -149,10 +149,10 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 22,354 combinational + 1,608 flip-flops |
-| Logic area | 157,263 µm² (0.157 mm²), 26% of it sequential |
-| Longest combinational path | 2.6 ns → roughly 380 MHz |
-| Time per inference at that clock | MNIST CNN ≈ 22 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.0 ms, residual network ≈ 5.6 ms |
+| Standard cells | 22,820 combinational + 1,616 flip-flops |
+| Logic area | 158,536 µm² (0.159 mm²), 26% of it sequential |
+| Longest combinational path | 2.7 ns → roughly 375 MHz |
+| Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
 | Memory as configured | 1,473 kbit: weights 1,049 kbit, 3 × 131 kbit activations, 28 kbit parameters, 3 kbit layer table |
 | Memory the MNIST CNN alone needs | 109 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 3 kbit layer table |
 
@@ -179,7 +179,8 @@ comparable.
 | 6. Padding, max pooling, per-channel requantization | 2.6 ns | 141,917 µm² | 6,379 | 11,355 |
 | 7. Larger memories (2,048-word buffers, 256 parameter words) | 2.6 ns | 142,457 µm² | 6,379 | 11,355 |
 | 8. Overlap-packed input (compiler only, same hardware) | 2.6 ns | 142,457 µm² | 6,379 | 8,651 |
-| 9. Current: residual connections (third buffer, shortcut add, 16 layers) | 2.6 ns | 157,263 µm² | 6,379 | 8,651 |
+| 9. Residual connections (third buffer, shortcut add, 16 layers) | 2.6 ns | 157,263 µm² | 6,379 | 8,651 |
+| 10. Current: layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -213,6 +214,14 @@ What each step changed in the RTL:
   reads and writes instead of alternating; a shortcut path in the post
   pipeline (one more multiplier and a shifter) that adds another layer's
   output before the clamp; a layer table of 16 entries. Logic grows by 10%.
+
+- **10**: a layer can skip its ReLU (the `lin` bit of the descriptor): its
+  output saturates to -128..127 instead of 0..127. Every stored activation is
+  now read as signed, which changes nothing for a tensor after ReLU (0..127
+  reads the same), so max pooling compares and the shortcut is multiplied as
+  signed. This is the first step towards transformers, whose residual stream
+  and Q, K, V are signed. Synthesized with the same Yosys, the previous
+  version is 157,616 µm² and 2.61 ns, so the change costs about 900 µm².
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -422,7 +431,7 @@ flowchart LR
         hmul[× M<br/>four 9×17 multipliers]
         comb[Recombine, 2 stages]
         rnd[Round and shift by S]
-        clamp[Clamp to 0..127]
+        clamp[Clamp to 0..127,<br/>or -128..127 without ReLU]
         hmul --> comb --> rnd --> clamp
     end
 
@@ -479,8 +488,8 @@ expressed.
   the clamp.
 
 Limits: pooling is max only; a network has at most 16 layers and at most
-three feature maps alive at once; shortcuts must be identity shortcuts,
-because activations are stored after ReLU and cannot be negative; convolution
+three feature maps alive at once; a shortcut is a stored tensor, added
+before the clamp; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 
