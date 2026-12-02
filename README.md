@@ -272,18 +272,20 @@ mode. On the board:
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 5,095 |
-| Timing (27 MHz required) | 79 MHz |
+| LUT4 (of 20,736) | 5,081 |
+| Timing (27 MHz required) | 74 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
-| Accelerator cycles per inference, read from the board | 2,466,058 (2,164,644 computing, the rest loading weights) |
-| Inference time at 27 MHz | 91.3 ms |
-| Round trip per image over the 3 Mbaud UART | 124.6 ms |
+| Accelerator cycles per inference, read from the board | 2,199,094 (2,164,644 computing, the rest loading weights) |
+| Inference time at 27 MHz | 81.4 ms |
+| Round trip per image over the 3 Mbaud UART | 116.4 ms |
 
-Loading the weights costs 14% on top of the computation, because the SDRAM
-controller (`fpga/sdram.sv`) is deliberately simple: one 32-bit access at a
-time, each with its own row activation, about 9 cycles per access. The
+Loading the weights costs 1.6% on top of the computation. The SDRAM
+controller (`fpga/sdram.sv`) keeps a row open and streams one 32-bit word
+per cycle within it, so a layer arrives at about 1.05 cycles per 32-bit
+word, row changes and refreshes included. (The first version opened and
+closed a row for every word, about 9 cycles each, and cost 14%.) The
 cycle count in this mode includes the loading, and depends slightly on where
 SDRAM refreshes fall, so it is not exactly the simulated one. To fit the
 cache, the per-channel parameters are built from logic instead of block RAM.
@@ -292,7 +294,7 @@ cache, the per-channel parameters are built from logic instead of block RAM.
 builds the accelerator with `W_EXT` set and has the testbench play the
 loader, layer by layer, from `wseg.hex`, which the compiler now writes next
 to the weights. `make sdram-test` builds a separate bitstream that writes and
-reads back the whole SDRAM; it passes on the board.
+reads back the whole SDRAM (8 MB in 0.17 s); it passes on the board.
 
 Sizing matters: with power-of-two memories the CIFAR-10 network needs about
 48 block RAMs and does not fit. Overlap packing costs some of that back: the

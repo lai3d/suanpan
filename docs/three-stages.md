@@ -61,7 +61,7 @@ network, with no mismatch. The cycle counts read back from the board equal
 the simulated ones: an MNIST image takes 0.32 ms at 27 MHz, a CIFAR-10 image
 14.7 ms. The residual CIFAR-10 network does not fit the board's block RAM,
 so its weights live in the board's SDRAM and are copied on chip one layer at
-a time: all 10,000 test images give the golden logits (87.72%), at 91.3 ms
+a time: all 10,000 test images give the golden logits (87.72%), at 81.4 ms
 per image.
 
 An FPGA is not a small ASIC. It is slower and far less power-efficient than

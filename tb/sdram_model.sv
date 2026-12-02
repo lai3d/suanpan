@@ -6,9 +6,11 @@
 //   - read data for a READ at edge k is driven from T_AC after edge k+CL-1
 //     until T_OH after edge k+CL, so a controller samples it at edge k+CL,
 //     and the bus is high-impedance outside that window;
+//     between two back-to-back reads the bus is X from tOH to tAC;
 //   - protocol errors (access to a closed row, ACTIVE on an open bank,
 //     REFRESH with a bank open, access before MRS, too little time between
-//     commands) are counted in `errors` and reported.
+//     commands: tRCD, tRC, tRFC, tRP, tWR, tRAS; a WRITE while read data is
+//     on the bus) are counted in `errors` and reported.
 // Only the low MEM_AW bits of the word address are stored, to keep the model
 // small; the rest must be zero.
 `timescale 1ns/1ps
@@ -32,6 +34,9 @@ module sdram_model #(
     logic        open_  [0:3];
     logic [10:0] row    [0:3];
     longint      t_act  [0:3];   // cycle of the last ACTIVE per bank
+    longint      t_pre  [0:3];   // ... PRECHARGE
+    longint      t_wr   [0:3];   // ... WRITE
+    longint      t_rd_last = -100;  // cycle whose read data is the latest
     longint      cyc = 0;
     longint      t_ref = -100;
     int          cl = 0;         // 0 until the mode register is set
@@ -47,7 +52,9 @@ module sdram_model #(
     logic        rq_v    [0:7];
 
     initial begin
-        for (int b = 0; b < 4; b++) begin open_[b] = 0; t_act[b] = -100; end
+        for (int b = 0; b < 4; b++) begin
+            open_[b] = 0; t_act[b] = -100; t_pre[b] = -100; t_wr[b] = -100;
+        end
         for (int i = 0; i < 8; i++) rq_v[i] = 0;
     end
 
@@ -74,6 +81,7 @@ module sdram_model #(
         slot = int'(cyc % 8);
         if (rq_v[slot]) begin
             rq_v[slot] = 0;
+            if (dq_en) dq_drv <= #(T_OH) 'x;
             dq_drv <= #(T_AC) rq_data[slot];
             dq_en  <= #(T_AC) 1'b1;
         end else if (dq_en) begin
@@ -88,6 +96,7 @@ module sdram_model #(
                     if (open_[ba]) err($sformatf("ACTIVE on open bank %0d", ba));
                     if (cyc - t_act[ba] < 2) err("ACTIVE too soon after ACTIVE (tRC)");
                     if (cyc - t_ref < 2) err("ACTIVE too soon after REFRESH (tRFC)");
+                    if (cyc - t_pre[ba] < 2) err("ACTIVE too soon after PRECHARGE (tRP)");
                     open_[ba] = 1; row[ba] = addr; t_act[ba] = cyc;
                 end
                 3'b101, 3'b100: begin                             // READ / WRITE
@@ -96,17 +105,24 @@ module sdram_model #(
                     if (we_n) begin
                         rq_data[(cyc + cl - 1) % 8] = mem[word_addr(ba, row[ba], addr[7:0])];
                         rq_v[(cyc + cl - 1) % 8]    = 1;
+                        t_rd_last = cyc + cl - 1;
                         reads++;
                     end else begin
                         if (dqm != 4'b0000) err("partial writes are not modelled");
+                        if (cyc <= t_rd_last + 1) err("WRITE while read data is on the bus");
+                        t_wr[ba] = cyc;
                         mem[word_addr(ba, row[ba], addr[7:0])] = dq;
                         writes++;
                     end
                     if (addr[10]) open_[ba] = 0;                  // auto-precharge
                 end
                 3'b010: begin                                     // PRECHARGE
-                    if (addr[10]) for (int b = 0; b < 4; b++) open_[b] = 0;
-                    else open_[ba] = 0;
+                    for (int b = 0; b < 4; b++)
+                        if (addr[10] || b == ba) begin
+                            if (open_[b] && cyc - t_wr[b] < 2) err("PRECHARGE too soon after WRITE (tWR)");
+                            if (open_[b] && cyc - t_act[b] < 2) err("PRECHARGE too soon after ACTIVE (tRAS)");
+                            open_[b] = 0; t_pre[b] = cyc;
+                        end
                 end
                 3'b001: begin                                     // REFRESH
                     for (int b = 0; b < 4; b++)
