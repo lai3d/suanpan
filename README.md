@@ -278,9 +278,12 @@ What has and has not been checked:
   residual network, which covers the shortcut path and the third buffer on
   hardware. A round trip takes 142 ms per MNIST image and 826 ms per CIFAR-10
   image, almost all of it the 115200-baud UART.
-- Not checked on the board: the button (its polarity is unverified, so the
-  wrapper re-runs on any change of the button), the LEDs, and writing to
-  flash (`make fpga-flash`).
+- The LEDs and the button work on the board. After power-up the LEDs show
+  the demo image's class (led[0], the LED next to button S1, is the least
+  significant bit); after an image of another class arrives over the UART,
+  pressing S1 brings the demo result back. The button's polarity is still
+  unknown, which does not matter because the wrapper re-runs on any change.
+  Writing to flash (`make fpga-flash`) has not been tried.
 
 UART protocol (8N1, 115200 baud by default; `BAUD=<rate> make fpga` to change):
 
