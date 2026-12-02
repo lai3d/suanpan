@@ -19,6 +19,8 @@
 //   'I' + NET_IN_WORDS*8 bytes  -> class (1 byte) + NET_N_OUT logits
 //         input words, each 8 bytes little-endian;   logits are int32,
 //         i.e. the image in buffer A's layout        little-endian
+//   'C'                         -> uint32, little-endian: clock cycles the
+//                                  accelerator was busy in the latest run
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
 // byte cannot leave the receiver out of step for good.
 //
@@ -27,7 +29,7 @@
 // time, relative to the repo root.
 module top #(
     parameter int POR_BITS  = 16,       // power-on reset length (2^POR_BITS cycles)
-    parameter int CLKS_PER_BIT = 234,   // 27 MHz / 115200 baud
+    parameter int CLKS_PER_BIT = 9,     // 27 MHz / 3,000,000 baud
     parameter int RX_TIMEOUT   = 3375000  // 125 ms at 27 MHz
 ) (
     input  logic       clk,           // 27 MHz
@@ -116,9 +118,17 @@ module top #(
     logic [31:0] logit_mem [0:15];
     always_ff @(posedge clk) if (logit_valid) logit_mem[logit_idx[3:0]] <= logit_data;
 
+    // busy cycles of the latest run, measured the way tb_nn_accel does
+    logic [31:0] run_cycles;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)     run_cycles <= '0;
+        else if (start) run_cycles <= '0;
+        else if (busy)  run_cycles <= run_cycles + 1'b1;
+    end
+
     // ------------------------------------------------------- sequencer
-    typedef enum logic [2:0] {
-        T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG
+    typedef enum logic [3:0] {
+        T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG, T_CYC
     } tstate_t;
     tstate_t     tstate;
     logic [11:0] cnt;          // layer index, then input word index
@@ -235,6 +245,9 @@ module top #(
                         tstate      <= T_CFG;
                     end else if (rx_valid && rx_data == "P") begin
                         tstate <= T_PONG;
+                    end else if (rx_valid && rx_data == "C") begin
+                        rcnt   <= '0;
+                        tstate <= T_CYC;
                     end else if (rx_valid && rx_data == "I") begin
                         have_result <= 1'b0;
                         from_uart   <= 1'b1;
@@ -267,6 +280,18 @@ module top #(
                     tx_data  <= "K";
                     tx_valid <= 1'b1;
                     tstate   <= T_IDLE;
+                end
+
+                T_CYC: if (tx_ready && !tx_valid) begin
+                    case (rcnt[1:0])
+                        2'd0:    tx_data <= run_cycles[7:0];
+                        2'd1:    tx_data <= run_cycles[15:8];
+                        2'd2:    tx_data <= run_cycles[23:16];
+                        default: tx_data <= run_cycles[31:24];
+                    endcase
+                    tx_valid <= 1'b1;
+                    rcnt     <= rcnt + 7'd1;
+                    if (rcnt == 7'd3) tstate <= T_IDLE;
                 end
 
                 default: tstate <= T_CFG;

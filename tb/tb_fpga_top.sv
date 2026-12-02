@@ -4,13 +4,15 @@
 //   power-on        LEDs show the golden class of the demo image
 //   ping            'P' -> 'K'
 //   images over UART (N of them): class and every logit match the golden model
+//   cycle count     'C' returns the busy cycles of the latest run, counted
+//                   here from the busy LED
 //   stalled image   a truncated command is dropped and the link recovers
 //   button          re-runs the demo image
 //
 // Compile with the network's directory on the include path (-Ibuild/cnn):
 // net_params.vh says how big the images are and where the vectors live.
 //
-//   +N=<count>   images to send over UART (default 3; 0 in GATE mode)
+//   +N=<count>   images to send over UART (default 3; 1 in GATE mode)
 //   +CPB=<n>     clocks per UART bit; must match the design under test
 //
 // GATE: the synthesized netlist has no parameters, so it runs with the real
@@ -29,7 +31,7 @@ module tb_fpga_top;
     always #18.5 clk = ~clk;   // 27 MHz
 
 `ifdef GATE
-    localparam int CPB_DEFAULT = 234;
+    localparam int CPB_DEFAULT = 9;
     top dut (.clk(clk), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led));
 `else
     localparam int CPB_DEFAULT = 8;
@@ -42,6 +44,13 @@ module tb_fpga_top;
     logic [7:0]  g_class  [0:MAX_N-1];
     logic [31:0] g_logits [0:MAX_N*N_OUT-1];
     int cpb, n, errors = 0;
+
+    // cycles with the busy LED (led[4], active low) lit, since the last clear
+    int  busy_seen = 0;
+    bit  busy_clear = 0;
+    always @(posedge clk)
+        if (busy_clear)         busy_seen <= 0;
+        else if (led[4] === 1'b0) busy_seen <= busy_seen + 1;
 
     // ------------------------------------------------------------ host UART
     task automatic send_byte(input logic [7:0] b);
@@ -101,6 +110,28 @@ module tb_fpga_top;
         end else $display("image %0d over UART: class %0d, %0d logits match", idx, cls, N_OUT);
     endtask
 
+    task automatic clear_busy();
+        busy_clear = 1; @(posedge clk); #1 busy_clear = 0;
+    endtask
+
+    task automatic check_cycles(input string what);
+        logic [7:0] b; logic ok;
+        logic [31:0] c;
+        int bad = 0;
+        fork
+            send_byte("C");
+            for (int k = 0; k < 4; k++) begin
+                recv_byte(b, ok, 40 * cpb + 2000);
+                if (!ok) bad++;
+                c[k*8 +: 8] = b;
+            end
+        join
+        if (bad != 0 || c !== busy_seen || busy_seen == 0) begin
+            $display("FAIL (%0s): cycle count %0d, busy LED lit %0d cycles", what, c, busy_seen);
+            errors++;
+        end else $display("%0s: cycle count %0d matches the busy LED", what, c);
+    endtask
+
     task automatic wait_result(input string what);
         int guard = 0;
         while (led[5] !== 1'b0 && guard < 2000000) begin @(posedge clk); guard++; end
@@ -119,7 +150,7 @@ module tb_fpga_top;
     initial begin
         if (!$value$plusargs("CPB=%d", cpb)) cpb = CPB_DEFAULT;
 `ifdef GATE
-        if (!$value$plusargs("N=%d", n)) n = 0;
+        if (!$value$plusargs("N=%d", n)) n = 1;
 `else
         if (!$value$plusargs("N=%d", n)) n = 3;
 `endif
@@ -131,7 +162,11 @@ module tb_fpga_top;
         ping("after power-on");
 
         // images 1..n: image 0 is the one already in ROM
-        for (int i = 1; i <= n; i++) classify(i);
+        for (int i = 1; i <= n; i++) begin
+            clear_busy();
+            classify(i);
+            check_cycles($sformatf("image %0d", i));
+        end
 
 `ifndef GATE
         // a command that stalls must be dropped, and the link must recover
@@ -143,9 +178,11 @@ module tb_fpga_top;
 `endif
 
         // button: long enough to pass the debouncer, expect the ROM image again
+        clear_busy();
         btn = 1;
         while (led[5] === 1'b0) @(posedge clk);
         wait_result("after button press");
+        check_cycles("after button press");
 
         if (errors == 0) $display("RESULT: PASS");
         else             $display("RESULT: FAIL");

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Tang Nano 20K demo with the open-source Gowin flow.
-#   usage: [NET=build/cnn] [BAUD=115200] [OUT=build/fpga] fpga/tangnano20k/build.sh
+#   usage: [NET=build/cnn] [BAUD=3000000] [OUT=build/fpga] fpga/tangnano20k/build.sh
 #          (run from the repo root)
 # NET is the compiled network's directory; its net_params.vh sizes the
 # memories and names the images.
@@ -9,7 +9,7 @@
 set -e
 NET=${NET:-build/cnn}
 OUT=${OUT:-build/fpga}
-BAUD=${BAUD:-115200}
+BAUD=${BAUD:-3000000}
 CLKS_PER_BIT=$((27000000 / BAUD))
 DEVICE=GW2AR-LV18QN88C8/I7
 FAMILY=GW2A-18C

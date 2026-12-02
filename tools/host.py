@@ -2,15 +2,18 @@
 
     python tools/host.py --port /dev/tty.usbserial-XXXX ping
     python tools/host.py --port /dev/tty.usbserial-XXXX run [--n 100]
+    python tools/host.py --port /dev/tty.usbserial-XXXX cycles
     python tools/host.py frames [--n 3]         # no board: show what would be sent
 
 `run` sends MNIST test images to the board and compares the returned class
 and logits with the golden model exported by `make model`, the same check the
-simulation testbench makes.
+simulation testbench makes. It ends by reading the accelerator's cycle count
+for the last image.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
     'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
+    'C'                      -> uint32 (LE): busy clock cycles of the latest run
 
 n_out is the network's output count, read from meta.hex.
 """
@@ -49,6 +52,31 @@ def open_port(args):
     return serial.Serial(args.port, args.baud, timeout=args.timeout)
 
 
+CLOCK_HZ = 27_000_000
+
+
+def read_cycles(port):
+    port.write(b"C")
+    reply = port.read(4)
+    return struct.unpack("<I", reply)[0] if len(reply) == 4 else None
+
+
+def print_cycles(cycles):
+    if cycles is None:
+        print("cycles            : no reply")
+    else:
+        print(f"cycles            : {cycles} per inference "
+              f"({cycles / CLOCK_HZ * 1000:.3f} ms at {CLOCK_HZ // 1_000_000} MHz)")
+
+
+def cmd_cycles(args):
+    with open_port(args) as port:
+        port.reset_input_buffer()
+        cycles = read_cycles(port)
+    print_cycles(cycles)
+    return 0 if cycles is not None else 1
+
+
 def cmd_ping(args):
     with open_port(args) as port:
         port.reset_input_buffer()
@@ -82,11 +110,13 @@ def cmd_run(args):
                 if bad <= 10:
                     print(f"image {i}: MISMATCH class {reply[0]} (golden {classes[i]})")
             correct += reply[0] == labels[i]
-    took = time.time() - start
+        took = time.time() - start
+        cycles = read_cycles(port)
     print(f"images sent       : {len(frames)}")
     print(f"mismatches        : {bad}")
     print(f"accuracy vs label : {correct} / {len(frames)}")
     print(f"time              : {took:.1f} s ({took / len(frames) * 1000:.1f} ms per image)")
+    print_cycles(cycles)
     print("RESULT:", "PASS" if bad == 0 else "FAIL")
     return 0 if bad == 0 else 1
 
@@ -101,16 +131,17 @@ def cmd_frames(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["ping", "run", "frames"])
+    ap.add_argument("command", choices=["ping", "run", "cycles", "frames"])
     ap.add_argument("--port", help="serial device of the board's USB bridge")
-    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--baud", type=int, default=3_000_000)
     ap.add_argument("--timeout", type=float, default=2.0)
     ap.add_argument("--n", type=int, default=100, help="number of test images")
     ap.add_argument("--mem", type=Path, default=ROOT / "build" / "cnn")
     args = ap.parse_args()
     if args.command != "frames" and not args.port:
         ap.error("--port is required to talk to a board")
-    return {"ping": cmd_ping, "run": cmd_run, "frames": cmd_frames}[args.command](args)
+    return {"ping": cmd_ping, "run": cmd_run, "cycles": cmd_cycles,
+            "frames": cmd_frames}[args.command](args)
 
 
 if __name__ == "__main__":

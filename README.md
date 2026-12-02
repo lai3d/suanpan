@@ -246,10 +246,19 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 3,236 | 3,752 | 3,643 |
-| Timing (27 MHz required) | 79 MHz | 82 MHz | 85 MHz |
-| Routed netlist in gate-level simulation | pass | not run | pass |
-| On the board: images, mismatches with the golden model | 1,000, 0 | not run | 200, 0 |
+| LUT4 (of 20,736) | 3,331 | 3,811 | 3,685 |
+| Timing (27 MHz required) | 82 MHz | 79 MHz | 78 MHz |
+| Routed netlist in gate-level simulation | pass | pass | pass |
+| On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
+| On the board: accuracy | 98.60% | 98.89% | 80.54% |
+| Accelerator cycles per inference, read from the board | 8,651 | 79,807 | 398,166 |
+| Inference time at 27 MHz | 0.32 ms | 2.96 ms | 14.7 ms |
+| Round trip per image over the 3 Mbaud UART | 6.0 ms | 32.4 ms | 50.2 ms |
+
+Every logit matches, so the accuracy on the board is the INT8 accuracy, and
+the cycle counts the board reports are exactly the simulated ones. The round
+trip is mostly the UART: an MNIST image is 1,569 bytes, a CIFAR-10 image
+9,249.
 
 The residual network does not fit this board: its weights alone need more
 block RAM than the device has.
@@ -270,14 +279,15 @@ What has and has not been checked:
   (`make fpga-gatesim`), using behavioural models of the Gowin block RAM and
   multipliers written for this repo. Those models follow Yosys' own mapping
   conventions; they are not vendor models.
+- The placed-and-routed netlist of all three networks also receives an image
+  over the UART at the real baud rate, returns the golden logits, and reports
+  the same cycle count as the RTL.
 - **It runs on a physical Tang Nano 20K**, loaded into SRAM with
-  `make fpga-load`. `tools/host.py run` sent test images over the UART and
-  every class and every logit matched the golden model: 1,000 images of the
-  MNIST CNN (985 correct against the labels), 200 of the CIFAR-10 CNN (160
-  correct), and all 200 test inputs of `build/restest`, the small random
-  residual network, which covers the shortcut path and the third buffer on
-  hardware. A round trip takes 142 ms per MNIST image and 826 ms per CIFAR-10
-  image, almost all of it the 115200-baud UART.
+  `make fpga-load`. `tools/host.py run` sent the whole test set of each
+  network in the table over the UART, and every class and every logit matched
+  the golden model. So did all 200 test inputs of `build/restest`, the small
+  random residual network, which covers the shortcut path and the third
+  buffer on hardware (7,979 cycles on the board, as in simulation).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -285,12 +295,14 @@ What has and has not been checked:
   unknown, which does not matter because the wrapper re-runs on any change.
   Writing to flash (`make fpga-flash`) has not been tried.
 
-UART protocol (8N1, 115200 baud by default; `BAUD=<rate> make fpga` to change):
+UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
+`host.py --baud` to change; 1M, 1.5M and 3M baud were tested on the board):
 
 | Host sends | Board replies |
 |---|---|
 | `P` | `K` |
 | `I` + 196 input words, 8 bytes each, little-endian | class (1 byte) + 10 logits, int32 little-endian |
+| `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
 
 A command that stalls for 125 ms is dropped, so a lost byte cannot leave the
 link out of step.
@@ -431,6 +443,7 @@ make fpga-flash    # write the bitstream to the board's flash
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000
+python tools/host.py --port <serial device> cycles
 ```
 
 The `fpga` targets need `nextpnr-himbaechel` and `gowin_pack` on `PATH`; the

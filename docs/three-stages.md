@@ -54,10 +54,12 @@ supported by an open-source toolchain that runs on macOS and Linux.
 Status: the demo in [`fpga/tangnano20k`](../fpga/tangnano20k) synthesizes,
 places, routes and packs into a bitstream with the open flow, meeting timing
 with a wide margin. A gate-level simulation of the routed netlist gives the
-same answer as the RTL. On a physical board, test images sent over the UART
-give exactly the golden model's logits: 1,000 MNIST images, 200 CIFAR-10
-images and 200 inputs of a small residual network, with no mismatch. The
-residual CIFAR-10 network does not fit the board's block RAM.
+same answer as the RTL. On a physical board, the full test sets sent over
+the UART give exactly the golden model's logits: 10,000 images each for the
+MNIST CNN, LeNet-5 and the CIFAR-10 CNN, and 200 inputs of a small residual
+network, with no mismatch. The cycle counts read back from the board equal
+the simulated ones: an MNIST image takes 0.32 ms at 27 MHz, a CIFAR-10 image
+14.7 ms. The residual CIFAR-10 network does not fit the board's block RAM.
 
 An FPGA is not a small ASIC. It is slower and far less power-efficient than
 the same design as a custom chip, and FPGA-specific blocks (block RAM, DSP
