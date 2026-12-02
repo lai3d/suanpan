@@ -28,6 +28,8 @@ Status: **done**, **in progress**, **next**, **planned**, **optional**,
 | SDRAM reads streamed within an open row (loading 14% -> 1.6%) | done |
 | System clock 27 -> 54 MHz with the PLL (every network 2x faster) | done |
 | Standalone: bitstream in flash, weights and demo images in SPI flash, copied to SDRAM at power-up; runs without a computer | next |
+| Transformer support: matrix products of two activations (Q·Kᵀ, attention·V), softmax, LayerNorm; a small ViT on CIFAR-10 on the board | planned |
+| A tiny diffusion transformer (DiT) generating 32×32 images on the board: attention engine and multi-step denoising, a scaled-down video-model workload | planned |
 | Wider datapath, P = 8 -> 16 lanes (compiler, layer table, testbenches; block RAM is the limit) | planned |
 | HDMI output: input image, class, logits | optional |
 
