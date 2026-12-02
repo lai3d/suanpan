@@ -332,9 +332,14 @@ On the board, with the bitstream written to flash too (`make fpga-flash`)
 and the FPGA reconfigured from it: the MNIST CNN and the residual network
 (weights to SDRAM from flash, no host upload) each stepped through their 10
 flash images with `N`, every logit matching the golden model, and the MNIST
-CNN also passed 200 images over the UART with the same bitstream. A power
-cycle by hand, and the button stepping through images, are still to be
-checked. `make flash-test` builds a small bitstream that returns the flash's
+CNN also passed 200 images over the UART with the same bitstream. After
+unplugging and replugging the board, the residual network ran image 0 by
+itself (the first cycle query returned a full inference, 2,198,725 cycles,
+before anything was sent), with its weights copied from flash into the
+empty SDRAM; `N` then stepped through all 10 images, every logit matching.
+One press of S1 advanced exactly one image (the LEDs showed its class, 8,
+and a following `N` played the image after it), and the release did
+nothing. `make flash-test` builds a small bitstream that returns the flash's
 JEDEC ID and any range of it over the UART; it read back a 4 KB pattern
 written with openFPGALoader.
 
