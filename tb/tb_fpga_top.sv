@@ -26,6 +26,14 @@
 // power-on delay, baud rate and timeout. The stalled-image test is skipped
 // there because the real timeout is millions of cycles.
 //
+// FLASH (compile with -DFLASH; the design must be built with FLASH = 1): the
+// configuration flash, modelled by tb/spi_flash_model.sv, holds a header,
+// the weights and FLASH_N images. The wrapper plays them at power-up ('W'
+// and the weights with SDRAM, then image 0) and on each button press (the
+// next image, wrapping); the testbench checks each reply on the UART and
+// the LEDs, then that the UART still works. Without FLASH the flash reads
+// as erased and the wrapper must ignore it.
+//
 // SDRAM (compile with -DSDRAM; the design must be built with SDRAM = 1): the
 // weights live in SDRAM, modelled by tb/sdram_model.sv. The testbench sends
 // them with 'W' first and expects 'K'. There is no demo image, so the
@@ -57,6 +65,14 @@ module tb_fpga_top;
     wire [10:0] s_addr;
     wire [1:0]  s_ba;
     wire [31:0] s_dq;
+`ifdef FLASH
+    localparam bit USE_FLASH = 1'b1;
+`else
+    localparam bit USE_FLASH = 1'b0;
+`endif
+    localparam int FLASH_BASE = 24'h400000;
+    localparam int FLASH_N    = 3;
+    wire f_cs_n, f_sck, f_mosi, f_miso;
 `ifdef SDRAM
     localparam bit USE_SDRAM = 1'b1;
 `else
@@ -70,13 +86,16 @@ module tb_fpga_top;
     localparam int CPB_DEFAULT = 8;
     localparam int TIMEOUT     = 4000;
     top #(.CLK_HZ(CLK_HZ), .POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT),
-          .SDRAM(USE_SDRAM), .SDRAM_INIT(200)) dut (
+          .SDRAM(USE_SDRAM), .SDRAM_INIT(200), .FLASH(1'b1)) dut (
 `endif
         .clk_27m(clk_in), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led),
         .O_sdram_clk(s_clk), .O_sdram_cke(s_cke), .O_sdram_cs_n(s_cs_n),
         .O_sdram_cas_n(s_cas_n), .O_sdram_ras_n(s_ras_n), .O_sdram_wen_n(s_we_n),
         .O_sdram_dqm(s_dqm), .O_sdram_addr(s_addr), .O_sdram_ba(s_ba),
-        .IO_sdram_dq(s_dq));
+        .IO_sdram_dq(s_dq),
+        .flash_cs_n(f_cs_n), .flash_sck(f_sck), .flash_mosi(f_mosi), .flash_miso(f_miso));
+
+    spi_flash_model #(.AW(23)) u_flash (.cs_n(f_cs_n), .sck(f_sck), .mosi(f_mosi), .miso(f_miso));
 
     // 2^16 words: twice the weight words of any network this board runs
     sdram_model #(.MEM_AW(16)) u_mem (
@@ -137,8 +156,16 @@ module tb_fpga_top;
         send_byte("I");
         for (int w = 0; w < IN_WORDS; w++)
             for (int k = 0; k < 8; k++) send_byte(images[idx*IN_WORDS + w][k*8 +: 8]);
-        recv_byte(cls, ok, 2000000);
-        if (!ok) begin $display("FAIL: image %0d: no reply", idx); errors++; return; end
+        check_reply(idx, "over UART");
+    endtask
+
+    // the class byte and the logits of image idx, and the LEDs
+    task automatic check_reply(input int idx, input string how);
+        logic [7:0] b, cls; logic ok;
+        logic [31:0] lg;
+        int bad = 0;
+        recv_byte(cls, ok, 6000000);
+        if (!ok) begin $display("FAIL: image %0d %0s: no reply", idx, how); errors++; return; end
         for (int o = 0; o < N_OUT; o++) begin
             for (int k = 0; k < 4; k++) begin
                 recv_byte(b, ok, 40 * cpb + 2000);
@@ -151,7 +178,7 @@ module tb_fpga_top;
             $display("FAIL: image %0d: class %0d (golden %0d), %0d bad logit bytes/values, LEDs %0d",
                      idx, cls, g_class[idx], bad, ~led[3:0]);
             errors++;
-        end else $display("image %0d over UART: class %0d, %0d logits match", idx, cls, N_OUT);
+        end else $display("image %0d %0s: class %0d, %0d logits match", idx, how, cls, N_OUT);
     endtask
 
     task automatic clear_busy();
@@ -231,7 +258,58 @@ module tb_fpga_top;
         $readmemh({NET_DIR, "/golden_logits.hex"}, g_logits);
         $readmemh({NET_DIR, "/weights.hex"}, weights);
 
-        if (USE_SDRAM) begin
+        // the flash image: header, weights, images 0..FLASH_N-1
+        if (USE_FLASH) begin
+            int a;
+            a = FLASH_BASE;
+            for (int k = 0; k < 4; k++) begin u_flash.mem[a] = 8'("SPNF" >> (8*(3-k))); a++; end
+            for (int k = 0; k < 4; k++) begin u_flash.mem[a] = 8'(NET_W_WORDS >> (8*k)); a++; end
+            for (int k = 0; k < 2; k++) begin u_flash.mem[a] = 8'(IN_WORDS >> (8*k)); a++; end
+            for (int k = 0; k < 2; k++) begin u_flash.mem[a] = 8'(FLASH_N >> (8*k)); a++; end
+            repeat (4) begin u_flash.mem[a] = 8'h00; a++; end
+            for (int w = 0; w < NET_W_WORDS; w++)
+                for (int k = 0; k < 8; k++) begin u_flash.mem[a] = weights[w][k*8 +: 8]; a++; end
+            for (int w = 0; w < FLASH_N * IN_WORDS; w++)
+                for (int k = 0; k < 8; k++) begin u_flash.mem[a] = images[w][k*8 +: 8]; a++; end
+        end
+
+        if (USE_FLASH) begin
+            logic [7:0] b; logic ok;
+            // the power-on run from ROM (not with SDRAM), then the flash
+            if (!USE_SDRAM) wait_result("power-on");
+            if (USE_SDRAM) begin
+                recv_byte(b, ok, 20000000);
+                if (!ok || b !== "K") begin
+                    $display("FAIL: weights from flash answered %0h ok=%0d", b, ok); errors++;
+                end else $display("weights: %0d words played from flash into SDRAM", NET_W_WORDS);
+            end
+            clear_busy();
+            check_reply(0, "from flash at power-up");
+            check_cycles("image 0 from flash");
+            // presses (any change away from the idle level) step through
+            // the images and wrap; releases do nothing
+            for (int p = 1; p <= FLASH_N; p++) begin
+                btn = 1;
+                clear_busy();
+                check_reply(p % FLASH_N, $sformatf("from flash after press %0d", p));
+                check_cycles($sformatf("press %0d", p));
+                btn = 0;
+                repeat (600000) @(posedge clk);   // the release passes the debouncer
+                if (led[5] !== 1'b0 || uart_tx !== 1'b1) begin
+                    $display("FAIL: release %0d started something", p); errors++;
+                end
+            end
+            // 'N' over the UART does what a press does
+            fork
+                send_byte("N");
+                check_reply(1, "from flash after 'N'");
+            join
+            ping("after the flash images");
+            check_clock();
+            clear_busy();
+            classify(1);
+            check_cycles("image 1 over UART after flash");
+        end else if (USE_SDRAM) begin
             // reset, then the SDRAM's power-up wait ('W' is ignored until then)
 `ifdef GATE
             repeat (120000) @(posedge clk);
@@ -244,10 +322,10 @@ module tb_fpga_top;
             wait_result("power-on");
             ping("after power-on");
         end
-        check_clock();
+        if (!USE_FLASH) check_clock();
 
         // images 1..n: image 0 is the one already in ROM
-        for (int i = 1; i <= n; i++) begin
+        for (int i = 1; i <= n && !USE_FLASH; i++) begin
             clear_busy();
             classify(i);
             check_cycles($sformatf("image %0d", i));
@@ -263,7 +341,7 @@ module tb_fpga_top;
 `endif
 
         // button: long enough to pass the debouncer, expect the ROM image again
-        if (!USE_SDRAM) begin
+        if (!USE_SDRAM && !USE_FLASH) begin
             clear_busy();
             btn = 1;
             while (led[5] === 1'b0) @(posedge clk);

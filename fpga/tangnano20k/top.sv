@@ -8,6 +8,20 @@
 //      already holds it as input words in the network's own layout,
 //   3. starts inference and waits for `done`.
 //
+// FLASH = 1 adds a standalone mode. At power-up the wrapper reads a header
+// at FLASH_BASE in the configuration flash (made by `tools/host.py flashimg`
+// and written by `make fpga-flash-data`). If it describes this network, the wrapper
+// plays the flash into the command receiver as if a host had sent it: 'W'
+// and the weights (SDRAM = 1 only), then 'I' and image 0. Each press of S1
+// plays the next image (wrapping), and the LEDs show its class; 'N' over the
+// UART does the same as a press. Without a
+// matching header nothing changes. The UART works in both cases; replies to
+// played commands go out on it too.
+//   flash layout, little-endian:
+//     +0  "SPNF"   +4 weight words (64-bit)   +8 input words (16-bit)
+//     +10 number of images (16-bit)   +12 reserved
+//     +16 the weights, 8 bytes per word, then the images, 8 bytes per word
+//
 // LEDs are active low:
 //   led[3:0]  predicted class, binary
 //   led[4]    lit while running
@@ -52,13 +66,21 @@ module top #(
     parameter int RX_TIMEOUT   = CLK_HZ / 8,        // 125 ms
     parameter bit SDRAM        = 1'b0,    // weights in SDRAM, see above
     parameter int SDRAM_INIT   = CLK_HZ / 2500,     // SDRAM power-up wait: 400 us
-    parameter int SDRAM_RD_LAT = CLK_HZ > 40_000_000 ? 5 : 4  // half cycles, see sdram.sv
+    parameter int SDRAM_RD_LAT = CLK_HZ > 40_000_000 ? 5 : 4, // half cycles, see sdram.sv
+    parameter bit FLASH        = 1'b0,    // standalone mode, see above
+    parameter int FLASH_BASE   = 24'h400000
 ) (
     input  logic       clk_27m,       // crystal
     input  logic       btn,           // S1
     input  logic       uart_rx,
     output logic       uart_tx,
     output logic [5:0] led,
+
+    // configuration SPI flash (needs gowin_pack --mspi_as_gpio)
+    output logic       flash_cs_n,
+    output logic       flash_sck,
+    output logic       flash_mosi,
+    input  logic       flash_miso,
 
     // the GW2AR-18's internal SDRAM; nextpnr places these by name
     output logic        O_sdram_clk,
@@ -92,37 +114,56 @@ module top #(
         else if (!rst_n) por <= por + 1'b1;
 
     // Any change of the (debounced) button re-runs the demo, so the wrapper
-    // does not depend on the button's polarity.
+    // does not depend on the button's polarity. The level seen right after
+    // reset is taken as "released"; `press` marks a change away from it.
     logic [2:0]  btn_sync;
+    logic [1:0]  btn_fill;
     logic [18:0] btn_cnt;
-    logic        btn_state, rerun;
+    logic        btn_state, btn_idle, rerun, press;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             btn_sync  <= '0;
+            btn_fill  <= '0;
             btn_cnt   <= '0;
             btn_state <= 1'b0;
+            btn_idle  <= 1'b0;
             rerun     <= 1'b0;
+            press     <= 1'b0;
         end else begin
             btn_sync <= {btn_sync[1:0], btn};
             rerun    <= 1'b0;
-            if (btn_sync[2] == btn_state) begin
+            press    <= 1'b0;
+            if (btn_fill != 2'd3) begin
+                // the synchronizer is filling: take its level as idle
+                btn_fill  <= btn_fill + 2'd1;
+                btn_state <= btn_sync[1];
+                btn_idle  <= btn_sync[1];
+            end else if (btn_sync[2] == btn_state) begin
                 btn_cnt <= '0;
             end else begin
                 btn_cnt <= btn_cnt + 1'b1;
                 if (&btn_cnt) begin          // stable for ~10 ms at 54 MHz
                     btn_state <= btn_sync[2];
                     rerun     <= 1'b1;
+                    press     <= btn_sync[2] != btn_idle;
                 end
             end
         end
     end
 
     // ------------------------------------------------------------ UART
-    logic [7:0] rx_data, tx_data;
-    logic       rx_valid, tx_valid, tx_ready;
+    logic [7:0] rx_data, tx_data, urx_data;
+    logic       rx_valid, tx_valid, tx_ready, urx_valid;
 
     uart_rx #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_rx (
-        .clk, .rst_n, .rx(uart_rx), .data(rx_data), .valid(rx_valid));
+        .clk, .rst_n, .rx(uart_rx), .data(urx_data), .valid(urx_valid));
+
+    // the command receiver takes bytes from the UART, or from the flash
+    // player while it plays (UART bytes are then ignored)
+    logic       playing, pl_valid, flash_ok;
+    logic [7:0] pl_data;
+    assign rx_valid = playing ? pl_valid : urx_valid;
+    assign rx_data  = playing ? pl_data  : urx_data;
     uart_tx #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_tx (
         .clk, .rst_n, .data(tx_data), .valid(tx_valid), .ready(tx_ready), .tx(uart_tx));
 
@@ -400,7 +441,7 @@ module top #(
                 end
 
                 T_IDLE: begin
-                    if (rerun) begin
+                    if (rerun && !flash_ok) begin
                         have_result <= 1'b0;
                         from_uart   <= 1'b0;
                         cnt         <= '0;
@@ -497,6 +538,159 @@ module top #(
                 end
 
                 default: tstate <= T_CFG;
+            endcase
+        end
+    end
+
+    // ---------------------------------------------------- flash player
+    logic        f_start, f_stop, f_valid, f_busy;
+    logic [7:0]  f_data, f_cmd;
+    logic [23:0] f_addr;
+
+    typedef enum logic [2:0] {L_WAIT, L_HDR, L_CHECK, L_IDLE, L_CMD, L_DATA, L_BUSY, L_OFF} lstate_t;
+    lstate_t     lstate;
+    logic [127:0] hdr;
+    logic [4:0]  hcnt;
+    logic [31:0] h_wwords;
+    logic [15:0] h_inwords, h_nimg;
+    logic [15:0] img;              // image being or last played
+    logic [23:0] img_base;         // flash address of image 0
+    logic [23:0] fr_addr;
+    logic [23:0] fr_left;          // bytes of the frame still to forward
+    logic [7:0]  fr_cmd;
+    logic        fr_weights;       // the frame is the weights
+    logic        next_req;         // a press is waiting
+
+    localparam int IMG_BYTES = 8 * IN_WORDS;
+    localparam int W_BYTES   = 8 * NET_W_WORDS;
+    assign {h_nimg, h_inwords, h_wwords} = hdr[95:32];
+    assign playing = lstate == L_CMD || lstate == L_DATA || pl_valid;
+
+    generate if (FLASH) begin : g_flash
+        spi_flash #(.HALF(2)) u_flash (
+            .clk, .rst_n, .start(f_start), .cmd(8'h03), .with_addr(1'b1),
+            .addr(f_addr), .stop(f_stop), .data(f_data), .valid(f_valid), .busy(f_busy),
+            .spi_cs_n(flash_cs_n), .spi_sck(flash_sck), .spi_mosi(flash_mosi),
+            .spi_miso(flash_miso));
+    end else begin : g_no_flash
+        assign flash_cs_n = 1'b1;
+        assign flash_sck  = 1'b0;
+        assign flash_mosi = 1'b0;
+        assign f_data  = '0;
+        assign f_valid = 1'b0;
+        assign f_busy  = 1'b0;
+    end endgenerate
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            lstate     <= L_WAIT;
+            hdr        <= '0;
+            hcnt       <= '0;
+            img        <= '0;
+            img_base   <= '0;
+            fr_addr    <= '0;
+            fr_left    <= '0;
+            fr_cmd     <= '0;
+            fr_weights <= 1'b0;
+            next_req   <= 1'b0;
+            flash_ok   <= 1'b0;
+            f_start    <= 1'b0;
+            f_stop     <= 1'b0;
+            f_addr     <= '0;
+            pl_valid   <= 1'b0;
+            pl_data    <= '0;
+        end else begin
+            f_start  <= 1'b0;
+            f_stop   <= 1'b0;
+            pl_valid <= 1'b0;
+            // a press, or 'N' over the UART, which does the same
+            if (press || (flash_ok && !playing && tstate == T_IDLE && rx_valid && rx_data == "N"))
+                next_req <= 1'b1;
+            case (lstate)
+                // after the power-on run (and the SDRAM's start-up), read the header
+                L_WAIT: if (!FLASH) begin
+                    lstate <= L_OFF;
+                end else if (tstate == T_IDLE && (!SDRAM || sd_init_done) && !f_busy) begin
+                    f_addr  <= 24'(FLASH_BASE);
+                    f_start <= 1'b1;
+                    hcnt    <= '0;
+                    lstate  <= L_HDR;
+                end
+                L_HDR: if (f_valid) begin
+                    hdr  <= {f_data, hdr[127:8]};
+                    hcnt <= hcnt + 5'd1;
+                    if (hcnt == 5'd15) begin
+                        f_stop <= 1'b1;
+                        lstate <= L_CHECK;
+                    end
+                end
+                L_CHECK: begin
+                    img_base <= 24'(FLASH_BASE + 16) + 24'(h_wwords * 8);
+                    if (hdr[31:0] == "FNPS" && h_wwords == 32'(NET_W_WORDS)
+                        && h_inwords == 16'(IN_WORDS) && h_nimg != '0) begin
+                        flash_ok <= 1'b1;
+                        if (SDRAM) begin
+                            fr_cmd     <= "W";
+                            fr_addr    <= 24'(FLASH_BASE + 16);
+                            fr_left    <= 24'(W_BYTES);
+                            fr_weights <= 1'b1;
+                        end else begin
+                            fr_cmd     <= "I";
+                            fr_addr    <= 24'(FLASH_BASE + 16) + 24'(h_wwords * 8);
+                            fr_left    <= 24'(IMG_BYTES);
+                            fr_weights <= 1'b0;
+                        end
+                        lstate <= L_CMD;
+                    end else begin
+                        lstate <= L_OFF;
+                    end
+                end
+                // a press: the next image, wrapping
+                L_IDLE: if (next_req && tstate == T_IDLE) begin
+                    next_req <= 1'b0;
+                    if (img + 16'd1 == h_nimg) begin
+                        img     <= '0;
+                        fr_addr <= img_base;
+                    end else begin
+                        img     <= img + 16'd1;
+                        fr_addr <= fr_addr + 24'(IMG_BYTES);
+                    end
+                    fr_cmd     <= "I";
+                    fr_left    <= 24'(IMG_BYTES);
+                    fr_weights <= 1'b0;
+                    lstate     <= L_CMD;
+                end
+                // the command byte, then the frame's bytes as the flash delivers them
+                L_CMD: if (tstate == T_IDLE && !f_busy) begin
+                    pl_valid <= 1'b1;
+                    pl_data  <= fr_cmd;
+                    f_addr   <= fr_addr;
+                    f_start  <= 1'b1;
+                    lstate   <= L_DATA;
+                end
+                L_DATA: if (f_valid) begin
+                    pl_valid <= 1'b1;
+                    pl_data  <= f_data;
+                    fr_left  <= fr_left - 24'd1;
+                    if (fr_left == 24'd1) begin
+                        f_stop <= 1'b1;
+                        lstate <= L_BUSY;
+                    end
+                end
+                // until the sequencer has finished with the frame
+                L_BUSY: if (tstate == T_IDLE && !pl_valid) begin
+                    if (fr_weights) begin
+                        fr_cmd     <= "I";
+                        fr_addr    <= img_base;
+                        fr_left    <= 24'(IMG_BYTES);
+                        fr_weights <= 1'b0;
+                        img        <= '0;
+                        lstate     <= L_CMD;
+                    end else begin
+                        lstate <= L_IDLE;
+                    end
+                end
+                default: ;                    // L_OFF: UART only
             endcase
         end
     end

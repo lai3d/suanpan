@@ -13,6 +13,10 @@ NET=${NET:-build/cnn}
 OUT=${OUT:-build/fpga}
 BAUD=${BAUD:-3000000}
 SDRAM=${SDRAM:-0}
+# FLASH=1 (default) adds the standalone mode: weights and images played from
+# the configuration flash at power-up and on button presses (see top.sv,
+# tools/flash_image.py). The flash pins become user IO (--mspi_as_gpio).
+FLASH=${FLASH:-1}
 # System clock: FREQ=54 (default) multiplies the 27 MHz crystal by 2 with the
 # PLL; FREQ=27 uses the crystal directly. Dividers from
 # `gowin_pll -d "GW2AR-18 C8/I7" -i 27 -o <MHz>`.
@@ -45,8 +49,8 @@ sed 's/widths 1 2 4 9 18 36 per_port;/widths 1 2 4 9 18 per_port;/' \
     "$(yosys-config --datdir)/gowin/brams.txt" > $OUT/brams_no36.txt
 
 yosys -q -l $OUT/synth.log -p "
-    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
-    chparam -set CLK_HZ $CLK_HZ $PLL -set CLKS_PER_BIT $CLKS_PER_BIT -set RX_TIMEOUT $((CLK_HZ / 8)) -set SDRAM_INIT $((CLK_HZ / 2500)) -set SDRAM $SDRAM top
+    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
+    chparam -set CLK_HZ $CLK_HZ $PLL -set CLKS_PER_BIT $CLKS_PER_BIT -set RX_TIMEOUT $((CLK_HZ / 8)) -set SDRAM_INIT $((CLK_HZ / 2500)) -set SDRAM $SDRAM -set FLASH $FLASH top
     synth_gowin -top top -run :map_ram
     $PARAM_ROM
     memory_libmap -lib +/gowin/lutrams.txt -lib $OUT/brams_no36.txt
@@ -60,7 +64,7 @@ nextpnr-himbaechel --json $OUT/top.json --write $OUT/top_pnr.json \
     --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq $FREQ > $OUT/pnr.log 2>&1 \
     || { grep -E "^ERROR" $OUT/pnr.log | sort | uniq -c; exit 1; }
 
-gowin_pack -d $FAMILY -o $OUT/top.fs $OUT/top_pnr.json 2>/dev/null
+gowin_pack -d $FAMILY --mspi_as_gpio -o $OUT/top.fs $OUT/top_pnr.json 2>/dev/null
 
 grep -E "Max frequency" $OUT/pnr.log | tail -1 | sed 's/^Info: //'
 grep -E "(LUT4|DFF|BSRAM|MULT9X9|MULT18X18|RAM16SDP4|ALU):" $OUT/pnr.log | sed 's/^Info: *//'
@@ -68,4 +72,5 @@ echo "network: $NET"
 echo "clock: $FREQ MHz"
 echo "UART: $BAUD baud ($CLKS_PER_BIT clocks per bit)"
 echo "weights: $([ "$SDRAM" = 1 ] && echo "SDRAM, one layer on chip" || echo "block RAM")"
+echo "standalone (flash) mode: $([ "$FLASH" = 1 ] && echo on || echo off)"
 echo "bitstream: $OUT/top.fs"

@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -82,7 +82,7 @@ cifar10-ci:
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
-FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
+FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
 # Compiled network the FPGA design is built around; its net_params.vh sizes
 # the memories. E.g. `make fpga NET=build/cifar10`.
 NET ?= build/cnn
@@ -91,11 +91,18 @@ SDRAM ?= 0
 # System clock in MHz: 54 (the PLL, default) or 27 (the crystal directly)
 FREQ ?= 54
 FPGA_N ?= 3
+# FLASH=1 (default): standalone mode, the wrapper plays weights and images
+# from the configuration flash when it finds them there (see top.sv)
+FLASH ?= 1
+# FLASH_DATA=1: the simulations put a flash image in the flash model and
+# check that it is played; otherwise the flash is erased and must be ignored
+FLASH_DATA ?= 0
+TBDEFS = -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) $(if $(filter 1,$(FLASH_DATA)),-DFLASH)
 
 # RTL simulation of the board wrapper: the LEDs must show the golden class.
 fpga-sim: $(NET)/net_params.vh
-	iverilog -g2012 -I$(NET) -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) -o build/tb_fpga.vvp \
-	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/tb_fpga_top.sv
+	iverilog -g2012 -I$(NET) $(TBDEFS) -o build/tb_fpga.vvp \
+	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/spi_flash_model.sv tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
 
@@ -111,16 +118,29 @@ sdram-sim:
 	    grep -q "RESULT: PASS" build/sdram-sim.log || exit 1; \
 	done
 
+# SPI flash reader with the flash model, through the board bring-up test
+flash-sim:
+	mkdir -p build
+	iverilog -g2012 -o build/tb_flash.vvp fpga/uart.sv fpga/spi_flash.sv \
+	    fpga/tangnano20k/clkgen.sv fpga/tangnano20k/flash_test.sv \
+	    tb/spi_flash_model.sv tb/tb_flash_test.sv
+	vvp -n build/tb_flash.vvp | tee build/flash-sim.log
+	@grep -q "RESULT: PASS" build/flash-sim.log
+
+# bring-up bitstream: reads the flash over the UART ('J', 'R'), for the board
+flash-test:
+	FREQ=$(FREQ) fpga/tangnano20k/build_flash_test.sh
+
 sdram-test:
 	FREQ=$(FREQ) fpga/tangnano20k/build_sdram_test.sh
 
 # Synthesis, place and route, bitstream -> build/fpga/top.fs
 fpga: $(NET)/net_params.vh
-	NET=$(NET) SDRAM=$(SDRAM) FREQ=$(FREQ) fpga/tangnano20k/build.sh
+	NET=$(NET) SDRAM=$(SDRAM) FREQ=$(FREQ) FLASH=$(FLASH) fpga/tangnano20k/build.sh
 
 # Simulate the exact netlist that was placed and routed.
 fpga-gatesim: fpga
-	NET=$(NET) IVFLAGS="-DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM)" \
+	NET=$(NET) IVFLAGS="$(TBDEFS)" \
 	    fpga/gatesim.sh build/fpga/top_synth.v tb/tb_fpga_top.sv tb_fpga_top
 
 # Load the bitstream into the FPGA's SRAM (lost at power-off) ...
@@ -130,6 +150,14 @@ fpga-load:
 # ... or write it to the board's flash so it survives a power cycle.
 fpga-flash:
 	openFPGALoader -b tangnano20k -f build/fpga/top.fs
+
+# Standalone mode: the weights and the first FLASH_IMAGES test images of NET,
+# written to the flash at 4 MB (the bitstream is at 0). The board plays them
+# at power-up and on presses of S1; see fpga/tangnano20k/top.sv.
+FLASH_IMAGES ?= 10
+fpga-flash-data: $(NET)/net_params.vh
+	$(PY) tools/host.py --mem $(NET) --n $(FLASH_IMAGES) flashimg
+	openFPGALoader -b tangnano20k -f -o 0x400000 --file-type bin $(NET)/flash.bin
 
 build/cnn/net_params.vh: build/cnn/weights.hex
 

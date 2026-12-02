@@ -24,3 +24,14 @@ IO_LOC  "uart_tx" 69;
 IO_PORT "uart_tx" IO_TYPE=LVCMOS33;
 IO_LOC  "uart_rx" 70;
 IO_PORT "uart_rx" PULL_MODE=UP IO_TYPE=LVCMOS33;
+
+// Configuration SPI flash (MSPI pins). Usable by the design only with
+// gowin_pack --mspi_as_gpio; the FPGA has already booted from it by then.
+IO_LOC  "flash_sck" 59;
+IO_PORT "flash_sck" IO_TYPE=LVCMOS33;
+IO_LOC  "flash_cs_n" 60;
+IO_PORT "flash_cs_n" PULL_MODE=UP IO_TYPE=LVCMOS33;
+IO_LOC  "flash_mosi" 61;
+IO_PORT "flash_mosi" IO_TYPE=LVCMOS33;
+IO_LOC  "flash_miso" 62;
+IO_PORT "flash_miso" PULL_MODE=UP IO_TYPE=LVCMOS33;
