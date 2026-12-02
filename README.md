@@ -9,7 +9,8 @@ abacus: like its beads, the core of the chip multiplies and accumulates.
 
 The plan has three stages: RTL and simulation, FPGA, then ASIC tapeout. What
 each one means, costs and proves is in [docs/three-stages.md](docs/three-stages.md)
-([中文版](docs/three-stages.zh-CN.md)).
+([中文版](docs/three-stages.zh-CN.md)); the work item by item is in
+[docs/roadmap.md](docs/roadmap.md).
 
 **Stage 1 (done): RTL + simulation.** A from-scratch hardware accelerator
 for INT8 inference with convolution, max pooling, fully-connected layers and
@@ -246,19 +247,27 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 3,331 | 3,811 | 3,685 |
-| Timing (27 MHz required) | 82 MHz | 79 MHz | 78 MHz |
+| LUT4 (of 20,736) | 3,361 | 3,908 | 3,677 |
+| Timing (54 MHz required) | 86 MHz | 85 MHz | 82 MHz |
 | Routed netlist in gate-level simulation | pass | pass | pass |
 | On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
 | On the board: accuracy | 98.60% | 98.89% | 80.54% |
 | Accelerator cycles per inference, read from the board | 8,651 | 79,807 | 398,166 |
-| Inference time at 27 MHz | 0.32 ms | 2.96 ms | 14.7 ms |
-| Round trip per image over the 3 Mbaud UART | 6.0 ms | 32.4 ms | 50.2 ms |
+| Inference time at 54 MHz | 0.16 ms | 1.48 ms | 7.37 ms |
+| Round trip per image over the 3 Mbaud UART | 6.0 ms | 32.1 ms | 42.4 ms |
 
 Every logit matches, so the accuracy on the board is the INT8 accuracy, and
 the cycle counts the board reports are exactly the simulated ones. The round
 trip is mostly the UART: an MNIST image is 1,569 bytes, a CIFAR-10 image
 9,249.
+
+The design runs at 54 MHz: the GW2A's PLL doubles the board's 27 MHz
+crystal (`fpga/tangnano20k/clkgen.sv`), and the reset is held until it
+locks. `make fpga FREQ=27` builds for the crystal alone, which halves the
+speed and nothing else (before the PLL was added, every network above
+passed its full test set on the board at 27 MHz). The UART divider, the command timeout and the SDRAM
+power-up wait and refresh interval follow the clock, and `'H'` reports it,
+which `host.py` uses to turn cycles into milliseconds.
 
 The residual network's weights (130.8 KB) need more block RAM than the
 device has, so it runs with its weights in the 64 Mbit SDRAM inside the
@@ -272,14 +281,14 @@ mode. On the board:
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 5,081 |
-| Timing (27 MHz required) | 74 MHz |
+| LUT4 (of 20,736) | 5,123 |
+| Timing (54 MHz required) | 74 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
-| Accelerator cycles per inference, read from the board | 2,199,094 (2,164,644 computing, the rest loading weights) |
-| Inference time at 27 MHz | 81.4 ms |
-| Round trip per image over the 3 Mbaud UART | 116.4 ms |
+| Accelerator cycles per inference, read from the board | 2,198,711 (2,164,644 computing, the rest loading weights) |
+| Inference time at 54 MHz | 40.7 ms |
+| Round trip per image over the 3 Mbaud UART | 74.4 ms |
 
 Loading the weights costs 1.6% on top of the computation. The SDRAM
 controller (`fpga/sdram.sv`) keeps a row open and streams one 32-bit word
@@ -290,11 +299,18 @@ cycle count in this mode includes the loading, and depends slightly on where
 SDRAM refreshes fall, so it is not exactly the simulated one. To fit the
 cache, the per-channel parameters are built from logic instead of block RAM.
 
+The SDRAM read data is sampled 2.5 cycles after the READ command at 54 MHz
+(on the falling edge) and 2 cycles after it at 27 MHz. The board's clock and
+data paths add several nanoseconds, which is a whole extra half cycle at
+54 MHz: scanning every half-cycle sampling point on the board, only 2.5
+cycles reads correctly at 54 MHz (2.0 reads nothing, 3.0 a quarter of the
+words wrong), and 2.0 and 2.5 both work at 27 MHz.
+
 `tb_nn_accel` checks the same mechanism without an FPGA: `make sim WEXT=1`
 builds the accelerator with `W_EXT` set and has the testbench play the
 loader, layer by layer, from `wseg.hex`, which the compiler now writes next
 to the weights. `make sdram-test` builds a separate bitstream that writes and
-reads back the whole SDRAM (8 MB in 0.17 s); it passes on the board.
+reads back the whole SDRAM (8 MB in 0.08 s); it passes on the board.
 
 Sizing matters: with power-of-two memories the CIFAR-10 network needs about
 48 block RAMs and does not fit. Overlap packing costs some of that back: the
@@ -336,6 +352,7 @@ UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 | `P` | `K` |
 | `I` + 196 input words, 8 bytes each, little-endian | class (1 byte) + 10 logits, int32 little-endian |
 | `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
+| `H` | the clock frequency in Hz, uint32 little-endian |
 | `W` + every weight word, 8 bytes each, little-endian (`SDRAM=1` builds only) | `K` |
 
 A command that stalls for 125 ms is dropped, so a lost byte cannot leave the

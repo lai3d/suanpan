@@ -10,7 +10,7 @@ OUT=${OUT:-build/fpga}
 mkdir -p $OUT
 LIB=$(yosys-config --datdir)/gowin/cells_sim.v
 awk '/^\(\* blackbox \*\)$/ {held=$0; next}
-     /^module (SPX9|IOBUF) / {skip=1; held=""}
+     /^module (SPX9|IOBUF|rPLL) / {skip=1; held=""}
      skip {if ($0 ~ /^endmodule/) skip=0; next}
      {if (held != "") {print held; held=""} print}' $LIB > $OUT/cells_sim.v
 iverilog -g2012 -DGATE $IVFLAGS -I${NET:-build/cnn} -s $TOP -o $OUT/gatesim.vvp $OUT/cells_sim.v fpga/gowin_sim.v tb/sdram_model.sv $NETLIST $TB

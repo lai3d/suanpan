@@ -21,6 +21,7 @@
 //         i.e. the image in buffer A's layout        little-endian
 //   'C'                         -> uint32, little-endian: clock cycles the
 //                                  accelerator was busy in the latest run
+//   'H'                         -> uint32, little-endian: the clock, in Hz
 //   'W' + NET_W_WORDS*8 bytes   -> 'K'                       (SDRAM = 1 only)
 //         the weights, in weights.hex order, 8 bytes little-endian each
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
@@ -39,13 +40,21 @@
 // -Ibuild/cnn; the memory images named in net_params.vh are read at synthesis
 // time, relative to the repo root.
 module top #(
+    // system clock: the 27 MHz crystal, or the PLL (see clkgen.sv); build.sh
+    // sets these together
+    parameter int CLK_HZ    = 27_000_000,
+    parameter bit PLL       = 1'b0,
+    parameter int PLL_IDIV  = 0,
+    parameter int PLL_FBDIV = 1,
+    parameter int PLL_ODIV  = 16,
     parameter int POR_BITS  = 16,       // power-on reset length (2^POR_BITS cycles)
-    parameter int CLKS_PER_BIT = 9,     // 27 MHz / 3,000,000 baud
-    parameter int RX_TIMEOUT   = 3375000, // 125 ms at 27 MHz
+    parameter int CLKS_PER_BIT = CLK_HZ / 3_000_000,
+    parameter int RX_TIMEOUT   = CLK_HZ / 8,        // 125 ms
     parameter bit SDRAM        = 1'b0,    // weights in SDRAM, see above
-    parameter int SDRAM_INIT   = 16384    // SDRAM power-up wait, cycles
+    parameter int SDRAM_INIT   = CLK_HZ / 2500,     // SDRAM power-up wait: 400 us
+    parameter int SDRAM_RD_LAT = CLK_HZ > 40_000_000 ? 5 : 4  // half cycles, see sdram.sv
 ) (
-    input  logic       clk,           // 27 MHz
+    input  logic       clk_27m,       // crystal
     input  logic       btn,           // S1
     input  logic       uart_rx,
     output logic       uart_tx,
@@ -69,11 +78,18 @@ module top #(
     localparam int N_OUT    = NET_N_OUT;
     localparam int A_AW     = NET_A_AW;
 
-    // ------------------------------------------------- reset and re-run
+    // ------------------------------------------------- clock and reset
+    logic clk, pll_locked;
+    clkgen #(.PLL(PLL), .IDIV(PLL_IDIV), .FBDIV(PLL_FBDIV), .ODIV(PLL_ODIV)) u_clk (
+        .clk_in(clk_27m), .clk, .locked(pll_locked));
+
+    // held in reset until the PLL has locked
     logic [POR_BITS:0] por = '0;
     logic              rst_n;
     assign rst_n = por[POR_BITS];
-    always_ff @(posedge clk) if (!rst_n) por <= por + 1'b1;
+    always_ff @(posedge clk)
+        if (!pll_locked) por <= '0;
+        else if (!rst_n) por <= por + 1'b1;
 
     // Any change of the (debounced) button re-runs the demo, so the wrapper
     // does not depend on the button's polarity.
@@ -93,7 +109,7 @@ module top #(
                 btn_cnt <= '0;
             end else begin
                 btn_cnt <= btn_cnt + 1'b1;
-                if (&btn_cnt) begin          // stable for ~19 ms at 27 MHz
+                if (&btn_cnt) begin          // stable for ~10 ms at 54 MHz
                     btn_state <= btn_sync[2];
                     rerun     <= 1'b1;
                 end
@@ -178,8 +194,8 @@ module top #(
     assign sd_req_wdata = up_data;
 
     generate if (SDRAM) begin : g_sdram
-        sdram #(.INIT_WAIT(SDRAM_INIT)) u_sdram (
-            .clk, .rst_n, .rd_lat(3'd2),
+        sdram #(.INIT_WAIT(SDRAM_INIT), .REFRESH_INT(CLK_HZ / 1_000_000 * 14)) u_sdram (
+            .clk, .rst_n, .rd_lat(4'(SDRAM_RD_LAT)),
             .req_valid(sd_req_valid), .req_ready(sd_req_ready), .req_we(sd_req_we),
             .req_addr(sd_req_addr), .req_wdata(sd_req_wdata),
             .rd_valid(sd_rd_valid), .rd_data(sd_rd_data), .init_done(sd_init_done),
@@ -250,6 +266,7 @@ module top #(
 
     // busy cycles of the latest run, measured the way tb_nn_accel does
     logic [31:0] run_cycles;
+    logic [31:0] qword;        // 'C' / 'H' reply
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)     run_cycles <= '0;
         else if (start) run_cycles <= '0;
@@ -328,6 +345,7 @@ module top #(
             uw_data     <= '0;
             tcnt        <= '0;
             rcnt        <= '0;
+            qword       <= '0;
             tx_valid    <= 1'b0;
             tx_data     <= '0;
             ubcnt       <= '0;
@@ -391,6 +409,11 @@ module top #(
                         tstate <= T_PONG;
                     end else if (rx_valid && rx_data == "C") begin
                         rcnt   <= '0;
+                        qword  <= run_cycles;
+                        tstate <= T_CYC;
+                    end else if (rx_valid && rx_data == "H") begin
+                        rcnt   <= '0;
+                        qword  <= 32'(CLK_HZ);
                         tstate <= T_CYC;
                     end else if (SDRAM && sd_init_done && rx_valid && rx_data == "W") begin
                         ubcnt   <= '0;
@@ -463,10 +486,10 @@ module top #(
 
                 T_CYC: if (tx_ready && !tx_valid) begin
                     case (rcnt[1:0])
-                        2'd0:    tx_data <= run_cycles[7:0];
-                        2'd1:    tx_data <= run_cycles[15:8];
-                        2'd2:    tx_data <= run_cycles[23:16];
-                        default: tx_data <= run_cycles[31:24];
+                        2'd0:    tx_data <= qword[7:0];
+                        2'd1:    tx_data <= qword[15:8];
+                        2'd2:    tx_data <= qword[23:16];
+                        default: tx_data <= qword[31:24];
                     endcase
                     tx_valid <= 1'b1;
                     rcnt     <= rcnt + 7'd1;

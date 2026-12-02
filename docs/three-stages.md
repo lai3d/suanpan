@@ -58,10 +58,10 @@ same answer as the RTL. On a physical board, the full test sets sent over
 the UART give exactly the golden model's logits: 10,000 images each for the
 MNIST CNN, LeNet-5 and the CIFAR-10 CNN, and 200 inputs of a small residual
 network, with no mismatch. The cycle counts read back from the board equal
-the simulated ones: an MNIST image takes 0.32 ms at 27 MHz, a CIFAR-10 image
-14.7 ms. The residual CIFAR-10 network does not fit the board's block RAM,
+the simulated ones: with the PLL at 54 MHz an MNIST image takes 0.16 ms, a
+CIFAR-10 image 7.4 ms. The residual CIFAR-10 network does not fit the board's block RAM,
 so its weights live in the board's SDRAM and are copied on chip one layer at
-a time: all 10,000 test images give the golden logits (87.72%), at 81.4 ms
+a time: all 10,000 test images give the golden logits (87.72%), at 40.7 ms
 per image.
 
 An FPGA is not a small ASIC. It is slower and far less power-efficient than

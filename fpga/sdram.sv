@@ -6,19 +6,22 @@
 // length 1. A request to the open row is issued in the cycle it is accepted,
 // so sequential reads or writes stream at one 32-bit word per cycle; the
 // row changes every 256 words, and a request to another row first
-// precharges and activates (about 4 cycles). Every timing parameter is met
-// by waiting whole cycles of the 27 MHz clock (37 ns), with margin.
+// precharges and activates (about 5 cycles). Every timing parameter is met
+// by waiting whole clock cycles; the waits are long enough for any clock up
+// to 67.5 MHz (14.8 ns): tRCD and tRAS 3 cycles, tRP 2, tWR 3, tRFC 8.
 // Auto-refresh is issued between accesses, with all banks precharged.
 //
 // The SDRAM is clocked with the inverted system clock, so commands and write
 // data launched on a rising edge are sampled half a cycle later, in the
-// middle of their valid window. The dq pins are sampled `rd_lat` rising
-// edges after the one that launches the READ command. The SDRAM registers
-// the command half a cycle later and, with CL = 2, drives the data from tAC
-// after its next edge until tOH after the one after that, so the data is on
-// the bus from about 1.7 to 2.6 cycles after launch: rd_lat = 2. It is an
-// input so that it can be checked on the board without rebuilding
-// (`make sdram-test`, where 1 and 3 must fail).
+// middle of their valid window. The dq pins are sampled rd_lat / 2 cycles
+// after the edge that launches the READ command (rd_lat counts half cycles;
+// odd values sample on the falling edge). The SDRAM registers the command
+// half a cycle later and, with CL = 2, drives the data from tAC after its
+// next edge until tOH after the one after that; on the board the clock and
+// data paths add about 7 ns more. So the data is valid from 1.5 cycles +
+// ~13 ns to 2.5 cycles + ~9 ns after launch: rd_lat = 4 (2 cycles) at
+// 27 MHz, 5 (2.5 cycles) at 54 MHz. It is an input so that it can be
+// checked on the board without rebuilding (`make sdram-test`).
 //
 // Interface: a request is accepted in a cycle where req_valid and req_ready
 // are both high. req_ready depends on req_addr (it is high only when the
@@ -27,11 +30,11 @@
 // request is waiting. Read data comes back, in order, with rd_valid.
 module sdram #(
     parameter int INIT_WAIT   = 16384,  // > 200 us at 27 MHz before the first command
-    parameter int REFRESH_INT = 384     // cycles between refreshes (< 15.6 us)
+    parameter int REFRESH_INT = 384     // cycles between refreshes (< 15.6 us; < 1024)
 ) (
     input  logic        clk,
     input  logic        rst_n,
-    input  logic [2:0]  rd_lat,
+    input  logic [3:0]  rd_lat,       // half cycles
 
     input  logic        req_valid,
     output logic        req_ready,
@@ -83,10 +86,12 @@ module sdram #(
     logic [12:0] open_row;       // {bank, row}
     logic [1:0]  wr_rec;         // cycles until a precharge may follow a write
 
-    // read capture: dq is registered every cycle; a tag travels alongside
-    logic [31:0] dq_in;
+    // read capture: dq is registered on both edges every cycle; a tag
+    // travels alongside
+    logic [31:0] dq_in, dq_in_n;
     logic [7:0]  rtag;
-    always_ff @(posedge clk) dq_in <= sdram_dq;
+    always_ff @(posedge clk) dq_in   <= sdram_dq;
+    always_ff @(negedge clk) dq_in_n <= sdram_dq;
 
     logic hit;
     assign hit = row_open && open_row == req_addr[20:8];
@@ -117,9 +122,10 @@ module sdram #(
             dq_oe    <= 1'b0;
             rtag     <= {rtag[6:0], 1'b0};
             rd_valid <= 1'b0;
-            if (rtag[rd_lat]) begin
+            if (rtag[rd_lat[3:1]]) begin
                 rd_valid <= 1'b1;
-                rd_data  <= dq_in;
+                if (rd_lat[0]) rd_data <= dq_in_n;
+                else           rd_data <= dq_in;
             end
             if (wr_rec != '0) wr_rec <= wr_rec - 1'b1;
 
@@ -186,7 +192,7 @@ module sdram #(
                             sdram_addr <= req_addr[18:8];
                             row_open   <= 1'b1;
                             open_row   <= req_addr[20:8];
-                            wait_cnt   <= 15'd1;              // tRCD: 2 cycles
+                            wait_cnt   <= 15'd2;              // tRCD, tRAS: 3 cycles
                         end else if (req_valid && req_ready) begin
                             sdram_ba   <= req_addr[20:19];
                             sdram_addr <= {3'b000, req_addr[7:0]};   // A10 = 0: row stays open

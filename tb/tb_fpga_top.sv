@@ -6,6 +6,7 @@
 //   images over UART (N of them): class and every logit match the golden model
 //   cycle count     'C' returns the busy cycles of the latest run, counted
 //                   here from the busy LED
+//   clock           'H' returns the clock frequency
 //   stalled image   a truncated command is dropped and the link recovers
 //   button          re-runs the demo image
 //
@@ -14,6 +15,12 @@
 //
 //   +N=<count>   images to send over UART (default 3; 1 in GATE mode)
 //   +CPB=<n>     clocks per UART bit; must match the design under test
+//
+// CLK_MHZ (define, default 54) is the design's clock. In RTL simulation the
+// testbench drives it straight into the crystal input with the PLL off; in
+// GATE mode it drives 27 MHz and the netlist's PLL makes CLK_MHZ, which must
+// then match the build (build.sh FREQ). Either way `clk` below runs at
+// CLK_MHZ and times the UART and the busy LED.
 //
 // GATE: the synthesized netlist has no parameters, so it runs with the real
 // power-on delay, baud rate and timeout. The stalled-image test is skipped
@@ -30,10 +37,20 @@ module tb_fpga_top;
     localparam int N_OUT    = NET_N_OUT;
     localparam int MAX_N    = 16;
 
+`ifndef CLK_MHZ
+`define CLK_MHZ 54
+`endif
+    localparam int CLK_HZ = `CLK_MHZ * 1_000_000;
     logic clk = 0, btn = 0, uart_rx = 1;
     logic uart_tx;
     logic [5:0] led;
-    always #18.5 clk = ~clk;   // 27 MHz
+    always #(18.5 * 27 / `CLK_MHZ) clk = ~clk;
+`ifdef GATE
+    logic clk_in = 0;
+    always #18.5 clk_in = ~clk_in;    // the crystal; the PLL makes clk
+`else
+    wire  clk_in = clk;
+`endif
 
     wire        s_clk, s_cke, s_cs_n, s_cas_n, s_ras_n, s_we_n;
     wire [3:0]  s_dqm;
@@ -47,15 +64,15 @@ module tb_fpga_top;
 `endif
 
 `ifdef GATE
-    localparam int CPB_DEFAULT = 9;
+    localparam int CPB_DEFAULT = CLK_HZ / 3_000_000;
     top dut (
 `else
     localparam int CPB_DEFAULT = 8;
     localparam int TIMEOUT     = 4000;
-    top #(.POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT),
+    top #(.CLK_HZ(CLK_HZ), .POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT),
           .SDRAM(USE_SDRAM), .SDRAM_INIT(200)) dut (
 `endif
-        .clk(clk), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led),
+        .clk_27m(clk_in), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led),
         .O_sdram_clk(s_clk), .O_sdram_cke(s_cke), .O_sdram_cs_n(s_cs_n),
         .O_sdram_cas_n(s_cas_n), .O_sdram_ras_n(s_ras_n), .O_sdram_wen_n(s_we_n),
         .O_sdram_dqm(s_dqm), .O_sdram_addr(s_addr), .O_sdram_ba(s_ba),
@@ -159,6 +176,23 @@ module tb_fpga_top;
         end else $display("%0s: cycle count %0d matches the busy LED", what, c);
     endtask
 
+    task automatic check_clock();
+        logic [7:0] b; logic ok;
+        logic [31:0] c;
+        int bad = 0;
+        fork
+            send_byte("H");
+            for (int k = 0; k < 4; k++) begin
+                recv_byte(b, ok, 40 * cpb + 2000);
+                if (!ok) bad++;
+                c[k*8 +: 8] = b;
+            end
+        join
+        if (bad != 0 || c !== CLK_HZ) begin
+            $display("FAIL: clock query answered %0d, expected %0d", c, CLK_HZ); errors++;
+        end else $display("clock query: %0d Hz", c);
+    endtask
+
     task automatic upload_weights();
         logic [7:0] b; logic ok;
         send_byte("W");
@@ -200,7 +234,7 @@ module tb_fpga_top;
         if (USE_SDRAM) begin
             // reset, then the SDRAM's power-up wait ('W' is ignored until then)
 `ifdef GATE
-            repeat (90000) @(posedge clk);
+            repeat (120000) @(posedge clk);
 `else
             repeat (1000) @(posedge clk);
 `endif
@@ -210,6 +244,7 @@ module tb_fpga_top;
             wait_result("power-on");
             ping("after power-on");
         end
+        check_clock();
 
         // images 1..n: image 0 is the one already in ROM
         for (int i = 1; i <= n; i++) begin

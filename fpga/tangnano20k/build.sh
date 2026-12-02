@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Tang Nano 20K demo with the open-source Gowin flow.
-#   usage: [NET=build/cnn] [BAUD=3000000] [SDRAM=0] [OUT=build/fpga] fpga/tangnano20k/build.sh
+#   usage: [NET=build/cnn] [FREQ=54] [BAUD=3000000] [SDRAM=0] [OUT=build/fpga] fpga/tangnano20k/build.sh
 #          (run from the repo root)
 # SDRAM=1 keeps the weights in the board's SDRAM (see top.sv); the host must
 # then send them after loading the bitstream (tools/host.py weights).
@@ -13,7 +13,19 @@ NET=${NET:-build/cnn}
 OUT=${OUT:-build/fpga}
 BAUD=${BAUD:-3000000}
 SDRAM=${SDRAM:-0}
-CLKS_PER_BIT=$((27000000 / BAUD))
+# System clock: FREQ=54 (default) multiplies the 27 MHz crystal by 2 with the
+# PLL; FREQ=27 uses the crystal directly. Dividers from
+# `gowin_pll -d "GW2AR-18 C8/I7" -i 27 -o <MHz>`.
+FREQ=${FREQ:-54}
+case "$FREQ" in
+    27) CLK_HZ=27000000; PLL="-set PLL 0" ;;
+    54) CLK_HZ=54000000; PLL="-set PLL 1 -set PLL_IDIV 0 -set PLL_FBDIV 1 -set PLL_ODIV 16" ;;
+    *)  echo "FREQ must be 27 or 54" >&2; exit 1 ;;
+esac
+CLKS_PER_BIT=$((CLK_HZ / BAUD))
+if [ $((CLKS_PER_BIT * BAUD)) -ne $CLK_HZ ]; then
+    echo "BAUD=$BAUD does not divide $CLK_HZ Hz" >&2; exit 1
+fi
 DEVICE=GW2AR-LV18QN88C8/I7
 FAMILY=GW2A-18C
 mkdir -p $OUT
@@ -33,8 +45,8 @@ sed 's/widths 1 2 4 9 18 36 per_port;/widths 1 2 4 9 18 per_port;/' \
     "$(yosys-config --datdir)/gowin/brams.txt" > $OUT/brams_no36.txt
 
 yosys -q -l $OUT/synth.log -p "
-    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/top.sv
-    chparam -set CLKS_PER_BIT $CLKS_PER_BIT -set SDRAM $SDRAM top
+    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
+    chparam -set CLK_HZ $CLK_HZ $PLL -set CLKS_PER_BIT $CLKS_PER_BIT -set RX_TIMEOUT $((CLK_HZ / 8)) -set SDRAM_INIT $((CLK_HZ / 2500)) -set SDRAM $SDRAM top
     synth_gowin -top top -run :map_ram
     $PARAM_ROM
     memory_libmap -lib +/gowin/lutrams.txt -lib $OUT/brams_no36.txt
@@ -45,7 +57,7 @@ yosys -q -l $OUT/synth.log -p "
 
 nextpnr-himbaechel --json $OUT/top.json --write $OUT/top_pnr.json \
     --device $DEVICE --vopt family=$FAMILY \
-    --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq 27 > $OUT/pnr.log 2>&1 \
+    --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq $FREQ > $OUT/pnr.log 2>&1 \
     || { grep -E "^ERROR" $OUT/pnr.log | sort | uniq -c; exit 1; }
 
 gowin_pack -d $FAMILY -o $OUT/top.fs $OUT/top_pnr.json 2>/dev/null
@@ -53,6 +65,7 @@ gowin_pack -d $FAMILY -o $OUT/top.fs $OUT/top_pnr.json 2>/dev/null
 grep -E "Max frequency" $OUT/pnr.log | tail -1 | sed 's/^Info: //'
 grep -E "(LUT4|DFF|BSRAM|MULT9X9|MULT18X18|RAM16SDP4|ALU):" $OUT/pnr.log | sed 's/^Info: *//'
 echo "network: $NET"
+echo "clock: $FREQ MHz"
 echo "UART: $BAUD baud ($CLKS_PER_BIT clocks per bit)"
 echo "weights: $([ "$SDRAM" = 1 ] && echo "SDRAM, one layer on chip" || echo "block RAM")"
 echo "bitstream: $OUT/top.fs"

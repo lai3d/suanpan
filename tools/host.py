@@ -15,6 +15,7 @@ Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
     'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
     'C'                      -> uint32 (LE): busy clock cycles of the latest run
+    'H'                      -> uint32 (LE): the board's clock, in Hz
     'W' + weight words (LE)  -> 'K'   (bitstreams built with SDRAM=1: the
                                        weights go to SDRAM, once per power-up)
 
@@ -55,29 +56,34 @@ def open_port(args):
     return serial.Serial(args.port, args.baud, timeout=args.timeout)
 
 
-CLOCK_HZ = 27_000_000
-
-
-def read_cycles(port):
-    port.write(b"C")
+def read_word(port, cmd):
+    port.write(cmd)
     reply = port.read(4)
     return struct.unpack("<I", reply)[0] if len(reply) == 4 else None
 
 
-def print_cycles(cycles):
+def read_cycles(port):
+    """(busy cycles of the latest run, clock in Hz) from the board."""
+    return read_word(port, b"C"), read_word(port, b"H")
+
+
+def print_cycles(reply):
+    cycles, hz = reply
     if cycles is None:
         print("cycles            : no reply")
+    elif hz is None:
+        print(f"cycles            : {cycles} per inference (clock unknown)")
     else:
         print(f"cycles            : {cycles} per inference "
-              f"({cycles / CLOCK_HZ * 1000:.3f} ms at {CLOCK_HZ // 1_000_000} MHz)")
+              f"({cycles / hz * 1000:.3f} ms at {hz / 1e6:g} MHz)")
 
 
 def cmd_cycles(args):
     with open_port(args) as port:
         port.reset_input_buffer()
-        cycles = read_cycles(port)
-    print_cycles(cycles)
-    return 0 if cycles is not None else 1
+        reply = read_cycles(port)
+    print_cycles(reply)
+    return 0 if reply[0] is not None else 1
 
 
 def cmd_weights(args):

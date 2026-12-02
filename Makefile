@@ -82,39 +82,45 @@ cifar10-ci:
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
-FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/top.sv
+FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
 # Compiled network the FPGA design is built around; its net_params.vh sizes
 # the memories. E.g. `make fpga NET=build/cifar10`.
 NET ?= build/cnn
 # SDRAM=1: weights in the board's SDRAM, one layer on chip (see fpga/tangnano20k/top.sv)
 SDRAM ?= 0
+# System clock in MHz: 54 (the PLL, default) or 27 (the crystal directly)
+FREQ ?= 54
 FPGA_N ?= 3
 
 # RTL simulation of the board wrapper: the LEDs must show the golden class.
 fpga-sim: $(NET)/net_params.vh
-	iverilog -g2012 -I$(NET) $(if $(filter 1,$(SDRAM)),-DSDRAM) -o build/tb_fpga.vvp \
+	iverilog -g2012 -I$(NET) -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) -o build/tb_fpga.vvp \
 	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
 
-# SDRAM controller with the SDRAM model, and the board bring-up test
+# SDRAM controller with the SDRAM model, and the board bring-up test, at
+# both clocks the board runs at
 sdram-sim:
 	mkdir -p build
-	iverilog -g2012 -o build/tb_sdram.vvp fpga/uart.sv fpga/sdram.sv \
-	    fpga/tangnano20k/sdram_test.sv tb/sdram_model.sv tb/tb_sdram_test.sv
-	vvp -n build/tb_sdram.vvp | tee build/sdram-sim.log
-	@grep -q "RESULT: PASS" build/sdram-sim.log
+	for f in 27 54; do \
+	    iverilog -g2012 -DCLK_MHZ=$$f -o build/tb_sdram.vvp fpga/uart.sv fpga/sdram.sv \
+	        fpga/tangnano20k/clkgen.sv fpga/tangnano20k/sdram_test.sv \
+	        tb/sdram_model.sv tb/tb_sdram_test.sv && \
+	    vvp -n build/tb_sdram.vvp | tee build/sdram-sim.log && \
+	    grep -q "RESULT: PASS" build/sdram-sim.log || exit 1; \
+	done
 
 sdram-test:
-	fpga/tangnano20k/build_sdram_test.sh
+	FREQ=$(FREQ) fpga/tangnano20k/build_sdram_test.sh
 
 # Synthesis, place and route, bitstream -> build/fpga/top.fs
 fpga: $(NET)/net_params.vh
-	NET=$(NET) SDRAM=$(SDRAM) fpga/tangnano20k/build.sh
+	NET=$(NET) SDRAM=$(SDRAM) FREQ=$(FREQ) fpga/tangnano20k/build.sh
 
 # Simulate the exact netlist that was placed and routed.
 fpga-gatesim: fpga
-	NET=$(NET) IVFLAGS="$(if $(filter 1,$(SDRAM)),-DSDRAM)" \
+	NET=$(NET) IVFLAGS="-DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM)" \
 	    fpga/gatesim.sh build/fpga/top_synth.v tb/tb_fpga_top.sv tb_fpga_top
 
 # Load the bitstream into the FPGA's SRAM (lost at power-off) ...

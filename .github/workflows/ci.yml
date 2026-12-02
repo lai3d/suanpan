@@ -105,6 +105,9 @@ jobs:
       - name: FPGA build of the residual CIFAR-10 network, weights in SDRAM (place and route only)
         run: make fpga PY=python NET=build/resnet-ci SDRAM=1
 
+      - name: SDRAM controller with the SDRAM model, at 27 and 54 MHz
+        run: make sdram-sim
+
       - name: FPGA wrapper, RTL simulation
         run: |
           make fpga-sim PY=python
