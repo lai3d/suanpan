@@ -112,6 +112,9 @@ jobs:
         run: |
           make fpga-sim PY=python
           make fpga-sim PY=python NET=build/restest SDRAM=1
+          make fpga-sim PY=python FLASH_DATA=1
+          make fpga-sim PY=python NET=build/restest SDRAM=1 FLASH_DATA=1
+          make flash-sim
 
       - name: FPGA build and gate-level simulation (Tang Nano 20K)
         run: make fpga-gatesim PY=python

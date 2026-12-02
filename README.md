@@ -247,8 +247,8 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 3,361 | 3,908 | 3,677 |
-| Timing (54 MHz required) | 86 MHz | 85 MHz | 82 MHz |
+| LUT4 (of 20,736) | 3,764 | 4,391 | 4,135 |
+| Timing (54 MHz required) | 84 MHz | 80 MHz | 79 MHz |
 | Routed netlist in gate-level simulation | pass | pass | pass |
 | On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
 | On the board: accuracy | 98.60% | 98.89% | 80.54% |
@@ -275,14 +275,15 @@ GW2AR-18 (`make fpga NET=build/resnet SDRAM=1`). The accelerator then keeps
 one layer's weights on chip (4,608 words, the largest layer) and, before each
 layer, the wrapper copies that layer from SDRAM. The SDRAM is volatile, so
 after loading the bitstream the host sends the weights once
-(`tools/host.py weights`, 0.43 s at 3 Mbaud); there is no demo image in this
+(`tools/host.py weights`, 0.43 s at 3 Mbaud), or the board reads them from
+its flash (standalone mode, below); there is no demo image in ROM in this
 mode. On the board:
 
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 5,123 |
-| Timing (54 MHz required) | 74 MHz |
+| LUT4 (of 20,736) | 5,690 |
+| Timing (54 MHz required) | 72 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
@@ -311,6 +312,31 @@ builds the accelerator with `W_EXT` set and has the testbench play the
 loader, layer by layer, from `wseg.hex`, which the compiler now writes next
 to the weights. `make sdram-test` builds a separate bitstream that writes and
 reads back the whole SDRAM (8 MB in 0.08 s); it passes on the board.
+
+**Standalone operation.** The board runs without a computer. Every build
+(`FLASH=1`, the default) can read the 8 MB SPI flash the FPGA boots from:
+after configuration its pins (59-62) are user IO, which `gowin_pack
+--mspi_as_gpio` arranges. `make fpga-flash-data` writes a header, the
+network's weights and its first `FLASH_IMAGES` (10) test images to the flash
+at 4 MB, clear of the bitstream at 0 (`tools/host.py flashimg` makes the
+file). At power-up the wrapper reads the header and, if it describes the
+network it was built for, plays the flash into its command receiver as if a
+host had sent it: the weights with `W` (SDRAM builds), then image 0 with `I`.
+Each press of S1 plays the next image, wrapping, and the LEDs show its
+class; `N` over the UART does the same as a press, which is how the board is
+tested without someone at the button (`tools/host.py play`). Replies still
+go out on the UART, and UART commands keep working. Without a matching
+header nothing changes. The SPI clock is 13.5 MHz, so the residual
+network's 130.8 KB of weights take about 0.08 s to read (calculated).
+On the board, with the bitstream written to flash too (`make fpga-flash`)
+and the FPGA reconfigured from it: the MNIST CNN and the residual network
+(weights to SDRAM from flash, no host upload) each stepped through their 10
+flash images with `N`, every logit matching the golden model, and the MNIST
+CNN also passed 200 images over the UART with the same bitstream. A power
+cycle by hand, and the button stepping through images, are still to be
+checked. `make flash-test` builds a small bitstream that returns the flash's
+JEDEC ID and any range of it over the UART; it read back a 4 KB pattern
+written with openFPGALoader.
 
 Sizing matters: with power-of-two memories the CIFAR-10 network needs about
 48 block RAMs and does not fit. Overlap packing costs some of that back: the
@@ -342,7 +368,11 @@ What has and has not been checked:
   significant bit); after an image of another class arrives over the UART,
   pressing S1 brings the demo result back. The button's polarity is still
   unknown, which does not matter because the wrapper re-runs on any change.
-  Writing to flash (`make fpga-flash`) has not been tried.
+  The bitstream has been written to flash and runs from it (standalone
+  operation, above).
+- The board results in the tables above (accuracy, cycles, round trips)
+  were measured before the flash logic was added; the datapath did not
+  change. The LUT and timing figures are those of the current build.
 
 UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 `host.py --baud` to change; 1M, 1.5M and 3M baud were tested on the board):
@@ -354,6 +384,7 @@ UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 | `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
 | `H` | the clock frequency in Hz, uint32 little-endian |
 | `W` + every weight word, 8 bytes each, little-endian (`SDRAM=1` builds only) | `K` |
+| `N` (standalone mode, with data in the flash) | as for `I`: plays the next image from the flash, like S1 |
 
 A command that stalls for 125 ms is dropped, so a lost byte cannot leave the
 link out of step.
@@ -491,10 +522,13 @@ make fpga          # synthesis, place and route -> build/fpga/top.fs
 make fpga-gatesim  # simulate the routed netlist
 make fpga-load     # load the bitstream into SRAM (lost at power-off)
 make fpga-flash    # write the bitstream to the board's flash
+make fpga-flash-data  # weights and FLASH_IMAGES test images to the flash, at 4 MB
+make flash-sim     # SPI flash reader with the flash model
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000
 python tools/host.py --port <serial device> cycles
+python tools/host.py --port <serial device> --n 10 play   # step through the flash images
 ```
 
 The `fpga` targets need `nextpnr-himbaechel` and `gowin_pack` on `PATH`; the

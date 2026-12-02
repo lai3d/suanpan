@@ -13,6 +13,6 @@ awk '/^\(\* blackbox \*\)$/ {held=$0; next}
      /^module (SPX9|IOBUF|rPLL) / {skip=1; held=""}
      skip {if ($0 ~ /^endmodule/) skip=0; next}
      {if (held != "") {print held; held=""} print}' $LIB > $OUT/cells_sim.v
-iverilog -g2012 -DGATE $IVFLAGS -I${NET:-build/cnn} -s $TOP -o $OUT/gatesim.vvp $OUT/cells_sim.v fpga/gowin_sim.v tb/sdram_model.sv $NETLIST $TB
+iverilog -g2012 -DGATE $IVFLAGS -I${NET:-build/cnn} -s $TOP -o $OUT/gatesim.vvp $OUT/cells_sim.v fpga/gowin_sim.v tb/sdram_model.sv tb/spi_flash_model.sv $NETLIST $TB
 vvp -n $OUT/gatesim.vvp "$@" | tee $OUT/gatesim.log
 grep -q "RESULT: PASS" $OUT/gatesim.log
