@@ -8,17 +8,30 @@
     python tools/host.py --mem build/cnn --n 10 flashimg   # -> <mem>/flash.bin
     python tools/host.py --port /dev/tty.usbserial-XXXX --n 10 listen
     python tools/host.py --port /dev/tty.usbserial-XXXX --n 10 play
+    python tools/host.py --port /dev/tty.usbserial-XXXX --mem build/charlm \
+        --prompt "ROMEO:" --n 300 generate
 
 `run` sends MNIST test images to the board and compares the returned class
 and logits with the golden model exported by `make model`, the same check the
 simulation testbench makes. It ends by reading the accelerator's cycle count
-for the last image.
+for the last image. Each input is preceded by 'T' and its tok_pos
+(tokpos.hex), which only a decoder with a KV cache uses.
+
+`generate` runs a character-level language model (`make charlm`, a
+bitstream built with SDRAM=1) on the board: it feeds the prompt one
+character per inference, then feeds back each predicted character (greedy),
+and prints the text. When the context is full it starts again at position
+0 with the last half of the context. It ends with the cycle count of the
+last character and the share of it spent loading weights from SDRAM.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
     'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
     'C'                      -> uint32 (LE): busy clock cycles of the latest run
     'H'                      -> uint32 (LE): the board's clock, in Hz
+    'L'                      -> uint32 (LE): of the busy cycles, those spent
+                                       loading weights from SDRAM
+    'T' + uint16 (LE)        -> 'K'   tok_pos for the following inputs
     'W' + weight words (LE)  -> 'K'   (bitstreams built with SDRAM=1: the
                                        weights go to SDRAM, once per power-up)
     'N'                      -> as 'I' (standalone mode only: plays the next
@@ -53,13 +66,21 @@ def read_hex(path, limit=None):
     return out
 
 
-def load_vectors(mem, n):
-    """Images as UART frames plus the golden class and logits for each."""
+def tok_frame(pos):
+    return b"T" + struct.pack("<H", pos)
+
+
+def load_vectors(mem, n, tokpos=False):
+    """Images as UART frames plus the golden class and logits for each.
+    tokpos: each frame starts with 'T' and the image's tok_pos (the board
+    answers 'K' before the class)."""
     in_words, _, n_out = read_hex(mem / "meta.hex")[:3]
     words = read_hex(mem / "images.hex", n * in_words)
     classes = read_hex(mem / "golden_class.hex", n)
     logits = read_hex(mem / "golden_logits.hex", n * n_out)
-    frames = [b"I" + b"".join(struct.pack("<Q", w) for w in words[i * in_words:(i + 1) * in_words])
+    pos = read_hex(mem / "tokpos.hex", n) if (mem / "tokpos.hex").exists() else [0] * n
+    frames = [(tok_frame(pos[i]) if tokpos else b"") + b"I"
+              + b"".join(struct.pack("<Q", w) for w in words[i * in_words:(i + 1) * in_words])
               for i in range(n)]
     signed = [v - (1 << 32) if v >> 31 else v for v in logits]
     return frames, classes, [signed[i * n_out:(i + 1) * n_out] for i in range(n)]
@@ -77,19 +98,23 @@ def read_word(port, cmd):
 
 
 def read_cycles(port):
-    """(busy cycles of the latest run, clock in Hz) from the board."""
-    return read_word(port, b"C"), read_word(port, b"H")
+    """(busy cycles of the latest run, clock in Hz, cycles of it spent
+    loading weights) from the board."""
+    return read_word(port, b"C"), read_word(port, b"H"), read_word(port, b"L")
 
 
-def print_cycles(reply):
-    cycles, hz = reply
+def print_cycles(reply, what="inference"):
+    cycles, hz, load = reply
     if cycles is None:
         print("cycles            : no reply")
     elif hz is None:
-        print(f"cycles            : {cycles} per inference (clock unknown)")
+        print(f"cycles            : {cycles} per {what} (clock unknown)")
     else:
-        print(f"cycles            : {cycles} per inference "
+        print(f"cycles            : {cycles} per {what} "
               f"({cycles / hz * 1000:.3f} ms at {hz / 1e6:g} MHz)")
+    if cycles and load:
+        print(f"  loading weights : {load} ({load / cycles * 100:.1f}%), "
+              f"computing {cycles - load}")
 
 
 def cmd_cycles(args):
@@ -124,10 +149,10 @@ def cmd_ping(args):
 
 
 def cmd_run(args):
-    frames, classes, logits = load_vectors(args.mem, args.n)
+    frames, classes, logits = load_vectors(args.mem, args.n, tokpos=True)
     labels = read_hex(args.mem / "labels.hex", args.n)
     n_out = len(logits[0])
-    reply_len = 1 + 4 * n_out
+    reply_len = 2 + 4 * n_out                  # 'K' for 'T', then the class
     bad = correct = 0
     start = time.time()
     with open_port(args) as port:
@@ -141,12 +166,12 @@ def cmd_run(args):
                 time.sleep(0.3)        # longer than the board's receive timeout
                 port.reset_input_buffer()
                 continue
-            got = list(struct.unpack(f"<{n_out}i", reply[1:]))
-            if reply[0] != classes[i] or got != logits[i]:
+            got = list(struct.unpack(f"<{n_out}i", reply[2:]))
+            if reply[:1] != b"K" or reply[1] != classes[i] or got != logits[i]:
                 bad += 1
                 if bad <= 10:
-                    print(f"image {i}: MISMATCH class {reply[0]} (golden {classes[i]})")
-            correct += reply[0] == labels[i]
+                    print(f"image {i}: MISMATCH class {reply[1]} (golden {classes[i]})")
+            correct += reply[1] == labels[i]
         took = time.time() - start
         cycles = read_cycles(port)
     print(f"images sent       : {len(frames)}")
@@ -231,28 +256,78 @@ def cmd_play(args):
     return 0 if bad == 0 else 1
 
 
+def lm_input(vocab, ch, pos, in_words):
+    """The input words of character ch at position pos: one-hot of the
+    character, then of the position (examples/train_char_lm.py)."""
+    x = bytearray(8 * in_words)
+    x[vocab.index(ch)] = x[len(vocab) + pos] = 127
+    return b"I" + bytes(x)
+
+
+def cmd_generate(args):
+    import json
+    meta = json.loads((args.mem / "vocab.json").read_text())
+    vocab, ctx = meta["vocab"], meta["context"]
+    in_words, _, n_out = read_hex(args.mem / "meta.hex")[:3]
+    if n_out != len(vocab) or not args.prompt or set(args.prompt) - set(vocab):
+        raise SystemExit("the prompt must be characters of the model's vocabulary")
+    text = args.prompt
+    reply_len = 2 + 4 * n_out
+    fed = []                                   # characters in the KV cache, in order
+    start = time.time()
+    with open_port(args) as port:
+        port.reset_input_buffer()
+        i = 0                                  # next character of text to feed
+        steps = 0
+        print(text, end="", flush=True)
+        while len(text) < len(args.prompt) + args.n:
+            if len(fed) == ctx:                # context full: keep its last half
+                fed = []
+                i = len(text) - ctx // 2
+            port.write(tok_frame(len(fed)) + lm_input(vocab, text[i], len(fed), in_words))
+            reply = port.read(reply_len)
+            if len(reply) != reply_len or reply[:1] != b"K":
+                print(f"\nno reply at character {len(text)} ({len(reply)} bytes)")
+                return 1
+            fed.append(text[i])
+            steps += 1
+            i += 1
+            if i == len(text):                 # past the prompt: predict the next one
+                text += vocab[reply[1]]
+                print(vocab[reply[1]], end="", flush=True)
+        took = time.time() - start
+        cycles = read_cycles(port)
+    print(f"\n\ncharacters        : {args.n} generated, {steps} inferences")
+    print(f"time              : {took:.2f} s ({took / steps * 1000:.2f} ms per inference, "
+          "mostly the UART)")
+    print_cycles(cycles, "character")
+    return 0
+
+
 def cmd_frames(args):
-    frames, classes, logits = load_vectors(args.mem, args.n)
+    frames, classes, logits = load_vectors(args.mem, args.n, tokpos=True)
     for i, frame in enumerate(frames):
-        print(f"image {i}: {len(frame)} bytes, starts {frame[:9].hex()}, "
+        print(f"image {i}: {len(frame)} bytes, starts {frame[:12].hex()}, "
               f"expect class {classes[i]}, logit[0] {logits[i][0]}")
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["ping", "run", "cycles", "weights", "frames", "flashimg", "listen", "play"])
+    ap.add_argument("command", choices=["ping", "run", "cycles", "weights", "frames", "flashimg",
+                                        "listen", "play", "generate"])
     ap.add_argument("--port", help="serial device of the board's USB bridge")
     ap.add_argument("--baud", type=int, default=3_000_000)
     ap.add_argument("--timeout", type=float, default=2.0)
     ap.add_argument("--n", type=int, default=100, help="number of test images")
     ap.add_argument("--mem", type=Path, default=ROOT / "build" / "cnn")
+    ap.add_argument("--prompt", default="ROMEO:", help="generate: the text to continue")
     args = ap.parse_args()
     if args.command not in ("frames", "flashimg") and not args.port:
         ap.error("--port is required to talk to a board")
     return {"ping": cmd_ping, "run": cmd_run, "cycles": cmd_cycles,
             "weights": cmd_weights, "frames": cmd_frames, "flashimg": cmd_flashimg,
-            "listen": cmd_listen, "play": cmd_play}[args.command](args)
+            "listen": cmd_listen, "play": cmd_play, "generate": cmd_generate}[args.command](args)
 
 
 if __name__ == "__main__":

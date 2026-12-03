@@ -26,6 +26,7 @@ Output: the memory images and golden vectors in --out, ready for
     make sim MEM=<out>
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -158,6 +159,10 @@ def compile_decoder(args, imp):
     if not (info["logits"][:whole.size // v].reshape(-1) == whole.reshape(-1)).all():
         raise nnc.CompileError("decoding token by token does not give the logits of the "
                                "whole sequence")
+    vocab = np.load(args.test).get("vocab")
+    if vocab is not None:                      # for tools/host.py generate
+        (args.out / "vocab.json").write_text(json.dumps(
+            dict(vocab="".join(vocab), context=t, channels=c)))
 
     print(f"model          : {args.model}")
     print(f"input          : {t} tokens of {c} channels; decoder, one token per inference")

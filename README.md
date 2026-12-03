@@ -398,8 +398,8 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 7,494 | 8,198 | 7,961 |
-| Timing (54 MHz required) | 79 MHz | 73 MHz | 75 MHz |
+| LUT4 (of 20,736) | 7,623 | 8,389 | 7,993 |
+| Timing (54 MHz required) | 76 MHz | 78 MHz | 69 MHz |
 | Routed netlist in gate-level simulation | pass | pass | pass |
 | On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
 | On the board: accuracy | 98.60% | 98.89% | 80.54% |
@@ -436,8 +436,8 @@ mode. On the board:
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 9,269 |
-| Timing (54 MHz required) | 76 MHz |
+| LUT4 (of 20,736) | 9,617 |
+| Timing (54 MHz required) | 71 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
@@ -463,14 +463,67 @@ Its 2,802 parameter words stay in block RAM (9 blocks); as logic they cost
 | Vision transformer, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 33 |
-| LUT4 (of 20,736) | 11,090 |
-| Timing (54 MHz required) | 68 MHz |
+| LUT4 (of 20,736) | 11,133 |
+| Timing (54 MHz required) | 71 MHz |
 | Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 80.56% |
 | Accelerator cycles per inference, read from the board | 1,135,261 (about 1,113,600 computing, the rest, 1.9%, loading weights) |
 | Inference time at 54 MHz | 21.0 ms |
 | Round trip per image over the 3 Mbaud UART | 50.0 ms |
+
+**Text generation.** The character-level language model runs the same way
+(`make fpga NET=build/charlm SDRAM=1`), one character per inference. Before
+each `I` the host sets the character's position with `T`; the KV caches stay
+in the activation buffers from one inference to the next. `tools/host.py
+generate` feeds the prompt, then each predicted character back in (greedy),
+and when the 64-character context is full starts again at position 0 with
+its last 32 characters. `tools/host.py run` sends the compiled test tokens:
+8 passages of the validation text and the greedy continuations of two
+prompts, 640 inferences.
+
+| Character-level language model, weights in SDRAM | |
+|---|---|
+| Block RAM (of 46) | 42 |
+| LUT4 (of 20,736) | 10,573 |
+| Timing (54 MHz required) | 69 MHz |
+| Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
+| On the board: tokens, mismatches with the golden model | 640 (128 of them generated), 0 |
+| Accelerator cycles per character, read from the board | 49,579: 20,460 computing, 29,119 (58.7%) loading weights |
+| Time per character at 54 MHz | 0.92 ms (about 1,090 characters per second) |
+| Round trip per character over the 3 Mbaud UART | 6.0 ms |
+
+Written by the board (`host.py generate --prompt "ROMEO:" --n 400`, the
+first 400 characters):
+
+```
+ROMEO:
+What she should be so man a stand of the sea
+That the words of the sear of the courtession of the season of the courtess
+That the state of the world of the season of the courtesy.
+
+CLARENCE:
+The shall be so many that we shall be so much our sound.
+
+CLARENCE:
+I will not the strange of the consent of the world.
+
+KING RICHARD III:
+What well, the shall be so many to the company.
+```
+
+This is the regime of LLM decoding: each weight is used once per token, so
+every character reads all 111,168 bytes of weights from SDRAM, where the
+vision transformer uses each weight on 64 tokens and spends 1.9% of its
+cycles loading. The loads take 29,119 cycles, 3.82 bytes per cycle, 95% of
+the 4 bytes the 32-bit SDRAM delivers per cycle. Computing takes 20,460
+cycles: 13,896 for the MACs over the weights (one 8-weight word per cycle),
+the rest for attention over the 64-token caches, the norms and softmax, and
+draining the pipeline between 45 layers. Overlapping the loads with the
+computation would bring a character down to about the load time, no
+further: at one multiply per weight byte, the SDRAM feeds 4 MACs per cycle
+to an array that does 8. The 6.0 ms round trip is the USB bridge's latency,
+the same as for the MNIST CNN, not the board.
 
 The SDRAM read data is sampled 2.5 cycles after the READ command at 54 MHz
 (on the falling edge) and 2 cycles after it at 27 MHz. The board's clock and
@@ -548,7 +601,8 @@ What has and has not been checked:
   leading zero), and 100 of `build/vittest`, a two-block vision transformer
   on random weights with a position embedding, 33 layers (30,402 cycles).
   The trained vision transformer ran its whole test set with its weights in
-  SDRAM (above).
+  SDRAM (above), and the character-level language model generated text
+  with its KV caches in the buffers, every logit of 640 tokens matching.
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -569,6 +623,8 @@ UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 | `I` + 196 input words, 8 bytes each, little-endian | class (1 byte) + 10 logits, int32 little-endian |
 | `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
 | `H` | the clock frequency in Hz, uint32 little-endian |
+| `L` | of the busy cycles of the latest run, those spent loading weights from SDRAM, uint32 little-endian |
+| `T` + 2 bytes, little-endian | `K`; the `tok_pos` of the following runs (0 after reset and for the demo image), for a decoder with a KV cache |
 | `W` + every weight word, 8 bytes each, little-endian (`SDRAM=1` builds only) | `K` |
 | `N` (standalone mode, with data in the flash) | as for `I`: plays the next image from the flash, like S1 |
 
