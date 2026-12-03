@@ -28,7 +28,7 @@ Status: **done** (✅), **in progress**, **next**, **planned**, **optional**,
 | SDRAM reads streamed within an open row (loading 14% -> 1.6%) | ✅ done |
 | System clock 27 -> 54 MHz with the PLL (every network 2x faster) | ✅ done |
 | Standalone: bitstream in flash, weights and demo images in SPI flash, copied to SDRAM at power-up; runs without a computer | ✅ done |
-| Transformer support: matrix products of two activations (Q·Kᵀ, attention·V), softmax, LayerNorm; a small ViT on CIFAR-10 on the board. Done so far: layers without ReLU (signed activations); products of two activations, transpose, heads written into one tensor, four buffers; softmax | in progress |
+| Transformer support: matrix products of two activations (Q·Kᵀ, attention·V), softmax, LayerNorm; a small ViT on CIFAR-10 on the board. Done so far: layers without ReLU (signed activations); products of two activations, transpose, heads written into one tensor, four buffers; softmax; LayerNorm | in progress |
 | A tiny diffusion transformer (DiT) generating 32×32 images on the board: attention engine and multi-step denoising, a scaled-down video-model workload | planned |
 | A small language model on the board, generating text token by token: causal attention with a KV cache, embedding lookup, RMSNorm, SiLU; weights streamed from SDRAM for every token, the bandwidth-bound regime of LLM decoding | planned |
 | Wider datapath, P = 8 -> 16 lanes (compiler, layer table, testbenches; block RAM is the limit) | planned |

@@ -20,6 +20,17 @@
 //                   R = floor(127 * 2^31 / sum e);  y = (e * R + 2^30) >> 31, 0..127
 //                   K is skip_mult and KS sm_shift; the three passes over a row
 //                   (max, sum, output) and the divider run in their own states.
+//     layernorm   : per output pixel (a row of C channels, C = out_ch <= 512):
+//                   S1 = sum x;  S2 = sum x^2;  D = C * S2 - S1^2;
+//                   q = isqrt(D * 2^16), shifted left s places to bit 23;
+//                   R = floor((2^38 - 1) / (q << s)), sh = 22 - s  (R = 0 if D = 0)
+//                   z = ((C * x - S1) * R + 2^(sh-1)) >>> sh   (normalized x * 256)
+//                   y = clamp((z * G + B) >>> S), G, B (which includes
+//                   2^(S-1)) and S per channel. The parameter word holds
+//                   M = G + 2^15 and bias = B - 2^13 * G, so that the multiply
+//                   is unsigned: z * G + B = z' * M - z' * 2^15 + bias with
+//                   z' = z + 2^13 >= 0. Two byte passes (statistics, output)
+//                   share the softmax machinery.
 // bias, M and S come from one parameter word per output channel; K is per layer.
 // Stored activations are signed int8. A layer with ReLU only produces 0..127,
 // which reads the same as signed, so pooling compares and the shortcut x are
@@ -87,6 +98,7 @@
 //     [249:238] skip_base  address of the shortcut tensor's first word
 //     [250]     smax       softmax over each output pixel's channels
 //     [254:251] sm_shift   KS (K is skip_mult)
+//     [255]     ln         layernorm over each output pixel's channels
 //
 // Parameter word, one per output channel: [31:0] bias, [47:32] M, [53:48] S.
 //
@@ -174,9 +186,9 @@ module nn_accel #(
     localparam int B_WORDS = (B_DEPTH != 0) ? B_DEPTH    : (1 << B_AW);
 
     // front end: walks layers, output pixels and kernel windows
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE,
-        S_SM_MAX, S_SM_PASS, S_SM_DIV
+        S_SM_MAX, S_SM_PASS, S_SM_DIV, S_LN_D, S_LN_MUL, S_LN_D4, S_LN_SQ, S_LN_NORM
     } state_t;
     state_t state;
 
@@ -202,6 +214,7 @@ module nn_accel #(
     logic [11:0] c_dw_last;             // words per output pixel - 1
     logic        c_smax;                // softmax layer
     logic [3:0]  c_smks;                // softmax: KS
+    logic        c_ln;                  // layernorm layer
 
     // -------------------------------------------------------------- counters
     logic [11:0]     och;        // output channel (or output word, if pooling)
@@ -429,7 +442,7 @@ module nn_accel #(
     logic signed [7:0] m1 [0:3];
     logic signed [7:0] m2 [0:1];
     logic signed [7:0] m3;
-    logic [6:0]        bv;                  // byte pass stage valid
+    logic [9:0]        bv;                  // byte pass stage valid
     logic signed [7:0] b0_x;
     logic [8:0]        b1_d;
     logic [24:0]       b2_p, b3_t;
@@ -443,6 +456,64 @@ module nn_accel #(
     logic [15:0]       sm_exp;
     logic [32:0]       sm_rem2;
     assign sm_rem2 = {sm_rem[31:0], sm_dvd[37]};
+
+    // ----------------------------------------------------------- layernorm
+    // Statistics pass (b0 x, b1 |x|, b2 x^2): S1 += x at b0, S2 += x^2 at b2.
+    // Then D (19 cycles), q = isqrt(D * 2^16) one bit a cycle, q shifted
+    // up to bit 23, and R from the softmax divider. Output pass:
+    //   b0 x  ln1 C * (x + 128)  ln2 u' = u + 2^17 = C * (x + 128) + K1
+    //   ln3 u' * R as u' * R[7:0] and u' * R[14:8]
+    //   ln4 u' * R + RND, RND = 2^(sh-1) + 2^(sh+13) - R * 2^17, without its
+    //       low 7 bits (sh >= 7)
+    //   ln5 z' = z + 2^13 = >> sh
+    //   ln6 z' * M as z' * M[7:0] and z' * M[15:8]; bias - z' * 2^15
+    //       (M, bias, S read for this channel)
+    //   ln7 sum  ln8 >>> S  ln9 clamp
+    // Every multiply is unsigned, and none has both operands wider than 9
+    // bits: Yosys maps a signed multiply as one of the full output width.
+    // K1 = 2^17 - S1 - 128 * C is per row, like RND.
+    logic [9:0]         ln_c;               // C
+    logic signed [17:0] ln_s1;
+    logic [23:0]        ln_s2;
+    logic [32:0]        ln_cs, ln_ss;       // C * S2, S1^2
+    // C * S2 and |S1| * |S1| by shift and add, a multiplier bit a cycle
+    logic [32:0]        ln_x2, ln_xs;       // S2, |S1|, shifted left
+    logic [9:0]         ln_bc;              // bits of C not yet used
+    logic [16:0]        ln_bs;              // bits of |S1| not yet used
+    logic signed [19:0] ln_k1;              // 2^17 - S1 - 128 * C, >= 0
+    logic signed [37:0] ln_rnd2;            // RND
+    logic [32:0]        ln_d;               // D = C^2 * variance
+    logic [47:0]        ln_rad;             // radicand bits not yet brought down
+    logic [25:0]        ln_srem;
+    logic [23:0]        ln_q;
+    logic [4:0]         ln_sh;
+    logic [3:0]         ln_sh7;             // sh - 7 (sh >= 7)
+    logic [35:0]        ln_rnd;             // 2^(sh-1) + 2^(sh+13)
+    logic [27:0]        ln_rem2;
+    logic [25:0]        ln_trial;
+    assign ln_rem2  = {ln_srem, ln_rad[47:46]};
+    assign ln_trial = {ln_q, 2'b01};
+    logic [17:0]        ln1_cx;
+    logic [17:0]        ln2_u;              // u', 0 < u' < 2^18
+    logic [25:0]        ln3_lo;
+    logic [24:0]        ln3_hi;
+    logic signed [37:0] ln4_sum;
+    logic [30:0]        ln4_r;              // bits 37:7 of the sum (>= 0)
+    assign ln4_sum  = $signed({4'b0, ln3_hi, 8'd0}) + $signed({12'b0, ln3_lo}) + ln_rnd2;
+    logic [13:0]        ln5_z;              // z', |z| <= sqrt(511) * 256 < 2^13
+    logic [21:0]        ln6_lo, ln6_hi;
+    logic signed [33:0] ln6_b;              // bias - z' * 2^15
+    logic [5:0]         ln6_s, ln7_s;
+    logic signed [33:0] ln7_t, ln8_v;
+    logic [7:0]         ln9_y;
+    logic [8:0]         ln_ax;              // |x|
+    assign ln_ax = b0_x[7] ? 9'(-$signed({b0_x[7], b0_x})) : {1'b0, b0_x};
+    logic              sm_ov;               // an output byte leaves the pipeline
+    logic [7:0]        sm_yb;               // ... this one
+    assign sm_ov = c_ln ? bv[9] : bv[6];
+    assign sm_yb = c_ln ? ln9_y : b6_y[38:31];
+    logic [16:0]       ln_sq;               // x^2
+    logic [14:0]       ln_r;                // R (< 2^15), a copy of sm_r
     always_comb begin
         sm_x = '0;
         for (int k = 0; k < P; k++)
@@ -450,7 +521,7 @@ module nn_accel #(
     end
     always_comb begin
         for (int k = 0; k < P; k++)
-            sm_word_n[k*8 +: 8] = (sm_ob == LP'(k)) ? b6_y[38:31] : sm_word[k*8 +: 8];
+            sm_word_n[k*8 +: 8] = (sm_ob == LP'(k)) ? sm_yb : sm_word[k*8 +: 8];
     end
     always_comb begin
         case (b3_t[4:0])
@@ -490,9 +561,9 @@ module nn_accel #(
         endcase
     end
 
-    assign dst_we    = c_pool ? pw_v : c_smax ? sm_we : (pv[PN-1] && word_full);
+    assign dst_we    = c_pool ? pw_v : (c_smax || c_ln) ? sm_we : (pv[PN-1] && word_full);
     assign dst_addr  = dp_addr;
-    assign dst_data  = c_pool ? pw_data : c_smax ? sm_wdata : out_word_n;
+    assign dst_data  = c_pool ? pw_data : (c_smax || c_ln) ? sm_wdata : out_word_n;
 
     logic signed [31:0] best;
 
@@ -546,6 +617,41 @@ module nn_accel #(
             c_dw_last   <= '0;
             c_smax      <= 1'b0;
             c_smks      <= '0;
+            c_ln        <= 1'b0;
+            ln_c        <= '0;
+            ln_s1       <= '0;
+            ln_s2       <= '0;
+            ln_cs       <= '0;
+            ln_ss       <= '0;
+            ln_x2       <= '0;
+            ln_xs       <= '0;
+            ln_bc       <= '0;
+            ln_bs       <= '0;
+            ln_sh7      <= '0;
+            ln_k1       <= '0;
+            ln_rnd2     <= '0;
+            ln_sq       <= '0;
+            ln_r        <= '0;
+            ln_d        <= '0;
+            ln_rad      <= '0;
+            ln_srem     <= '0;
+            ln_q        <= '0;
+            ln_sh       <= '0;
+            ln_rnd      <= '0;
+            ln1_cx      <= '0;
+            ln2_u       <= '0;
+            ln3_lo      <= '0;
+            ln3_hi      <= '0;
+            ln4_r       <= '0;
+            ln5_z       <= '0;
+            ln6_lo      <= '0;
+            ln6_hi      <= '0;
+            ln6_b       <= '0;
+            ln6_s       <= '0;
+            ln7_s       <= '0;
+            ln7_t       <= '0;
+            ln8_v       <= '0;
+            ln9_y       <= '0;
             sm_row      <= '0;
             sm_cnt      <= '0;
             sm_lane     <= '0;
@@ -661,21 +767,60 @@ module nn_accel #(
                     m2[k] <= (m1[2*k] > m1[2*k+1]) ? m1[2*k] : m1[2*k+1];
             if (mv[3]) m3 <= (m2[0] > m2[1]) ? m2[0] : m2[1];
 
-            bv <= {bv[5:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};
-            sm_we <= bv[6] && sm_outp && (sm_ob == LP'(P-1));
+            bv <= {bv[8:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};
+            sm_we <= sm_ov && sm_outp && (sm_ob == LP'(P-1));
             b0_x <= sm_x;
-            if (bv[0]) b1_d <= 9'($signed(sm_m) - b0_x);
+            if (bv[0]) begin
+                if (c_ln) b1_d <= ln_ax;
+                else      b1_d <= 9'($signed(sm_m) - b0_x);
+            end
             if (bv[1]) b2_p <= b1_d * c_skm;
+            if (bv[1]) ln_sq <= b1_d * b1_d;
+            ln_r <= sm_r[14:0];
             if (bv[2]) b3_t <= b2_p >> c_smks;
             // e = EXP2[t % 32] >> (t / 32), 0 once t / 32 >= 16
             if (bv[3]) b4_e <= (|b3_t[24:9]) ? 16'd0 : sm_exp >> b3_t[8:5];
-            if (bv[4] && !sm_outp) sm_sum <= sm_sum + 32'(b4_e);
+            if (bv[4] && !sm_outp && !c_ln) sm_sum <= sm_sum + 32'(b4_e);
             if (bv[4]) begin
                 b5_lo <= b4_e[7:0]  * sm_r;
                 b5_hi <= b4_e[15:8] * sm_r;
             end
             if (bv[5]) b6_y <= (40'(b5_hi) << 8) + 40'(b5_lo) + (40'd1 << 30);
-            if (bv[6] && sm_outp) begin
+            // layernorm statistics
+            if (bv[0] && !sm_outp) ln_s1 <= ln_s1 + 18'(b0_x);
+            if (bv[2] && !sm_outp) ln_s2 <= ln_s2 + 24'(ln_sq);
+            // layernorm output
+            // RND, once R is known (rows do not overlap)
+            ln_rnd2 <= $signed({2'b0, ln_rnd}) - $signed({6'b0, ln_r, 17'd0});
+            if (bv[0]) ln1_cx <= {~b0_x[7], b0_x[6:0]} * ln_c;
+            if (bv[1]) ln2_u  <= 18'(ln1_cx + 18'(ln_k1));
+            // R < 2^15
+            if (bv[2]) begin
+                ln3_lo <= ln_r[7:0]  * ln2_u;
+                ln3_hi <= ln_r[14:8] * ln2_u;
+            end
+            if (bv[3]) ln4_r  <= ln4_sum[37:7];
+            if (bv[4]) ln5_z  <= 14'(ln4_r >> ln_sh7);
+            // b_ptr addresses the channel at ln5, so b_q is its parameter word
+            if (bv[4] && sm_outp && c_ln) b_ptr <= b_ptr + 1'b1;
+            if (bv[5]) begin
+                ln6_lo <= b_q[39:32] * ln5_z;
+                ln6_hi <= b_q[47:40] * ln5_z;
+                ln6_b  <= 34'($signed(b_q[31:0])) - $signed({5'b0, ln5_z, 15'd0});
+                ln6_s  <= b_q[53:48];
+            end
+            if (bv[6]) begin
+                ln7_t <= $signed({4'b0, ln6_hi, 8'd0}) + $signed({12'b0, ln6_lo}) + ln6_b;
+                ln7_s <= ln6_s;
+            end
+            if (bv[7]) ln8_v <= ln7_t >>> ln7_s;
+            if (bv[8]) begin
+                if (ln8_v > 34'sd127)                      ln9_y <= 8'd127;
+                else if (!c_lin && ln8_v < 34'sd0)         ln9_y <= 8'd0;
+                else if (ln8_v < -34'sd128)                ln9_y <= 8'h80;
+                else                                       ln9_y <= ln8_v[7:0];
+            end
+            if (sm_ov && sm_outp) begin
                 sm_ob    <= sm_ob + 1'b1;
                 sm_word  <= (sm_ob == LP'(P-1)) ? '0 : sm_word_n;
                 sm_wdata <= sm_word_n;
@@ -835,6 +980,8 @@ module nn_accel #(
                     c_skbase   <= cfg[238 +: A_AW];
                     c_smax     <= cfg[250];
                     c_smks     <= cfg[254:251];
+                    c_ln       <= cfg[255];
+                    ln_c       <= cfg[137:128];
                     // words per output pixel: pooling counts words, else bytes
                     if (cfg[172]) c_dw_last <= cfg[139:128] - 12'd1;
                     else          c_dw_last <= (cfg[139:128] - 12'd1) >> LP;
@@ -871,8 +1018,15 @@ module nn_accel #(
                     sm_row   <= c_org[A_AW-1:0];
                     sm_cnt   <= '0;
                     sm_first <= 1'b1;
-                    if (c_smax) state <= S_SM_MAX;
-                    else        state <= S_MAC;
+                    sm_lane  <= '0;
+                    sm_prime <= 1'b1;
+                    sm_idone <= 1'b0;
+                    sm_outp  <= 1'b0;
+                    ln_s1    <= '0;
+                    ln_s2    <= '0;
+                    if (c_smax)    state <= S_SM_MAX;
+                    else if (c_ln) state <= S_SM_PASS;   // statistics pass
+                    else           state <= S_MAC;
                 end
 
                 // softmax, pass 1: the row's maximum, a word per cycle
@@ -910,7 +1064,9 @@ module nn_accel #(
                             if (sm_cnt == c_rd_last) sm_idone <= 1'b1;
                         end
                     end else if (bv == '0 && !sm_we) begin
-                        if (!sm_outp) begin
+                        if (!sm_outp && c_ln) begin
+                            state <= S_LN_D;
+                        end else if (!sm_outp) begin
                             sm_dvd  <= 38'd127 << 31;
                             sm_rem  <= '0;
                             sm_dcnt <= 6'd37;
@@ -928,8 +1084,96 @@ module nn_accel #(
                             a_ptr    <= sm_row + c_step_x[A_AW-1:0];
                             sm_cnt   <= '0;
                             sm_first <= 1'b1;
-                            state    <= S_SM_MAX;
+                            sm_lane  <= '0;
+                            sm_prime <= 1'b1;
+                            sm_idone <= 1'b0;
+                            sm_outp  <= 1'b0;
+                            ln_s1    <= '0;
+                            ln_s2    <= '0;
+                            if (c_ln) state <= S_SM_PASS;
+                            else      state <= S_SM_MAX;
                         end
+                    end
+                end
+
+                // layernorm: D = C * S2 - S1^2 (and K1). The two products are
+                // made by shift and add over 17 cycles: once a row, no
+                // multiplier needed.
+                S_LN_D: begin
+                    ln_x2   <= 33'(ln_s2);
+                    ln_xs   <= 33'(ln_s1[17] ? 17'(-ln_s1) : ln_s1[16:0]);
+                    ln_bs   <= ln_s1[17] ? 17'(-ln_s1) : ln_s1[16:0];
+                    ln_bc   <= ln_c;
+                    ln_cs   <= '0;
+                    ln_ss   <= '0;
+                    ln_k1   <= 20'sd131072 - 20'(ln_s1) - $signed({3'b0, ln_c, 7'd0});
+                    sm_dcnt <= 6'd16;
+                    state   <= S_LN_MUL;
+                end
+                S_LN_MUL: begin
+                    if (ln_bc[0]) ln_cs <= ln_cs + ln_x2;
+                    if (ln_bs[0]) ln_ss <= ln_ss + ln_xs;
+                    ln_x2   <= ln_x2 << 1;
+                    ln_xs   <= ln_xs << 1;
+                    ln_bc   <= ln_bc >> 1;
+                    ln_bs   <= ln_bs >> 1;
+                    sm_dcnt <= sm_dcnt - 6'd1;
+                    if (sm_dcnt == '0) state <= S_LN_D4;
+                end
+                S_LN_D4: begin
+                    ln_d    <= ln_cs - ln_ss;
+                    ln_rad  <= {ln_cs[31:0] - ln_ss[31:0], 16'd0};
+                    ln_srem <= '0;
+                    ln_q    <= '0;
+                    sm_dcnt <= 6'd23;
+                    state   <= S_LN_SQ;
+                end
+                // q = isqrt(D * 2^16), one root bit a cycle
+                S_LN_SQ: begin
+                    if (ln_rem2 >= 28'(ln_trial)) begin
+                        ln_srem <= 26'(ln_rem2 - 28'(ln_trial));
+                        ln_q    <= {ln_q[22:0], 1'b1};
+                    end else begin
+                        ln_srem <= 26'(ln_rem2);
+                        ln_q    <= {ln_q[22:0], 1'b0};
+                    end
+                    ln_rad  <= ln_rad << 2;
+                    sm_dcnt <= sm_dcnt - 6'd1;
+                    ln_sh   <= 5'd22;
+                    if (sm_dcnt == '0) begin
+                        if (ln_d == '0) begin
+                            // a constant row: z = 0
+                            sm_r     <= '0;
+                            ln_rnd   <= (36'd1 << 21) + (36'd1 << 35);
+                            ln_sh7   <= 4'd15;
+                            a_ptr    <= sm_row;
+                            sm_cnt   <= '0;
+                            sm_lane  <= '0;
+                            sm_prime <= 1'b1;
+                            sm_idone <= 1'b0;
+                            sm_outp  <= 1'b1;
+                            sm_ob    <= '0;
+                            sm_word  <= '0;
+                            b_ptr    <= c_b_base[B_AW-1:0];
+                            state    <= S_SM_PASS;
+                        end else begin
+                            state <= S_LN_NORM;
+                        end
+                    end
+                end
+                // shift q up to bit 23, then R = floor((2^38 - 1) / q)
+                S_LN_NORM: begin
+                    if (!ln_q[23]) begin
+                        ln_q  <= ln_q << 1;
+                        ln_sh <= ln_sh - 5'd1;
+                    end else begin
+                        sm_sum  <= 32'(ln_q);
+                        sm_dvd  <= '1;
+                        sm_rem  <= '0;
+                        sm_dcnt <= 6'd37;
+                        ln_rnd  <= (36'd1 << (ln_sh - 5'd1)) + (36'd1 << (6'(ln_sh) + 6'd13));
+                        ln_sh7  <= 4'(ln_sh - 5'd7);
+                        state   <= S_SM_DIV;
                     end
                 end
 
@@ -953,6 +1197,7 @@ module nn_accel #(
                         sm_outp  <= 1'b1;
                         sm_ob    <= '0;
                         sm_word  <= '0;
+                        b_ptr    <= c_b_base[B_AW-1:0];
                         state    <= S_SM_PASS;
                     end
                 end
