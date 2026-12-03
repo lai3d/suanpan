@@ -16,6 +16,7 @@ A network is described by
                     ("transpose",)      (H, W, C) -> (1, C, H*W)
                     ("softmax",)        over the channels of each pixel
                     ("layernorm",)      over the channels of each pixel
+                    ("rmsnorm",)        the same without the mean: x / rms(x)
     fparams       per layer (W, b) or None for pooling, matmul and transpose,
                   with W shaped (out_ch, kh*kw*C) in (ky, kx, c) order;
                   (gamma, beta) for layernorm
@@ -31,6 +32,10 @@ A network is described by
                   shaped like the output (OH, OW, out_ch), added before the
                   ReLU. B is stored as an int8 constant tensor and added the
                   way a shortcut is, so such a layer has no other shortcut.
+    act           optional, {layer: "silu" | "gelu" | "sigmoid" | "tanh"}: hidden
+                  conv / fc layers followed by that activation instead of a
+                  ReLU. The hardware clamps the linear result to int8 and
+                  looks it up in a 256-entry table that the compiler fills.
     causal        optional, the softmax layers that are causal: in row r (the
                   r-th output pixel), channel c is left out if c > r + tok_pos
     cache         optional, {layer: ("k" | "vt", tmax)}: hidden 1x1
@@ -72,6 +77,7 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
             q shifted left s places so that bit 23 is its top bit,
             R = floor((2^38 - 1) / (q << s)), sh = 22 - s (R = 0 if D = 0),
             z = ((C * x - S1) * R + 2^(sh-1)) >> sh   (the normalized x, times 256),
+            (rmsnorm: S1 taken as 0, so D = C * S2 and z = C * x * R ...)
             y = clamp((z * G + B) >> S, -128, 127), G (signed), B and S per channel,
             where B includes the rounding 2^(S-1); the parameter word holds
             M = G + 2^15 and bias = B - 2^13 * G (the hardware multiplies
@@ -79,6 +85,7 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
     hidden with a shortcut x (int8 from another layer):
             y = clamp((acc * M + ((x * K) << (S - 14)) + 2^(S-1)) >> S, 0, 127)
     hidden with a per-pixel bias: the same, x being the int8 constant tensor
+    hidden with an activation table T: y = T[clamp(..., -128, 127)]
     Stored activations are signed int8; after a ReLU they are 0..127.
     last  : logits = acc (raw int32), class = argmax
     pool  : y = max over the window, per channel
@@ -105,6 +112,13 @@ SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 EXP2 = np.array([round(32768 * 2 ** (-f / 32)) for f in range(32)], np.int64)
 SM_SHIFT = 31      # softmax: R = floor(127 * 2^31 / sum)
 LN_MAX_C = 512     # layernorm: channels per row, so that D fits 32 bits
+MAX_ACT = 8        # activation tables (rtl/nn_accel.sv, ACT_TABLES)
+ACTS = {
+    "silu": lambda v: v / (1 + np.exp(-v)),
+    "gelu": lambda v: 0.5 * v * (1 + np.tanh(0.7978845608 * (v + 0.044715 * v ** 3))),
+    "sigmoid": lambda v: 1 / (1 + np.exp(-v)),
+    "tanh": np.tanh,
+}
 
 
 class CompileError(Exception):
@@ -112,11 +126,23 @@ class CompileError(Exception):
 
 
 # ------------------------------------------------------------------ geometry
-def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache=None):
+def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache=None,
+             act=None):
     """Resolve every layer to kernel, stride, padding and in/out shapes, and
     to the tensors it reads (see the module docstring for `links`, `linear`,
-    `pos`, `causal` and `cache`)."""
+    `pos`, `causal`, `cache` and `act`)."""
     linear, pos, causal, cache = set(linear), set(pos), set(causal), dict(cache or {})
+    act = dict(act or {})
+    for li, f in act.items():
+        if not 0 <= li < len(specs) - 1 or specs[li][0] not in ("conv", "fc"):
+            raise CompileError(f"layer {li}: only a hidden conv / fc layer can have an "
+                               "activation table")
+        if f not in ACTS:
+            raise CompileError(f"layer {li}: unknown activation {f!r}; one of "
+                               f"{', '.join(sorted(ACTS))}")
+    if len(act) > MAX_ACT:
+        raise CompileError(f"{len(act)} layers with an activation table; the hardware "
+                           f"has {MAX_ACT} tables")
     for li in causal:
         if not 0 <= li < len(specs) or specs[li][0] != "softmax":
             raise CompileError(f"layer {li}: only a softmax can be causal")
@@ -147,6 +173,9 @@ def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache
             raise CompileError(f"layer {li}: reads tensor {src}, which does not exist yet")
         h, w, c = shapes[src]
         kind = spec[0]
+        rms = kind == "rmsnorm"
+        if rms:
+            kind = "layernorm"
         if kind in ("softmax", "layernorm"):
             if li == len(specs) - 1 or add is not None:
                 raise CompileError(f"layer {li}: a {kind} cannot be the last layer "
@@ -161,7 +190,7 @@ def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache
                 raise CompileError(f"layer {li}: tensor {src} is only partly written")
             out.append(dict(kind=kind, kh=1, kw=1, s=1, p=0, oc=c, h=h, w=w, c=c,
                             oh=h, ow=w, src=src, add=None, relu=False,
-                            causal=li in causal))
+                            causal=li in causal, rms=rms))
             shapes.append((h, w, c))
             cover.append(None)
             continue
@@ -213,7 +242,10 @@ def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache
                                    f"output's shape {oh}x{ow}x{oc}")
         out.append(dict(kind=kind, kh=kh, kw=kw, s=s, p=p, oc=oc,
                         h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add, pos=li in pos,
-                        relu=kind != "pool" and li < len(specs) - 1 and li not in linear))
+                        relu=(kind != "pool" and li < len(specs) - 1 and li not in linear
+                              and li not in act)))
+        if li in act:
+            out[-1]["act"] = act[li]
         if li in cache:
             kc, tmax = cache[li]
             if oh != 1 or ow > tmax or oc % P:
@@ -331,7 +363,10 @@ def float_forward(geo, fparams, a):
             t.append(e / e.sum(-1, keepdims=True))
             continue
         if g["kind"] == "layernorm":
-            z = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-5)
+            if g.get("rms"):
+                z = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5)
+            else:
+                z = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-5)
             t.append(z * fp[0] + fp[1])
             continue
         z = im2col(x, g) @ fp[0].T + fp[1]
@@ -340,6 +375,8 @@ def float_forward(geo, fparams, a):
         if g.get("pos"):
             z = z + fp[2]
         z = np.maximum(z, 0) if g["relu"] else z
+        if g.get("act"):
+            z = ACTS[g["act"]](z)
         t.append(cache_write(z, g, None, 0) if g.get("cache") else z)
     return t[-1].reshape(len(a), -1)
 
@@ -399,11 +436,11 @@ def softmax_int(x, q, tpos=None):
     return (e * r + (1 << (SM_SHIFT - 1))) >> SM_SHIFT
 
 
-def layernorm_z(x):
+def layernorm_z(x, rms=False):
     """The hardware's normalized x over the last axis of int8 x, times 256
-    (before gamma and beta)."""
+    (before gamma and beta). RMSNorm: the same with the sum S1 taken as 0."""
     c = x.shape[-1]
-    s1 = x.sum(-1, keepdims=True)
+    s1 = 0 * x[..., :1] if rms else x.sum(-1, keepdims=True)
     d = c * (x * x).sum(-1, keepdims=True) - s1 * s1
     def scale(dv):                       # (R, sh) of one row
         dv = int(dv)
@@ -417,9 +454,9 @@ def layernorm_z(x):
     return ((c * x - s1) * r + np.left_shift(1, sh - 1)) >> sh
 
 
-def layernorm_int(x, q):
-    """The hardware's layernorm over the last axis of int8 x."""
-    return np.clip((layernorm_z(x) * q["G"] + q["B"]) >> q["S"], -128, 127)
+def layernorm_int(x, q, rms=False):
+    """The hardware's layernorm (or RMSNorm) over the last axis of int8 x."""
+    return np.clip((layernorm_z(x, rms) * q["G"] + q["B"]) >> q["S"], -128, 127)
 
 
 def transpose_op(x):
@@ -580,7 +617,7 @@ def int_layer(a, g, q, last, skip=None, b=None, into=None, tpos=0, old=None):
     if g["kind"] == "softmax":
         return softmax_int(a, q, tpos if g.get("causal") else None)
     if g["kind"] == "layernorm":
-        return layernorm_int(a, q)
+        return layernorm_int(a, q, g.get("rms", False))
     if g["kind"] == "matmul":
         acc = matmul_op(a, b, g) + q["b"]
     elif g["kind"] == "transpose":
@@ -595,6 +632,8 @@ def int_layer(a, g, q, last, skip=None, b=None, into=None, tpos=0, old=None):
     if skip is not None:
         v = v + np.left_shift(skip * q["K"], q["S"] - SKIP_SHIFT)
     y = np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0 if g["relu"] else -128, 127)
+    if g.get("act"):
+        y = q["act"][y & 255]
     if g.get("cache"):
         return cache_write(y, g, old, tpos)
     return place(y, g, into) if g["kind"] == "matmul" else y
@@ -647,7 +686,7 @@ def quantize(geo, fparams, calib_a):
         if g["kind"] == "layernorm":
             # the input scale cancels; z / 256 is the normalized value
             gamma, beta = fp
-            real = layernorm_z(x) / 256.0 * gamma + beta
+            real = layernorm_z(x, g.get("rms", False)) / 256.0 * gamma + beta
             s_out = np.percentile(np.abs(real), 99.9) / 127
             if s_out <= 0:
                 raise CompileError(f"layer {li}: every activation is zero on the "
@@ -718,11 +757,23 @@ def quantize(geo, fparams, calib_a):
         if s_out <= 0:
             raise CompileError(f"layer {li}: every activation is zero on the "
                                "calibration data")
+        s_pre = s_out
+        if g.get("act"):
+            # the table: the int8 linear result at scale s_pre -> the
+            # activation at the output scale
+            f = ACTS[g["act"]]
+            s_out = np.percentile(np.abs(f(real)), 99.9) / 127
+            if s_out <= 0:
+                raise CompileError(f"layer {li}: every activation is zero on the "
+                                   "calibration data")
+            v = np.arange(256)
+            v = np.where(v > 127, v - 256, v)            # indexed by the byte
+            q["act"] = np.clip(np.round(f(v * s_pre) / s_out), -128, 127).astype(np.int64)
         for c in range(oc):
-            q["M"][c], q["S"][c] = requant_factor(s_w[c] * s_in / s_out,
+            q["M"][c], q["S"][c] = requant_factor(s_w[c] * s_in / s_pre,
                                                   SKIP_SHIFT if skip is not None else 1)
         if skip is not None:
-            q["K"] = int(round(s_skip / s_out * (1 << SKIP_SHIFT)))
+            q["K"] = int(round(s_skip / s_pre * (1 << SKIP_SHIFT)))
             if not 0 < q["K"] < (1 << 16):
                 raise CompileError(f"layer {li}: shortcut scale ratio is out of range")
         t.append(int_layer(x, g, q, False, skip))
@@ -784,8 +835,9 @@ def write_hex(path, values, digits):
 
 # Layer descriptor, LSB first. Keep in sync with rtl/nn_accel.sv.
 CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
-              ("row_step", 12), ("step_x", 12), ("step_y", 14), ("causal", 1),
-              ("rsv", 1), ("org", 14), ("kv", 1), ("kvt", 1),
+              ("row_step", 12), ("step_x", 12), ("step_y", 12), ("causal", 1),
+              ("org", 12), ("kv", 1), ("kvt", 1), ("rms", 1), ("act", 1),
+              ("act_sel", 3),
               ("in_w", 8), ("in_h", 8), ("pad", 4), ("stride", 4),
               ("out_w", 8), ("out_h", 8), ("out_ch", 12), ("w_base", 20),
               ("b_base", 12), ("pool", 1), ("last", 1),
@@ -795,8 +847,8 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("skip_base", 12), ("smax", 1), ("sm_shift", 4),
               ("ln", 1)]
 CFG_BITS = 256
-OPTIONAL_FIELDS = {"causal", "rsv", "kv", "kvt"}     # 0 unless given
-ORG_MASK = (1 << 14) - 1   # org and step_y: addresses, modulo 2^14 (A_AW <= 14)
+OPTIONAL_FIELDS = {"causal", "kv", "kvt", "rms", "act", "act_sel"}     # 0 unless given
+ORG_MASK = (1 << 12) - 1   # org and step_y: addresses, modulo 2^12 (A_AW <= 12)
 
 
 def cfg_word(layer, **fields):
@@ -898,7 +950,7 @@ def compile_program(geo, qparams):
             continue
         if g["kind"] == "layernorm":
             # like softmax; G, B and S per channel in the parameter words
-            common.update(ln=1)
+            common.update(ln=1, rms=int(g.get("rms", False)))
             cfg.append(cfg_word(li, kw=1, kh=1, rd_words=cw, pix_step=1, row_step=1,
                                 org=sbase, in_w=g["w"], in_h=g["h"], pad=0, stride=1,
                                 out_ch=g["c"], pool=0, **common))
@@ -953,6 +1005,8 @@ def compile_program(geo, qparams):
         common.update(w_cstride=len(w_words) // g["oc"])
         if g.get("cache"):
             common.update(kv=int(g["cache"] == "k"), kvt=int(g["cache"] == "vt"))
+        if g.get("act"):
+            common.update(act=1, act_sel=act_layers(geo).index(li))
         cfg.append(cfg_word(li, out_ch=g["oc"], pool=0, **window, **common))
         weights.append(w_words)
         # per-output parameter word: bias, multiplier M, shift S
@@ -977,6 +1031,18 @@ def const_layers(geo):
     """The layers with a per-pixel bias, in order: constant tensor j is the
     one of layer const_layers(geo)[j], tensor number len(geo) + 1 + j."""
     return [li for li, g in enumerate(geo) if g.get("pos")]
+
+
+def act_layers(geo):
+    """The layers with an activation table, in order: table j is layer
+    act_layers(geo)[j]'s."""
+    return [li for li, g in enumerate(geo) if g.get("act")]
+
+
+def act_table_bytes(geo, qparams):
+    """The activation tables, 256 bytes each, as the hardware stores them."""
+    return np.concatenate([qparams[li]["act"] & 255 for li in act_layers(geo)]
+                          or [np.zeros(0, np.int64)])
 
 
 def cache_tensors(geo):
@@ -1098,8 +1164,8 @@ def check_limits(req, limits=LIMITS):
             need = int(np.ceil(np.log2(req[key])))
             problems.append(f"{req[key]} {what}, {aw}={limits[aw]} holds "
                             f"{1 << limits[aw]} (needs {aw}={need})")
-    if limits["A_AW"] > 14:
-        problems.append(f"A_AW={limits['A_AW']}, the layer descriptor's addresses have 14 bits")
+    if limits["A_AW"] > 12:
+        problems.append(f"A_AW={limits['A_AW']}, the layer descriptor's addresses have 12 bits")
     if req["n_out"] > limits["MAX_OUT"]:
         problems.append(f"{req['n_out']} outputs, the testbench handles {limits['MAX_OUT']}")
     if problems:
@@ -1139,8 +1205,8 @@ def write_net_params(out, req):
         f"localparam int NET_WC_AW    = {aw(req['wseg_max'])};",
         f'localparam     NET_DIR      = "{rel.as_posix()}";',
     ] + [f'localparam     NET_{n.upper()}_FILE = "{(rel / (n + ".hex")).as_posix()}";'
-         for n in ("weights", "params", "cfg", "demo_image", "wseg")
-    ] + [f'localparam     NET_BUF{k.upper()}_FILE = '
+         for n in ("weights", "params", "cfg", "demo_image", "wseg", "act")
+    ] + [f"localparam int NET_ACT_TABLES = {req.get('act_tables', 0)};"] + [f'localparam     NET_BUF{k.upper()}_FILE = '
          + (f'"{(rel / f"buf{k}.hex").as_posix()}";' if req.get("const_mask", 0) >> i & 1
             else '"";')
          for i, k in enumerate("abcd")]
@@ -1223,6 +1289,9 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS, tokpos=None):
     write_hex(out / "meta.hex", [req["in_words"], len(cfg), logits.shape[1], cmask], 8)
     write_hex(out / "images.hex", pack_words(images), 16)
     write_hex(out / "labels.hex", labels if labels is not None else pred, 2)
+    # the activation tables (one of zeros if there are none, for the testbench)
+    tables = act_table_bytes(geo, qparams)
+    write_hex(out / "act.hex", tables if len(tables) else np.zeros(256, np.int64), 2)
     write_hex(out / "tokpos.hex", np.zeros(len(test_a), np.int64) if tokpos is None
               else np.asarray(tokpos), 3)
     write_hex(out / "golden_class.hex", pred, 2)
@@ -1232,6 +1301,7 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS, tokpos=None):
     # per-layer weight segments, {first word [39:20], word count [19:0]}
     segs = weight_segments(cfg, len(weights))
     write_hex(out / "wseg.hex", [(b << 20) | c for b, c in segs], 10)
-    req = dict(req, wseg_max=max(1, max(c for _, c in segs)), const_mask=cmask)
+    req = dict(req, wseg_max=max(1, max(c for _, c in segs)), const_mask=cmask,
+               act_tables=len(act_layers(geo)))
     write_net_params(out, req)
     return dict(req, logits=logits, pred=pred, mac_cycles=cycles(geo))

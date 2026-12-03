@@ -182,11 +182,11 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 49,391 combinational + 3,202 flip-flops |
-| Logic area | 334,776 µm² (0.335 mm²), 24% of it sequential |
+| Standard cells | 49,419 combinational + 3,207 flip-flops |
+| Logic area | 335,133 µm² (0.335 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms |
-| Memory as configured | 1,810 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table |
+| Memory as configured | 1,826 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table, 16 kbit activation tables |
 | Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
 These are logic-synthesis estimates, not sign-off numbers: there is no
@@ -219,7 +219,8 @@ comparable.
 | 13. LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
 | 14. Per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
 | 15. 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
-| 16. Current: causal softmax, KV cache writes | 2.7 ns | 334,776 µm² | 6,379 | 8,651 |
+| 16. Causal softmax, KV cache writes | 2.7 ns | 334,776 µm² | 6,379 | 8,651 |
+| 17. Current: RMSNorm, activation tables | 2.7 ns | 335,133 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -320,6 +321,15 @@ What each step changed in the RTL:
   `step_y` lose their two top bits (addresses are 14 bits, more than
   `A_AW` = 11 needs). Logic grows by 3%.
 
+- **17**: RMSNorm is one bit (`rms`) that keeps the LayerNorm unit's row
+  sum at 0. Activation tables are a new memory of 8 × 256 bytes, outside
+  the logic: the clamp is computed combinationally and addresses the table
+  in the same cycle it is registered, so the looked-up byte is ready when
+  the clamped one would be, and no network takes a cycle more. `org` and
+  `step_y` shrink to 12 bits, like every other address field (they were
+  wider than any address), to make room for the three fields. Logic grows
+  by 0.1%.
+
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
 
@@ -353,8 +363,8 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 7,505 | 8,198 | 7,961 |
-| Timing (54 MHz required) | 78 MHz | 73 MHz | 75 MHz |
+| LUT4 (of 20,736) | 7,494 | 8,198 | 7,961 |
+| Timing (54 MHz required) | 79 MHz | 73 MHz | 75 MHz |
 | Routed netlist in gate-level simulation | pass | pass | pass |
 | On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
 | On the board: accuracy | 98.60% | 98.89% | 80.54% |
@@ -418,8 +428,8 @@ Its 2,802 parameter words stay in block RAM (9 blocks); as logic they cost
 | Vision transformer, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 33 |
-| LUT4 (of 20,736) | 11,046 |
-| Timing (54 MHz required) | 77 MHz |
+| LUT4 (of 20,736) | 11,090 |
+| Timing (54 MHz required) | 68 MHz |
 | Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 80.56% |
@@ -649,6 +659,17 @@ expressed.
   token gives the same logits, bit for bit, as running the whole sequence at
   once (`test_kv_cache`). `build/lmtest` (one token per inference, 208
   tokens) and `build/lmptest` (six at a time) check it in the RTL.
+- **RMSNorm** (`("rmsnorm",)`) is LayerNorm without the mean, on the same
+  unit: the row sum is taken as 0, so the row is divided by its root mean
+  square. It keeps LayerNorm's per-channel γ and β.
+- **Activation tables**: a hidden conv / fc layer can be followed by SiLU,
+  GELU, sigmoid or tanh (`act` in `nnc.geometry`) instead of a ReLU. Its
+  linear result is clamped to int8 as usual, then looked up in a 256-entry
+  table of int8 that the compiler fills from the input and output scales.
+  The table is read in the cycle the clamped byte is registered, so it costs
+  no cycles. Up to 8 tables, preloaded like the weights (`act.hex`). A gated
+  unit (SwiGLU's silu(a) · b) is not supported: it would need a product of
+  two activations element by element.
 
 Limits: pooling is max only; a network has at most 64 layers and 4,096
 parameter words (one per output channel of each layer); the four
@@ -656,7 +677,7 @@ buffers hold 2,048 words each; a shortcut is a stored tensor, added before
 the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
 and a LayerNorm row is at most 512 channels; a KV cache holds at most 255
 tokens (a Vᵀ cache a multiple of 8), and its layer reads a 1 × T row of
-tokens; convolution
+tokens; at most 8 layers have an activation table; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 

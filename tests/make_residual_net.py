@@ -9,6 +9,7 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --ln     # writes build/lntest/
     python tests/make_residual_net.py --vit    # writes build/vittest/
     python tests/make_residual_net.py --lm     # writes build/lmtest/, build/lmptest/
+    python tests/make_residual_net.py --norm   # writes build/normtest/
 
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
@@ -21,7 +22,8 @@ two-block vision transformer with a position embedding, 33 layers (vit_net).
 decodes sequences of 16 tokens one token per inference, tok_pos 0..15 and
 again, build/lmptest prefills sequences of 24 tokens 6 at a time, at tok_pos
 0, 6, 12 and 18 (chunks that cross a word of the V^T cache).
-The caches persist from one inference to the next.
+The caches persist from one inference to the next. --norm builds RMSNorm
+and activation tables (SiLU, GELU, sigmoid, tanh; norm_act_net).
 
 It is not trained: the point is that the RTL matches the golden model on a
 network where a tensor must be kept while two layers run and then added in.
@@ -103,7 +105,18 @@ def lm():
               "inference (estimate)")
 
 
+def norm():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    out = ROOT / "build" / "normtest"
+    geo, q, _ = tc.norm_act_build()
+    info = nnc.export(out, geo, q, tc.norm_act_images(200))
+    print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
+
+
 def main():
+    if "--norm" in sys.argv[1:]:
+        return norm()
     if "--lm" in sys.argv[1:]:
         return lm()
     if "--attn" in sys.argv[1:]:

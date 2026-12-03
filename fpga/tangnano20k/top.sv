@@ -206,7 +206,8 @@ module top #(
         .W_FILE(SDRAM ? "" : NET_WEIGHTS_FILE),
         .B_FILE(NET_PARAMS_FILE),
         .BUFA_FILE(NET_BUFA_FILE), .BUFB_FILE(NET_BUFB_FILE),
-        .BUFC_FILE(NET_BUFC_FILE), .BUFD_FILE(NET_BUFD_FILE)
+        .BUFC_FILE(NET_BUFC_FILE), .BUFD_FILE(NET_BUFD_FILE),
+        .ACT_TABLES(NET_ACT_TABLES), .ACT_FILE(NET_ACT_FILE)
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
