@@ -17,7 +17,7 @@
 module tb_nn_accel;
     localparam int P          = 8;
     localparam int A_AW       = 11;
-    localparam int MAX_LAYERS = 16;
+    localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
     localparam int MAX_IN     = 1 << A_AW;   // input words per image
     localparam int MAX_OUT    = 16;
@@ -26,13 +26,13 @@ module tb_nn_accel;
     always #5 clk = ~clk;              // 100 MHz
 
     logic               cfg_we = 0;
-    logic [3:0]         cfg_addr = 0;
+    logic [5:0]         cfg_addr = 0;
     logic [255:0]       cfg_data = 0;
     logic               in_we = 0;
     logic [A_AW-1:0]    in_addr = 0;
     logic [63:0]        in_data = 0;
     logic               start = 0;
-    logic [4:0]         num_layers = 0;
+    logic [6:0]         num_layers = 0;
     logic               busy, done, logit_valid;
     logic [7:0]         class_idx, logit_idx;
     logic signed [31:0] logit_data;
@@ -40,7 +40,7 @@ module tb_nn_accel;
     // per-layer weight loading (WEXT only)
     localparam int W_AW = 14;
     logic               wl_wait, wl_ready = 0;
-    logic [4:0]         wl_layer;
+    logic [6:0]         wl_layer;
     logic [19:0]        wl_base;
     logic               w_we = 0;
     logic [W_AW-1:0]    w_waddr = 0;
@@ -100,7 +100,7 @@ module tb_nn_accel;
 `endif
 
     logic [255:0] cfg_rom  [0:MAX_LAYERS-1];
-    logic [31:0]  meta     [0:2];            // in_words, n_layers, n_out
+    logic [31:0]  meta     [0:3];            // in_words, n_layers, n_out, constants
     logic [63:0]  images   [0:MAX_N*MAX_IN-1];
     logic [7:0]   labels   [0:MAX_N-1];
     logic [7:0]   g_class  [0:MAX_N-1];
@@ -149,6 +149,14 @@ module tb_nn_accel;
         in_words = int'(meta[0]);
         n_layers = int'(meta[1]);
         n_out    = int'(meta[2]);
+`ifndef GATE
+        // constant tensors (per-pixel biases), preloaded like the weights;
+        // a bit of meta[3] per buffer that holds any
+        if (meta[3][0]) $readmemh({mem, "/bufa.hex"}, dut.u_bufa.mem);
+        if (meta[3][1]) $readmemh({mem, "/bufb.hex"}, dut.u_bufb.mem);
+        if (meta[3][2]) $readmemh({mem, "/bufc.hex"}, dut.u_bufc.mem);
+        if (meta[3][3]) $readmemh({mem, "/bufd.hex"}, dut.u_bufd.mem);
+`endif
         errors = 0; correct = 0; logits_seen = 0; busy_cycles = 0;
 
         repeat (4) @(posedge clk);
@@ -156,10 +164,10 @@ module tb_nn_accel;
         @(posedge clk);
 
         // program the layer table
-        num_layers <= n_layers[4:0];
+        num_layers <= n_layers[6:0];
         for (int l = 0; l < n_layers; l++) begin
             cfg_we   <= 1;
-            cfg_addr <= l[3:0];
+            cfg_addr <= l[5:0];
             cfg_data <= cfg_rom[l];
             @(posedge clk);
         end

@@ -170,9 +170,9 @@ module top #(
     // ------------------------------------------------------------ ROMs
     // With the weights in SDRAM there is no demo, so no demo image either.
     localparam int IMG_DEPTH = SDRAM ? 1 : IN_WORDS;
-    logic [255:0] cfg_rom  [0:15];
+    logic [255:0] cfg_rom  [0:N_LAYERS-1];
     logic [63:0]  img_rom  [0:IMG_DEPTH-1];
-    logic [39:0]  wseg_rom [0:15];     // {first word, word count} per layer
+    logic [39:0]  wseg_rom [0:N_LAYERS-1]; // {first word, word count} per layer
     initial begin
         $readmemh(NET_CFG_FILE, cfg_rom);
         if (!SDRAM) $readmemh(NET_DEMO_IMAGE_FILE, img_rom);
@@ -181,7 +181,7 @@ module top #(
 
     // ----------------------------------------------------- accelerator
     logic         cfg_we, in_we, start, busy, done, logit_valid;
-    logic [3:0]   cfg_addr;
+    logic [5:0]   cfg_addr;
     logic [255:0] cfg_data;
     logic [A_AW-1:0] in_addr;
     logic [63:0]  in_data;
@@ -193,7 +193,7 @@ module top #(
     localparam int WM_WORDS = SDRAM ? NET_WC_WORDS : NET_W_WORDS;
 
     logic            wl_wait, wl_ready, w_we;
-    logic [4:0]      wl_layer;
+    logic [6:0]      wl_layer;
     logic [19:0]     wl_base;
     logic [WM_AW-1:0] w_waddr;
     logic [63:0]     w_wdata;
@@ -201,14 +201,16 @@ module top #(
     nn_accel #(
         .W_AW(WM_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
         .W_DEPTH(WM_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
-        .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS),
+        .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS), .L_DEPTH(N_LAYERS),
         .W_EXT(SDRAM),
         .W_FILE(SDRAM ? "" : NET_WEIGHTS_FILE),
-        .B_FILE(NET_PARAMS_FILE)
+        .B_FILE(NET_PARAMS_FILE),
+        .BUFA_FILE(NET_BUFA_FILE), .BUFB_FILE(NET_BUFB_FILE),
+        .BUFC_FILE(NET_BUFC_FILE), .BUFD_FILE(NET_BUFD_FILE)
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
-        .start, .num_layers(5'(N_LAYERS)), .busy, .done, .class_idx,
+        .start, .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
 
@@ -278,7 +280,7 @@ module top #(
                     ld_run   <= 1'b1;
                     ld_issue <= '0;
                     ld_got   <= '0;
-                    ld_total <= {wseg_rom[wl_layer[3:0]][19:0], 1'b0};
+                    ld_total <= {wseg_rom[wl_layer[5:0]][19:0], 1'b0};
                     ld_base2 <= {wl_base[19:0], 1'b0};
                 end
             end else begin
@@ -362,8 +364,8 @@ module top #(
 
     always_ff @(posedge clk) pixel <= img_rom[cnt[$clog2(IN_WORDS)-1:0]];
 
-    assign cfg_data = cfg_rom[cnt[3:0]];
-    assign cfg_addr = cnt[3:0];
+    assign cfg_data = cfg_rom[cnt[5:0]];
+    assign cfg_addr = cnt[5:0];
     assign cfg_we   = (tstate == T_CFG);
     assign in_we    = pixel_v | uw_we;
     assign in_addr  = uw_we ? uw_addr : pixel_addr;

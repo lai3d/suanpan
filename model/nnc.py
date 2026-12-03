@@ -26,6 +26,11 @@ A network is described by
                   (a residual shortcut), or None.
     linear        optional, the hidden layers that have no ReLU. Their outputs
                   are signed.
+    pos           optional, the hidden conv / fc layers with a per-pixel bias
+                  (a position embedding): their fparams are (W, b, B) with B
+                  shaped like the output (OH, OW, out_ch), added before the
+                  ReLU. B is stored as an int8 constant tensor and added the
+                  way a shortcut is, so such a layer has no other shortcut.
 
 Hidden conv / fc layers are followed by ReLU unless they are linear; the last
 layer is not.
@@ -62,6 +67,7 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
             unsigned, z + 2^13 by M)
     hidden with a shortcut x (int8 from another layer):
             y = clamp((acc * M + ((x * K) << (S - 14)) + 2^(S-1)) >> S, 0, 127)
+    hidden with a per-pixel bias: the same, x being the int8 constant tensor
     Stored activations are signed int8; after a ReLU they are 0..127.
     last  : logits = acc (raw int32), class = argmax
     pool  : y = max over the window, per channel
@@ -69,7 +75,9 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
 Memory layout: activations are stored HWC with the channel count padded to a
 multiple of P=8, so one pixel is a whole number of 64-bit words. There are
 N_BUF activation buffers; `allocate` places each tensor in one at some
-address, so that no layer touches one buffer twice.
+address, so that no layer touches one buffer twice. Constant tensors (per-pixel
+biases) are placed too, for the whole run, and preloaded like the weights
+(buf<a..d>.hex).
 """
 import math
 from pathlib import Path
@@ -79,7 +87,7 @@ import numpy as np
 P = 8  # MAC lanes == bytes per memory word
 
 # Capacity of the hardware as configured by default (see rtl/nn_accel.sv).
-LIMITS = dict(W_AW=14, A_AW=11, B_AW=9, MAX_LAYERS=16, MAX_OUT=16)
+LIMITS = dict(W_AW=14, A_AW=11, B_AW=9, MAX_LAYERS=64, MAX_OUT=16)
 N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 # softmax: 2^15 * 2^(-f/32), the hardware's table (rtl/nn_accel.sv, sm_exp)
@@ -93,14 +101,19 @@ class CompileError(Exception):
 
 
 # ------------------------------------------------------------------ geometry
-def geometry(input_shape, specs, links=None, linear=()):
+def geometry(input_shape, specs, links=None, linear=(), pos=()):
     """Resolve every layer to kernel, stride, padding and in/out shapes, and
-    to the tensors it reads (see the module docstring for `links` and
-    `linear`)."""
-    linear = set(linear)
+    to the tensors it reads (see the module docstring for `links`, `linear`
+    and `pos`)."""
+    linear, pos = set(linear), set(pos)
     for li in linear:
         if not 0 <= li < len(specs) - 1 or specs[li][0] == "pool":
             raise CompileError(f"layer {li}: only a hidden conv / fc layer can be linear")
+    for li in pos:
+        if (not 0 <= li < len(specs) - 1 or specs[li][0] not in ("conv", "fc")
+                or (links and links[li][1] is not None)):
+            raise CompileError(f"layer {li}: only a hidden conv / fc layer without a "
+                               "shortcut can have a per-pixel bias")
     shapes = [tuple(input_shape)]
     cover = [None]           # per tensor: channels written, if not all of them
     out = []
@@ -174,7 +187,7 @@ def geometry(input_shape, specs, links=None, linear=()):
                 raise CompileError(f"layer {li}: shortcut tensor {add} does not have the "
                                    f"output's shape {oh}x{ow}x{oc}")
         out.append(dict(kind=kind, kh=kh, kw=kw, s=s, p=p, oc=oc,
-                        h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add,
+                        h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add, pos=li in pos,
                         relu=kind != "pool" and li < len(specs) - 1 and li not in linear))
         shapes.append((oh, ow, oc))
         cover.append(None)
@@ -288,6 +301,8 @@ def float_forward(geo, fparams, a):
         z = im2col(x, g) @ fp[0].T + fp[1]
         if g["add"] is not None:
             z = z + t[g["add"]]
+        if g.get("pos"):
+            z = z + fp[2]
         t.append(np.maximum(z, 0) if g["relu"] else z)
     return t[-1].reshape(len(a), -1)
 
@@ -465,7 +480,8 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
             chans.append(c)
             extra.append(ex)
             continue
-        w, b = fparams[li]
+        w, b = fparams[li][:2]
+        extra_p = tuple(fparams[li][2:])     # a per-pixel bias, if any
         if ex:                     # widen this layer's input to match
             oc = len(w)
             w = w.reshape(oc, -1, c - ex)
@@ -478,8 +494,9 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
             pad = (-oc) % P
             w = np.concatenate([w, np.zeros((pad, w.shape[1]), w.dtype)])
             b = np.concatenate([b, np.zeros(pad, b.dtype)])
+            extra_p = tuple(np.pad(e, [(0, 0)] * (e.ndim - 1) + [(0, pad)]) for e in extra_p)
             spec = spec[:3] + (oc + pad,) + spec[4:]
-        specs[li], fparams[li] = spec, (w, b)
+        specs[li], fparams[li] = spec, (w, b) + extra_p
         chans.append(oc + pad)
         extra.append(pad)
     return specs, fparams
@@ -605,7 +622,7 @@ def quantize(geo, fparams, calib_a):
             scale.append(s_out)
             qparams.append(q)
             continue
-        w, b = fp
+        w, b = fp[:2]
         oc = g["oc"]
         if last:
             s_w = np.full(oc, np.abs(w).max() / 127)
@@ -618,9 +635,15 @@ def quantize(geo, fparams, calib_a):
             qparams.append(q)
             break
         skip = None if g["add"] is None else t[g["add"]]
+        s_skip = None if skip is None else scale[g["add"]]
+        if g.get("pos"):
+            # the per-pixel bias, an int8 constant tensor with its own scale
+            s_skip = max(np.abs(fp[2]).max(), 1e-12) / 127
+            q["pos"] = np.round(fp[2] / s_skip).astype(np.int64)
+            skip = q["pos"][None]
         real = (im2col(x, g) @ q["w"].T + q["b"]) * (s_w * s_in)
         if skip is not None:
-            real = real + skip * scale[g["add"]]
+            real = real + skip * s_skip
         s_out = np.percentile(np.maximum(real, 0) if g["relu"] else np.abs(real), 99.9) / 127
         if s_out <= 0:
             raise CompileError(f"layer {li}: every activation is zero on the "
@@ -629,7 +652,7 @@ def quantize(geo, fparams, calib_a):
             q["M"][c], q["S"][c] = requant_factor(s_w[c] * s_in / s_out,
                                                   SKIP_SHIFT if skip is not None else 1)
         if skip is not None:
-            q["K"] = int(round(scale[g["add"]] / s_out * (1 << SKIP_SHIFT)))
+            q["K"] = int(round(s_skip / s_out * (1 << SKIP_SHIFT)))
             if not 0 < q["K"] < (1 << 16):
                 raise CompileError(f"layer {li}: shortcut scale ratio is out of range")
         t.append(int_layer(x, g, q, False, skip))
@@ -643,6 +666,8 @@ def golden(geo, qparams, a):
     t = [a.astype(np.int64)]
     for li, (g, q) in enumerate(zip(geo, qparams)):
         skip = None if g["add"] is None else t[g["add"]]
+        if g.get("pos"):
+            skip = q["pos"][None]
         b = None if g.get("b") is None else t[g["b"]]
         into = None if g.get("into") is None else t[g["into"]]
         t.append(int_layer(t[g["src"]], g, q, li == len(geo) - 1, skip, b, into))
@@ -742,6 +767,7 @@ def compile_program(geo, qparams):
     n_w = n_p = 0
     loc = allocate(geo)
     words = tensor_words(geo)
+    consts = const_layers(geo)
 
     def cw_of(t):                              # words per pixel of tensor t
         if t == 0 and geo[0].get("ovl"):
@@ -752,14 +778,15 @@ def compile_program(geo, qparams):
     for li, (g, q) in enumerate(zip(geo, qparams)):
         last = li == len(geo) - 1
         cw = -(-g["c"] // P)                   # words per input pixel
-        has_skip = g["add"] is not None
+        has_skip = g["add"] is not None or g.get("pos", False)
         sbuf, sbase = loc[g["src"]]
         dbuf, dbase = (0, 0) if last else loc[li + 1]
+        skloc = (loc[consts.index(li) + len(geo) + 1] if g.get("pos")
+                 else loc[g["add"]] if has_skip else (0, 0))
         common = dict(step_x=g["s"] * cw, step_y=g["s"] * g["w"] * cw,
                       out_w=g["ow"], out_h=g["oh"], w_base=n_w, b_base=n_p,
                       last=int(last), src_buf=sbuf, dst_buf=dbuf,
-                      skip_buf=loc[g["add"]][0] if has_skip else 0,
-                      skip_base=loc[g["add"]][1] if has_skip else 0,
+                      skip_buf=skloc[0], skip_base=skloc[1],
                       skip_en=int(has_skip), skip_mult=q["K"] if has_skip else 0,
                       lin=int(g["kind"] != "pool" and not last and not g["relu"]),
                       wsrc_en=0, wsrc_buf=0, w_cstride=0, eye=0, smax=0, sm_shift=0, ln=0,
@@ -853,6 +880,18 @@ def tensor_words(geo):
                     for g in geo]
 
 
+def const_layers(geo):
+    """The layers with a per-pixel bias, in order: constant tensor j is the
+    one of layer const_layers(geo)[j], tensor number len(geo) + 1 + j."""
+    return [li for li, g in enumerate(geo) if g.get("pos")]
+
+
+def stored_words(geo):
+    """tensor_words, then the words of each constant tensor."""
+    return tensor_words(geo) + [geo[li]["oh"] * geo[li]["ow"] * -(-geo[li]["oc"] // P)
+                                for li in const_layers(geo)]
+
+
 def allocate(geo):
     """Place every stored tensor in one of the N_BUF activation buffers, at
     some address. The input is in buffer 0 at address 0. Constraints: tensors
@@ -861,11 +900,14 @@ def allocate(geo):
     buffers, because each buffer is one single-port memory. A matmul with
     `into` writes into that tensor's storage. Among the places that fit, the
     one with the lowest end address wins, then the lowest buffer, so a plain
-    chain alternates between buffers 0 and 1. Returns (buffer, address) per
-    tensor, None for the logits."""
+    chain alternates between buffers 0 and 1. Constant tensors are placed
+    first, after the input, and kept for the whole run (they are preloaded
+    once, not written per inference). Returns (buffer, address) per tensor,
+    None for the logits, then per constant tensor."""
     n = len(geo)
-    words = tensor_words(geo)
-    root = list(range(n + 1))
+    words = stored_words(geo)
+    consts = const_layers(geo)
+    root = list(range(len(words)))
     for li, g in enumerate(geo):
         if g.get("into") is not None:
             root[li + 1] = root[g["into"]]
@@ -876,9 +918,13 @@ def allocate(geo):
         lo, hi = life.get(r, (li, li))
         life[r] = (min(lo, li), max(hi, li))
     touch(0, -1)
+    for j in range(len(consts)):
+        life[n + 1 + j] = (-1, n)
     conflict = {}
     for li, g in enumerate(geo):
         reads = [t for t in (g["src"], g["add"], g.get("b")) if t is not None]
+        if g.get("pos"):
+            reads.append(n + 1 + consts.index(li))
         for t in operands(g):
             touch(t, li)
         ops = [root[t] for t in reads]
@@ -891,7 +937,7 @@ def allocate(geo):
         for r in ops:
             conflict.setdefault(r, set()).update(o for o in ops if o != r)
     place = {0: (0, 0)}
-    for t in range(1, n):
+    for t in list(range(n + 1, len(words))) + list(range(1, n)):
         if root[t] != t:
             continue
         lo, hi = life[t]
@@ -910,9 +956,13 @@ def allocate(geo):
             if best is None or (base + words[t], b) < (best[1] + words[t], best[0]):
                 best = (b, base)
         if best is None:
-            raise CompileError(f"layer {t - 1}: no activation buffer is free for its output")
+            what = (f"layer {consts[t - n - 1]}: no activation buffer is free for its "
+                    "per-pixel bias" if t > n else
+                    f"layer {t - 1}: no activation buffer is free for its output")
+            raise CompileError(what)
         place[t] = best
-    return [place[root[t]] for t in range(n)] + [None]
+    return ([place[root[t]] for t in range(n)] + [None]
+            + [place[t] for t in range(n + 1, len(words))])
 
 
 def allocate_buffers(geo):
@@ -922,7 +972,7 @@ def allocate_buffers(geo):
 
 def requirements(geo, weights, params):
     """What the network needs from the hardware."""
-    words = tensor_words(geo)
+    words = stored_words(geo)
     loc = allocate(geo)
     sizes = [1] * N_BUF
     for t, p in enumerate(loc):
@@ -985,7 +1035,11 @@ def write_net_params(out, req):
         f"localparam int NET_WC_AW    = {aw(req['wseg_max'])};",
         f'localparam     NET_DIR      = "{rel.as_posix()}";',
     ] + [f'localparam     NET_{n.upper()}_FILE = "{(rel / (n + ".hex")).as_posix()}";'
-         for n in ("weights", "params", "cfg", "demo_image", "wseg")]
+         for n in ("weights", "params", "cfg", "demo_image", "wseg")
+    ] + [f'localparam     NET_BUF{k.upper()}_FILE = '
+         + (f'"{(rel / f"buf{k}.hex").as_posix()}";' if req.get("const_mask", 0) >> i & 1
+            else '"";')
+         for i, k in enumerate("abcd")]
     (out / "net_params.vh").write_text("\n".join(lines) + "\n")
 
 
@@ -1013,6 +1067,18 @@ def cycles(geo):
     return total
 
 
+def const_images(geo, qparams):
+    """The constant tensors as preloaded buffer contents: per buffer, a list
+    of (address, words)."""
+    loc = allocate(geo)
+    images = [[] for _ in range(N_BUF)]
+    for j, li in enumerate(const_layers(geo)):
+        buf, base = loc[len(geo) + 1 + j]
+        words = pack_words(pad_c(qparams[li]["pos"]).reshape(-1, P))
+        images[buf].append((base, words))
+    return images
+
+
 def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
     """Write every file the RTL testbench and the FPGA build read.
     `test_a` is (N,H,W,C) int 0..127, already in the network's input layout
@@ -1030,7 +1096,21 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
     write_hex(out / "weights.hex", weights, 16)
     write_hex(out / "params.hex", params, 14)
     write_hex(out / "cfg.hex", cfg, CFG_BITS // 4)
-    write_hex(out / "meta.hex", [req["in_words"], len(cfg), logits.shape[1]], 8)
+    # constant tensors, preloaded into the buffers: one file per buffer that
+    # holds any, its bit set in the last meta word
+    cmask = 0
+    for k, parts in enumerate(const_images(geo, qparams)):
+        path = out / f"buf{'abcd'[k]}.hex"
+        if not parts:
+            path.unlink(missing_ok=True)
+            continue
+        cmask |= 1 << k
+        lines = []
+        for base, words in parts:
+            lines.append(f"@{base:x}")
+            lines += [f"{int(w):016x}" for w in words]
+        path.write_text("\n".join(lines) + "\n")
+    write_hex(out / "meta.hex", [req["in_words"], len(cfg), logits.shape[1], cmask], 8)
     write_hex(out / "images.hex", pack_words(images), 16)
     write_hex(out / "labels.hex", labels if labels is not None else pred, 2)
     write_hex(out / "golden_class.hex", pred, 2)
@@ -1040,6 +1120,6 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
     # per-layer weight segments, {first word [39:20], word count [19:0]}
     segs = weight_segments(cfg, len(weights))
     write_hex(out / "wseg.hex", [(b << 20) | c for b, c in segs], 10)
-    req = dict(req, wseg_max=max(1, max(c for _, c in segs)))
+    req = dict(req, wseg_max=max(1, max(c for _, c in segs)), const_mask=cmask)
     write_net_params(out, req)
     return dict(req, logits=logits, pred=pred, mac_cycles=cycles(geo))

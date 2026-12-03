@@ -55,7 +55,7 @@ def read_hex(path, limit=None):
 
 def load_vectors(mem, n):
     """Images as UART frames plus the golden class and logits for each."""
-    in_words, _, n_out = read_hex(mem / "meta.hex")
+    in_words, _, n_out = read_hex(mem / "meta.hex")[:3]
     words = read_hex(mem / "images.hex", n * in_words)
     classes = read_hex(mem / "golden_class.hex", n)
     logits = read_hex(mem / "golden_logits.hex", n * n_out)
@@ -162,7 +162,7 @@ FLASH_MAGIC = b"SPNF"
 
 
 def flash_image(mem, n):
-    in_words, _, _ = read_hex(mem / "meta.hex")
+    in_words = read_hex(mem / "meta.hex")[0]
     weights = read_hex(mem / "weights.hex")
     images = read_hex(mem / "images.hex", n * in_words)
     if len(images) != n * in_words:
