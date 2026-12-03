@@ -50,9 +50,11 @@
 // byte cannot leave the receiver out of step for good.
 //
 // SDRAM = 1 keeps the weights in the board's SDRAM instead of block RAM, for
-// networks whose weights do not fit on chip. The accelerator then holds one
-// layer's weights at a time (NET_WC_WORDS) and, before each layer, the
-// wrapper copies that layer's segment (wseg.hex) from SDRAM. The SDRAM is
+// networks whose weights do not fit on chip. The accelerator's weight memory
+// is then a ring of at least the largest layer (NET_WC_WORDS; by default
+// rounded up to whole block RAMs, W_RING to choose), which the wrapper keeps
+// filling from SDRAM with the layers' segments (wseg.hex) in order, also
+// while a layer runs, so loading overlaps computing. The SDRAM is
 // empty at power-up, so the host sends the weights with 'W' first; until
 // then there is no demo run, and the button does nothing. 'W' is ignored
 // until the SDRAM has finished its power-up sequence (about 0.6 ms). Each 64-bit
@@ -73,6 +75,9 @@ module top #(
     parameter int CLKS_PER_BIT = CLK_HZ / 3_000_000,
     parameter int RX_TIMEOUT   = CLK_HZ / 8,        // 125 ms
     parameter bit SDRAM        = 1'b0,    // weights in SDRAM, see above
+    parameter int W_RING       = 0,       // weight ring words with SDRAM: 0 the
+                                          // default (below), else at least the
+                                          // largest layer (1: exactly that)
     parameter int SDRAM_INIT   = CLK_HZ / 2500,     // SDRAM power-up wait: 400 us
     parameter int SDRAM_RD_LAT = CLK_HZ > 40_000_000 ? 5 : 4, // half cycles, see sdram.sv
     parameter bit FLASH        = 1'b0,    // standalone mode, see above
@@ -197,14 +202,21 @@ module top #(
     logic [7:0]   class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
-    // on-chip weight memory: the whole network, or one layer's worth
-    localparam int WM_AW    = SDRAM ? NET_WC_AW    : NET_W_AW;
-    localparam int WM_WORDS = SDRAM ? NET_WC_WORDS : NET_W_WORDS;
+    // on-chip weight memory: the whole network, or with SDRAM a ring of at
+    // least the largest layer (see the prefetch below). A block RAM holds 1,024 words of 18 bits, so by default the
+    // largest layer is rounded up to a multiple of 1,024 words: as many
+    // blocks, room to fetch ahead.
+    localparam int RING_DEF   = (NET_WC_WORDS + 1023) / 1024 * 1024;
+    localparam int RING_WORDS = W_RING == 0 ? RING_DEF
+                              : W_RING > NET_WC_WORDS ? W_RING : NET_WC_WORDS;
+    localparam int RING_AW    = RING_WORDS > 1 ? $clog2(RING_WORDS) : 1;
+    localparam int WM_AW    = SDRAM ? RING_AW    : NET_W_AW;
+    localparam int WM_WORDS = SDRAM ? RING_WORDS : NET_W_WORDS;
 
     logic            wl_wait, wl_ready, w_we;
     logic [6:0]      wl_layer;
     logic [19:0]     wl_base;
-    logic [WM_AW-1:0] w_waddr;
+    logic [WM_AW-1:0] w_waddr, wl_off;
     logic [63:0]     w_wdata;
 
     nn_accel #(
@@ -219,7 +231,7 @@ module top #(
         .ACT_TABLES(NET_ACT_TABLES), .ACT_FILE(NET_ACT_FILE)
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
         .start, .tok_pos(tpos), .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
@@ -235,15 +247,42 @@ module top #(
     logic [20:0] up_addr;
     logic [31:0] up_data;
 
-    // layer loading: two SDRAM reads per weight word, low half first
-    logic        ld_run;
-    logic [20:0] ld_issue, ld_got, ld_total;
-    logic [20:0] ld_base2;
-    logic [31:0] ld_lo;
+    // Weight prefetch (SDRAM = 1). The weight memory is a ring of RING_WORDS
+    // words. The fetcher streams the layers' segments (wseg.hex) from SDRAM
+    // into it one after another, cycling through the layers without regard
+    // to runs, as far ahead as the ring has room: it may not overwrite the
+    // layer the accelerator is running (from free_cnt on). When the
+    // accelerator asks for a layer it gets wl_ready as soon as all of that
+    // layer's words are in, at once if they already are. The fetcher and the
+    // accelerator both start at layer 0, after reset and after a 'W' upload,
+    // and both go through every layer of every run in order, so they agree
+    // on which layer comes next. Counts are in 64-bit words; the counters
+    // only ever differ by at most the ring's size, so they may wrap.
+    localparam int CW = 24;
+    logic [6:0]  pf_layer;          // layer whose segment is being fetched
+    logic [19:0] pf_k;              // its next word
+    logic        pf_hi;             // that word's high half is next
+    logic [CW-1:0] pf_cnt;          // words requested (both halves)
+    logic [CW-1:0] wr_cnt;          // words written into the ring
+    logic [CW-1:0] cons_cnt;        // first word of the next layer to hand over
+    logic [CW-1:0] free_cnt;        // first word of the layer running now
+    logic [WM_AW-1:0] wr_ra, cons_ra;   // the same two as ring addresses
+    logic [WM_AW:0]   wr_next, cons_sum;
+    logic        rd_hi;
+    logic [31:0] rd_lo;
+    logic [39:0] pf_seg, cons_seg;  // {first word, word count}
+    logic        pf_word, pf_room, pf_valid;
+    assign pf_seg   = wseg_rom[pf_layer[5:0]];
+    assign cons_seg = wseg_rom[wl_layer[5:0]];
+    assign pf_word  = pf_k != pf_seg[19:0];
+    assign pf_room  = pf_hi || (pf_cnt - free_cnt) < CW'(WM_WORDS);
+    assign pf_valid = SDRAM && sd_init_done && !up_mode && pf_word && pf_room;
+    assign wr_next  = (WM_AW+1)'(wr_ra) + 1'b1;
+    assign cons_sum = (WM_AW+1)'(cons_ra) + (WM_AW+1)'(cons_seg[19:0]);
 
-    assign sd_req_valid = up_mode ? up_pend : (ld_run && ld_issue != ld_total);
+    assign sd_req_valid = up_mode ? up_pend : pf_valid;
     assign sd_req_we    = up_mode;
-    assign sd_req_addr  = up_mode ? up_addr : ld_base2 + ld_issue;
+    assign sd_req_addr  = up_mode ? up_addr : {20'(pf_seg[39:20] + pf_k), pf_hi};
     assign sd_req_wdata = up_data;
 
     generate if (SDRAM) begin : g_sdram
@@ -272,42 +311,58 @@ module top #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ld_run   <= 1'b0;
-            ld_issue <= '0;
-            ld_got   <= '0;
-            ld_total <= '0;
-            ld_base2 <= '0;
-            ld_lo    <= '0;
+            pf_layer <= '0;  pf_k   <= '0;  pf_hi    <= 1'b0;  pf_cnt   <= '0;
+            wr_cnt   <= '0;  wr_ra  <= '0;  cons_cnt <= '0;    cons_ra  <= '0;
+            free_cnt <= '0;  rd_hi  <= 1'b0; rd_lo   <= '0;
             wl_ready <= 1'b0;
+            wl_off   <= '0;
             w_we     <= 1'b0;
             w_waddr  <= '0;
             w_wdata  <= '0;
+        end else if (up_mode) begin
+            // new weights: start again from layer 0 (no read is in flight,
+            // and the accelerator is idle)
+            pf_layer <= '0;  pf_k   <= '0;  pf_hi    <= 1'b0;  pf_cnt   <= '0;
+            wr_cnt   <= '0;  wr_ra  <= '0;  cons_cnt <= '0;    cons_ra  <= '0;
+            free_cnt <= '0;  rd_hi  <= 1'b0;
+            wl_ready <= 1'b0;
+            w_we     <= 1'b0;
         end else begin
             wl_ready <= 1'b0;
             w_we     <= 1'b0;
-            if (!ld_run) begin
-                if (SDRAM && wl_wait && !wl_ready) begin
-                    ld_run   <= 1'b1;
-                    ld_issue <= '0;
-                    ld_got   <= '0;
-                    ld_total <= {wseg_rom[wl_layer[5:0]][19:0], 1'b0};
-                    ld_base2 <= {wl_base[19:0], 1'b0};
+            // request: two 32-bit reads per word, low half first
+            if (SDRAM && !pf_word) begin
+                pf_layer <= (pf_layer == 7'(N_LAYERS - 1)) ? '0 : pf_layer + 1'b1;
+                pf_k     <= '0;
+            end else if (pf_valid && sd_req_ready) begin
+                pf_hi <= !pf_hi;
+                if (pf_hi) begin
+                    pf_k   <= pf_k + 1'b1;
+                    pf_cnt <= pf_cnt + 1'b1;
                 end
-            end else begin
-                if (!up_mode && sd_req_valid && sd_req_ready) ld_issue <= ld_issue + 1'b1;
-                if (sd_rd_valid) begin
-                    ld_got <= ld_got + 1'b1;
-                    if (!ld_got[0]) begin
-                        ld_lo <= sd_rd_data;
-                    end else begin
-                        w_we    <= 1'b1;
-                        w_waddr <= ld_got[WM_AW:1];
-                        w_wdata <= {sd_rd_data, ld_lo};
-                    end
+            end
+            // data, in the order requested
+            if (sd_rd_valid) begin
+                rd_hi <= !rd_hi;
+                if (!rd_hi) begin
+                    rd_lo <= sd_rd_data;
+                end else begin
+                    w_we    <= 1'b1;
+                    w_waddr <= wr_ra;
+                    w_wdata <= {sd_rd_data, rd_lo};
+                    wr_ra   <= (wr_next == (WM_AW+1)'(WM_WORDS)) ? '0 : WM_AW'(wr_next);
+                    wr_cnt  <= wr_cnt + 1'b1;
                 end
-                if (ld_got == ld_total) begin
-                    ld_run   <= 1'b0;
+            end
+            // hand a layer over: the one before it has drained
+            if (SDRAM && wl_wait && !wl_ready) begin
+                free_cnt <= cons_cnt;
+                if ((wr_cnt - cons_cnt) >= CW'(cons_seg[19:0])) begin
                     wl_ready <= 1'b1;
+                    wl_off   <= cons_ra;
+                    cons_cnt <= cons_cnt + CW'(cons_seg[19:0]);
+                    cons_ra  <= (cons_sum >= (WM_AW+1)'(WM_WORDS))
+                              ? WM_AW'(cons_sum - (WM_AW+1)'(WM_WORDS)) : WM_AW'(cons_sum);
                 end
             end
         end

@@ -426,8 +426,10 @@ which `host.py` uses to turn cycles into milliseconds.
 The residual network's weights (130.8 KB) need more block RAM than the
 device has, so it runs with its weights in the 64 Mbit SDRAM inside the
 GW2AR-18 (`make fpga NET=build/resnet SDRAM=1`). The accelerator then keeps
-one layer's weights on chip (4,608 words, the largest layer) and, before each
-layer, the wrapper copies that layer from SDRAM. The SDRAM is volatile, so
+a ring of weights on chip, the largest layer (4,608 words) rounded up to
+whole block RAMs (5,120 words), which the wrapper keeps filling from SDRAM
+with the layers in order while they run (see text generation below for how
+much that saves). The SDRAM is volatile, so
 after loading the bitstream the host sends the weights once
 (`tools/host.py weights`, 0.43 s at 3 Mbaud), or the board reads them from
 its flash (standalone mode, below); there is no demo image in ROM in this
@@ -436,21 +438,22 @@ mode. On the board:
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 9,617 |
-| Timing (54 MHz required) | 71 MHz |
+| LUT4 (of 20,736) | 10,071 |
+| Timing (54 MHz required) | 73 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
-| Accelerator cycles per inference, read from the board | 2,198,711 (2,164,644 computing, the rest loading weights) |
-| Inference time at 54 MHz | 40.7 ms |
-| Round trip per image over the 3 Mbaud UART | 74.4 ms |
+| Accelerator cycles per inference, read from the board | 2,177,986 (2,164,644 computing, 13,342 waiting for weights) |
+| Inference time at 54 MHz | 40.3 ms |
+| Round trip per image over the 3 Mbaud UART | 74.1 ms |
 
-Loading the weights costs 1.6% on top of the computation. The SDRAM
+Waiting for weights costs 0.6% on top of the computation (1.6% when every
+layer was copied in while the accelerator waited). The SDRAM
 controller (`fpga/sdram.sv`) keeps a row open and streams one 32-bit word
 per cycle within it, so a layer arrives at about 1.05 cycles per 32-bit
 word, row changes and refreshes included. (The first version opened and
 closed a row for every word, about 9 cycles each, and cost 14%.) The
-cycle count in this mode includes the loading, and depends slightly on where
+cycle count in this mode includes the waiting, and depends slightly on where
 SDRAM refreshes fall, so it is not exactly the simulated one. To fit the
 cache, the per-channel parameters are built from logic instead of block RAM
 when there are at most 512 of them, as here.
@@ -463,14 +466,14 @@ Its 2,802 parameter words stay in block RAM (9 blocks); as logic they cost
 | Vision transformer, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 33 |
-| LUT4 (of 20,736) | 11,133 |
-| Timing (54 MHz required) | 71 MHz |
+| LUT4 (of 20,736) | 11,392 |
+| Timing (54 MHz required) | 66 MHz |
 | Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 80.56% |
-| Accelerator cycles per inference, read from the board | 1,135,261 (about 1,113,600 computing, the rest, 1.9%, loading weights) |
-| Inference time at 54 MHz | 21.0 ms |
-| Round trip per image over the 3 Mbaud UART | 50.0 ms |
+| Accelerator cycles per inference, read from the board | 1,114,736 (about 1,113,600 computing, 1,184, 0.1%, waiting for weights; 1.9% before loading overlapped computing) |
+| Inference time at 54 MHz | 20.6 ms |
+| Round trip per image over the 3 Mbaud UART | 50.1 ms |
 
 **Text generation.** The character-level language model runs the same way
 (`make fpga NET=build/charlm SDRAM=1`), one character per inference. Before
@@ -485,12 +488,12 @@ prompts, 640 inferences.
 | Character-level language model, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 42 |
-| LUT4 (of 20,736) | 10,573 |
-| Timing (54 MHz required) | 69 MHz |
+| LUT4 (of 20,736) | 10,807 |
+| Timing (54 MHz required) | 63 MHz |
 | Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
 | On the board: tokens, mismatches with the golden model | 640 (128 of them generated), 0 |
-| Accelerator cycles per character, read from the board | 49,579: 20,460 computing, 29,119 (58.7%) loading weights |
-| Time per character at 54 MHz | 0.92 ms (about 1,090 characters per second) |
+| Accelerator cycles per character, read from the board | 26,502: 20,460 computing, 6,042 (22.8%) waiting for weights |
+| Time per character at 54 MHz | 0.49 ms (about 2,040 characters per second) |
 | Round trip per character over the 3 Mbaud UART | 6.0 ms |
 
 Written by the board (`host.py generate --prompt "ROMEO:" --n 400`, the
@@ -514,16 +517,33 @@ What well, the shall be so many to the company.
 
 This is the regime of LLM decoding: each weight is used once per token, so
 every character reads all 111,168 bytes of weights from SDRAM, where the
-vision transformer uses each weight on 64 tokens and spends 1.9% of its
-cycles loading. The loads take 29,119 cycles, 3.82 bytes per cycle, 95% of
-the 4 bytes the 32-bit SDRAM delivers per cycle. Computing takes 20,460
-cycles: 13,896 for the MACs over the weights (one 8-weight word per cycle),
-the rest for attention over the 64-token caches, the norms and softmax, and
-draining the pipeline between 45 layers. Overlapping the loads with the
-computation would bring a character down to about the load time, no
-further: at one multiply per weight byte, the SDRAM feeds 4 MACs per cycle
-to an array that does 8. The 6.0 ms round trip is the USB bridge's latency,
-the same as for the MNIST CNN, not the board.
+vision transformer uses each weight on 64 tokens. Loading them all takes
+about 29,100 cycles, 3.82 bytes per cycle, 95% of the 4 bytes the 32-bit
+SDRAM delivers per cycle. Computing takes 20,460 cycles: 13,896 for the MACs
+over the weights (one 8-weight word per cycle), the rest for attention over
+the 64-token caches, the norms and softmax, and draining the pipeline
+between 45 layers.
+
+At first the wrapper copied each layer into the weight memory while the
+accelerator waited, and a character took the sum of the two, 49,579 cycles.
+Now the weight memory is a ring with a write port of its own (block RAM in
+semi-dual-port mode), and the wrapper fetches the layers into it one after
+another, cycling through the network, as far ahead as the ring has room
+without overwriting the layer that is running; a layer starts as soon as its
+last word is in. The accelerator addresses each layer from the ring offset
+the wrapper hands over with it, wrapping at the end of the ring, which need
+not be a power of two. The ring is the largest layer (1,088 words) rounded
+up to whole block RAMs, 2,048 words, so it costs no block RAM. Fetching also
+continues between characters, while the board waits for the host, so a
+character starts with its first layers already in. A character now takes
+26,502 cycles, 1.87 times fewer; the accelerator still waits 6,042 of them
+for weights. The ring's size is what limits it: a 1,088-word ring
+gave 35,800 cycles in simulation, and a 3,072-word one 24,400, which needs
+4 more block RAMs than there are. Characters sent back to back with no pause in between could not
+go below the time to load all the weights, about 29,100 cycles: at one
+multiply per weight byte, the SDRAM feeds 4 MACs per cycle to an array that
+does 8. The 6.0 ms round trip is the USB bridge's latency, the same as for
+the MNIST CNN, not the board.
 
 The SDRAM read data is sampled 2.5 cycles after the READ command at 54 MHz
 (on the falling edge) and 2 cycles after it at 27 MHz. The board's clock and
@@ -623,7 +643,7 @@ UART protocol (8N1, 3,000,000 baud by default; `BAUD=<rate> make fpga` and
 | `I` + 196 input words, 8 bytes each, little-endian | class (1 byte) + 10 logits, int32 little-endian |
 | `C` | clock cycles the accelerator was busy in the latest run, uint32 little-endian |
 | `H` | the clock frequency in Hz, uint32 little-endian |
-| `L` | of the busy cycles of the latest run, those spent loading weights from SDRAM, uint32 little-endian |
+| `L` | of the busy cycles of the latest run, those spent waiting for weights from SDRAM, uint32 little-endian |
 | `T` + 2 bytes, little-endian | `K`; the `tok_pos` of the following runs (0 after reset and for the demo image), for a decoder with a KV cache |
 | `W` + every weight word, 8 bytes each, little-endian (`SDRAM=1` builds only) | `K` |
 | `N` (standalone mode, with data in the flash) | as for `I`: plays the next image from the flash, like S1 |

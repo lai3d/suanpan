@@ -9,7 +9,7 @@
 //                   SDRAM they start at image 0, otherwise at image 1 (image
 //                   0 is the demo image, already run at power-on)
 //   cycle count     'C' returns the busy cycles of the latest run, counted
-//                   here from the busy LED; 'L' those of them spent loading
+//                   here from the busy LED; 'L' those of them spent waiting for
 //                   weights from SDRAM (0 without SDRAM)
 //   clock           'H' returns the clock frequency
 //   stalled image   a truncated command is dropped and the link recovers
@@ -84,6 +84,10 @@ module tb_fpga_top;
     localparam bit USE_SDRAM = 1'b0;
 `endif
 
+`ifndef W_RING
+`define W_RING 0
+`endif
+    localparam int W_RING = `W_RING;      // weight ring words (SDRAM; 0: the default)
 `ifdef GATE
     localparam int CPB_DEFAULT = CLK_HZ / 3_000_000;
     top dut (
@@ -91,7 +95,7 @@ module tb_fpga_top;
     localparam int CPB_DEFAULT = 8;
     localparam int TIMEOUT     = 4000;
     top #(.CLK_HZ(CLK_HZ), .POR_BITS(4), .CLKS_PER_BIT(CPB_DEFAULT), .RX_TIMEOUT(TIMEOUT),
-          .SDRAM(USE_SDRAM), .SDRAM_INIT(200), .FLASH(1'b1)) dut (
+          .SDRAM(USE_SDRAM), .SDRAM_INIT(200), .FLASH(1'b1), .W_RING(W_RING)) dut (
 `endif
         .clk_27m(clk_in), .btn(btn), .uart_rx(uart_rx), .uart_tx(uart_tx), .led(led),
         .O_sdram_clk(s_clk), .O_sdram_cke(s_cke), .O_sdram_cs_n(s_cs_n),
@@ -230,9 +234,9 @@ module tb_fpga_top;
             $display("FAIL (%0s): cycle count %0d, busy LED lit %0d cycles", what, c, busy_seen);
             errors++;
         end else if (bad_l != 0 || l >= c || (USE_SDRAM ? l == 0 : l != 0)) begin
-            $display("FAIL (%0s): %0d of %0d cycles loading weights", what, l, c);
+            $display("FAIL (%0s): %0d of %0d cycles waiting for weights", what, l, c);
             errors++;
-        end else $display("%0s: cycle count %0d matches the busy LED, %0d of them loading weights",
+        end else $display("%0s: cycle count %0d matches the busy LED, %0d of them waiting for weights",
                           what, c, l);
     endtask
 

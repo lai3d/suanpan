@@ -22,7 +22,7 @@ bitstream built with SDRAM=1) on the board: it feeds the prompt one
 character per inference, then feeds back each predicted character (greedy),
 and prints the text. When the context is full it starts again at position
 0 with the last half of the context. It ends with the cycle count of the
-last character and the share of it spent loading weights from SDRAM.
+last character and the share of it spent waiting for weights from SDRAM.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
@@ -30,7 +30,7 @@ Protocol (see fpga/tangnano20k/top.sv):
     'C'                      -> uint32 (LE): busy clock cycles of the latest run
     'H'                      -> uint32 (LE): the board's clock, in Hz
     'L'                      -> uint32 (LE): of the busy cycles, those spent
-                                       loading weights from SDRAM
+                                       waiting for weights from SDRAM
     'T' + uint16 (LE)        -> 'K'   tok_pos for the following inputs
     'W' + weight words (LE)  -> 'K'   (bitstreams built with SDRAM=1: the
                                        weights go to SDRAM, once per power-up)
@@ -99,7 +99,7 @@ def read_word(port, cmd):
 
 def read_cycles(port):
     """(busy cycles of the latest run, clock in Hz, cycles of it spent
-    loading weights) from the board."""
+    waiting for weights) from the board."""
     return read_word(port, b"C"), read_word(port, b"H"), read_word(port, b"L")
 
 
@@ -113,7 +113,7 @@ def print_cycles(reply, what="inference"):
         print(f"cycles            : {cycles} per {what} "
               f"({cycles / hz * 1000:.3f} ms at {hz / 1e6:g} MHz)")
     if cycles and load:
-        print(f"  loading weights : {load} ({load / cycles * 100:.1f}%), "
+        print(f"  waiting for weights: {load} ({load / cycles * 100:.1f}%), "
               f"computing {cycles - load}")
 
 

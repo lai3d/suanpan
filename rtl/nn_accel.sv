@@ -132,13 +132,17 @@
 // alternates between buffers 0 and 1. The host loads the input into buffer 0
 // at address 0.
 //
-// Off-chip weights (W_EXT = 1): the weight memory then holds one layer at a
-// time and is addressed from 0 within the layer. After reading a layer's
-// descriptor the accelerator waits with wl_wait high; the host writes that
-// layer's weights (w_base onward, as many as the compiler's wseg.hex says)
-// through w_we / w_waddr / w_wdata and pulses wl_ready. Nothing reads the
-// weight memory while wl_wait is high, because the previous layer has
-// drained. With W_EXT = 0 those ports are ignored.
+// Off-chip weights (W_EXT = 1): the weight memory is then a ring of W_DEPTH
+// words (any depth, not only a power of two) that the host fills with the
+// layers' weights in order, through its own write port (w_we / w_waddr /
+// w_wdata), at any time, also while a layer runs. After reading a layer's
+// descriptor the accelerator waits with wl_wait high until the host pulses
+// wl_ready with wl_off, the ring address of the layer's first word (the
+// words of wseg.hex's segment follow, wrapping from W_DEPTH - 1 to 0). The
+// host must not overwrite a layer's words before the accelerator asks for
+// the next layer, which is when it has drained the current one. A host that
+// writes each layer at 0 and only while wl_wait is high (wl_off = 0) needs
+// no more than the largest layer. With W_EXT = 0 those ports are ignored.
 module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
@@ -186,8 +190,9 @@ module nn_accel #(
     output logic [$clog2(MAX_LAYERS):0] wl_layer, // layer whose weights are wanted
     output logic [19:0]         wl_base,    // its first weight word
     input  logic                wl_ready,   // 1-cycle pulse: weights loaded
+    input  logic [W_AW-1:0]     wl_off,     // with wl_ready: ring address of word 0
     input  logic                w_we,
-    input  logic [W_AW-1:0]     w_waddr,    // within the layer
+    input  logic [W_AW-1:0]     w_waddr,    // ring address
     input  logic [P*8-1:0]      w_wdata,
 
     // control
@@ -316,19 +321,31 @@ module nn_accel #(
     logic [P*8-1:0] dst_data;
     logic [P-1:0]   dst_be;      // byte enables (one byte at a time for kvt)
 
-    // With W_EXT the host writes the memory while the front end waits.
-    logic           wm_we;
-    logic [W_AW-1:0] wm_addr;
+    // With W_EXT the weight memory is a ring the host writes through a port
+    // of its own; w_ptr and w_chan wrap at its end (w_ring).
+    logic [W_AW-1:0] c_w_off;    // ring address of the layer's first word
     logic [WP-1:0]   w_origin;   // w address of the layer's first word
-    assign wm_we    = W_EXT && w_we;
-    assign wm_addr  = wm_we ? w_waddr : w_ptr[W_AW-1:0];
-    assign w_origin = (W_EXT && !c_wsen) ? '0 : WP'(c_w_base);
+    logic            w_ring;
+    logic [WP-1:0]   w_inc, w_knext;
+    logic [WP:0]     w_ksum;
+    assign w_ring   = W_EXT && !c_wsen;
+    assign w_origin = w_ring ? WP'(c_w_off) : WP'(c_w_base);
+    assign w_inc    = (w_ring && w_ptr == WP'(W_WORDS - 1)) ? '0 : w_ptr + 1'b1;
+    assign w_ksum   = {1'b0, w_chan} + (WP+1)'(c_wcs);
+    assign w_knext  = (w_ring && w_ksum >= (WP+1)'(W_WORDS)) ? WP'(w_ksum - (WP+1)'(W_WORDS))
+                                                            : WP'(w_ksum);
     assign wl_wait  = (state == S_WWAIT);
     assign wl_layer = layer;
     assign wl_base  = c_w_base;
 
-    sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
-        .clk, .we(wm_we), .be(1'b1), .addr(wm_addr), .wdata(w_wdata), .rdata(w_q));
+    generate if (W_EXT) begin : g_wm
+        sram_sdp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS)) u_wmem (
+            .clk, .we(w_we), .waddr(w_waddr), .wdata(w_wdata),
+            .raddr(w_ptr[W_AW-1:0]), .rdata(w_q));
+    end else begin : g_wm
+        sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
+            .clk, .we(1'b0), .be(1'b1), .addr(w_ptr[W_AW-1:0]), .wdata('0), .rdata(w_q));
+    end endgenerate
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
         .clk, .we(1'b0), .be(1'b1), .addr(b_ptr), .wdata('0), .rdata(b_q));
@@ -682,6 +699,7 @@ module nn_accel #(
             c_oh_last   <= '0;
             c_ch_last   <= '0;
             c_w_base    <= '0;
+            c_w_off     <= '0;
             c_b_base    <= '0;
             c_pool      <= 1'b0;
             c_last      <= 1'b0;
@@ -1100,7 +1118,10 @@ module nn_accel #(
                     else       state <= S_LAYER;
                 end
 
-                S_WWAIT: if (wl_ready) state <= S_LAYER;
+                S_WWAIT: if (wl_ready) begin
+                    c_w_off <= wl_off;
+                    state   <= S_LAYER;
+                end
 
                 S_LAYER: begin
                     w_ptr    <= w_origin;
@@ -1341,10 +1362,10 @@ module nn_accel #(
                 // last word, every counter moves on to the next output so that
                 // its first word follows in the very next cycle.
                 S_MAC: begin
-                    w_ptr <= w_ptr + 1'b1;
+                    w_ptr <= w_inc;
                     if (mac_last) begin
-                        w_ptr  <= w_chan + WP'(c_wcs);
-                        w_chan <= w_chan + WP'(c_wcs);
+                        w_ptr  <= w_knext;
+                        w_chan <= w_knext;
                         kcw      <= '0;
                         kx       <= '0;
                         kr       <= '0;
