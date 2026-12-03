@@ -217,8 +217,8 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 49,419 combinational + 3,207 flip-flops |
-| Logic area | 335,133 µm² (0.335 mm²), 24% of it sequential |
+| Standard cells | 49,436 combinational + 3,207 flip-flops |
+| Logic area | 335,099 µm² (0.335 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms, character LM ≈ 55 µs per character |
 | Memory as configured | 1,826 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table, 16 kbit activation tables |
@@ -231,6 +231,47 @@ dominate chip area by a wide margin.
 
 The longest path is one of the 9×17 multipliers in the requantization
 pipeline.
+
+### 16 MAC lanes
+
+The datapath's width is a parameter, `P` in `nn_accel` (default 8): P
+multipliers, P-byte memory words, channels padded to a multiple of P. With
+`LANES=16`, the compiler (`--lanes 16` for `tools/compile.py` and
+`model/train.py`), the testbench and synthesis are built for 16 lanes, and
+each network goes to `build/<network>-p16`. The RTL needed one fix, the
+first level of softmax's row maximum, which compared 8 bytes of the word.
+In simulation every network that compiles for 16 lanes matches the golden
+model bit for bit:
+
+| Network | Cycles per inference, 8 lanes | 16 lanes | |
+|---|---|---|---|
+| MLP | 6,379 | 3,203 | 1.99× |
+| CIFAR-10 CNN | 398,166 | 199,126 | 2.00× |
+| Residual CIFAR-10 network | 2,164,644 | 1,082,404 | 2.00× |
+| Character LM, per character | 20,457 | 11,981 | 1.71× |
+| MNIST CNN | 8,651 | 10,995 | 0.79× |
+| LeNet-5 | 79,807 | 107,429 | 0.74× |
+| Vision transformer | 1,113,600 | does not compile (heads of 24 channels) | |
+
+The lanes split a window's input channels; the outputs are still computed
+one at a time. So 16 lanes halve every layer whose windows are several words
+long, and nothing else. The MNIST CNN and LeNet-5 get slower: their first
+layer has 4 and 1 input channels (overlap packing already fills the word),
+and its 8 and 6 output channels are padded to 16, which doubles the outputs
+of the layer that takes most of their cycles. The language model gains less
+than 2× because attention over the 64-token caches and the norms work a byte
+at a time. Attention heads and the rows of softmax and LayerNorm must be a
+multiple of 16 channels (the regression networks are scaled by P/8 for 16
+lanes, so that they test the same word boundaries); the trained vision
+transformer, with heads of 24, does not compile for 16 lanes.
+
+Synthesized for 16 lanes: 53,264 combinational cells + 3,853 flip-flops,
+376,960 µm² of logic (+12%), longest path 3.2 ns (roughly 313 MHz). ABC
+names one of the 8×8 multipliers as the end of that path, which does not
+depend on P; what really sets it is not known yet. The memories hold the same
+bytes in words twice as wide. The FPGA wrapper is still built for 8 lanes and
+refuses a network compiled for 16: its UART frames, SDRAM layout and demo ROM
+are 8-byte words, and on the Tang Nano 20K block RAM is the limit.
 
 ### History
 
@@ -255,7 +296,8 @@ comparable.
 | 14. Per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
 | 15. 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
 | 16. Causal softmax, KV cache writes | 2.7 ns | 334,776 µm² | 6,379 | 8,651 |
-| 17. Current: RMSNorm, activation tables | 2.7 ns | 335,133 µm² | 6,379 | 8,651 |
+| 17. RMSNorm, activation tables | 2.7 ns | 335,133 µm² | 6,379 | 8,651 |
+| 18. Current: datapath width a parameter (shown: 8 lanes) | 2.7 ns | 335,099 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -364,6 +406,9 @@ What each step changed in the RTL:
   `step_y` shrink to 12 bits, like every other address field (they were
   wider than any address), to make room for the three fields. Logic grows
   by 0.1%.
+- **18**: the width `P` becomes a build option (16 lanes, above). At 8
+  lanes only softmax's row maximum changes form (pairwise maxima first),
+  which is the same logic.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -850,7 +895,9 @@ The `fpga` targets need `nextpnr-himbaechel` and `gowin_pack` on `PATH`; the
 [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) provides both.
 
 Add `ARCH=mlp` (or `ARCH=stress`) to `model`, `sim`, `sim-full` or `wave` to
-use another network instead of the default CNN.
+use another network instead of the default CNN. Add `LANES=16` to build a
+network, the testbench and the synthesis for 16 MAC lanes, e.g.
+`make cifar10-ci LANES=16 && make sim-full MEM=build/cifar10-ci-p16 LANES=16 N_FULL=32`.
 
 ## License
 

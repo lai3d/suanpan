@@ -4,9 +4,13 @@ TB   := tb/tb_nn_accel.sv
 N    ?= 100
 # Network to build and simulate: cnn (default) or mlp.
 ARCH ?= cnn
+# MAC lanes (the hardware's P, bytes per memory word): 8 or 16. Networks
+# compiled for 16 go to build/<name>-p16; the testbench is built for LANES.
+LANES ?= 8
+LSUF := $(if $(filter-out 8,$(LANES)),-p$(LANES))
 # Directory with the memory images. Override to run a network produced by
 # tools/compile.py, e.g. `make sim MEM=build/lenet5`.
-MEM  ?= build/$(ARCH)
+MEM  ?= build/$(ARCH)$(LSUF)
 # Images for sim-full.
 N_FULL ?= 10000
 # Verilator's generated makefile cannot build in a path containing spaces;
@@ -17,17 +21,17 @@ VOBJ ?= build/obj
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
-	$(PY) model/train.py --arch $(ARCH) --onnx build/$(ARCH)/model.onnx
+	$(PY) model/train.py --arch $(ARCH) --onnx build/$(ARCH)$(LSUF)/model.onnx --lanes $(LANES)
 
 # Quick check with Icarus Verilog (N images, default 100).
 sim: $(MEM)/weights.hex
-	iverilog -g2012 $(if $(WEXT),-DWEXT) -o build/tb.vvp $(RTL) $(TB)
+	iverilog -g2012 $(if $(WEXT),-DWEXT) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) | tee build/sim.log
 	@grep -q "RESULT: PASS" build/sim.log
 
 # Full 10,000-image test set with Verilator (compiled, much faster).
 sim-full: $(MEM)/weights.hex
-	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) \
+	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) -DLANES=$(LANES) \
 	    --top-module tb_nn_accel -o tb $(RTL) $(TB) > build/verilator.log 2>&1 \
 	    || (cat build/verilator.log; exit 1)
 	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) | tee $(VOBJ)/sim-full.log
@@ -39,12 +43,12 @@ wave: $(MEM)/weights.hex
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=1 +VCD
 
 lint:
-	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL --top-module nn_accel $(RTL)
+	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) --top-module nn_accel $(RTL)
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
 PERIOD ?= 10000
 synth:
-	syn/synth.sh $(PERIOD)
+	LANES=$(LANES) syn/synth.sh $(PERIOD)
 
 # Compiler tests: ONNX import, rewrites, error messages, and a byte-exact
 # round trip through ONNX for cnn, mlp and stress (run `make model` for each
@@ -55,72 +59,72 @@ test-compiler:
 # A small random residual network -> build/restest. RTL regression for the
 # shortcut path and the third buffer: `make restest && make sim MEM=build/restest N=200`
 restest:
-	$(PY) tests/make_residual_net.py
+	$(PY) tests/make_residual_net.py --lanes $(LANES)
 
 # A small random network with layers without ReLU -> build/signtest. RTL
 # regression for signed activations, a signed shortcut and signed pooling.
 signtest:
-	$(PY) tests/make_residual_net.py --signed
+	$(PY) tests/make_residual_net.py --signed --lanes $(LANES)
 
 attntest:
-	$(PY) tests/make_residual_net.py --attn
+	$(PY) tests/make_residual_net.py --attn --lanes $(LANES)
 
 # A small random network of softmax layers -> build/smtest. RTL regression
 # for the softmax unit.
 smtest:
-	$(PY) tests/make_residual_net.py --smax
+	$(PY) tests/make_residual_net.py --smax --lanes $(LANES)
 
 # A small random network of layernorm layers -> build/lntest. RTL regression
 # for the layernorm unit.
 lntest:
-	$(PY) tests/make_residual_net.py --ln
+	$(PY) tests/make_residual_net.py --ln --lanes $(LANES)
 
 # A two-block vision transformer on random weights -> build/vittest: 33
 # layers, a position embedding (a constant tensor preloaded into a buffer).
 vittest:
-	$(PY) tests/make_residual_net.py --vit
+	$(PY) tests/make_residual_net.py --vit --lanes $(LANES)
 
 # A random decoder attention block with a KV cache -> build/lmtest (one
 # token per inference) and build/lmptest (6 tokens per inference). RTL
 # regression for tok_pos, the causal softmax and the KV cache writes.
 lmtest:
-	$(PY) tests/make_residual_net.py --lm
+	$(PY) tests/make_residual_net.py --lm --lanes $(LANES)
 
 # A random network of RMSNorm and activation-table layers -> build/normtest.
 # RTL regression for the RMSNorm bit and the activation tables.
 normtest:
-	$(PY) tests/make_residual_net.py --norm
+	$(PY) tests/make_residual_net.py --norm --lanes $(LANES)
 
 # Compile the PyTorch residual CIFAR-10 network in examples/ -> build/resnet
 resnet:
-	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet --data cifar10
+	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet$(LSUF) --lanes $(LANES) --data cifar10
 
 # Compile the PyTorch vision transformer in examples/ -> build/vit
 vit:
-	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit --data cifar10
+	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit$(LSUF) --lanes $(LANES) --data cifar10
 
 # Compile the PyTorch LeNet-5 in examples/ -> build/lenet5
 lenet5:
-	$(PY) tools/compile.py examples/lenet5.onnx --out build/lenet5 --data mnist
+	$(PY) tools/compile.py examples/lenet5.onnx --out build/lenet5$(LSUF) --lanes $(LANES) --data mnist
 
 # Compile the PyTorch CIFAR-10 network in examples/ -> build/cifar10
 # (downloads CIFAR-10, 163 MB, on first use)
 cifar10:
-	$(PY) tools/compile.py examples/cifar10.onnx --out build/cifar10 --data cifar10
+	$(PY) tools/compile.py examples/cifar10.onnx --out build/cifar10$(LSUF) --lanes $(LANES) --data cifar10
 
 # The same network from the small image subsets committed in examples/, so it
 # can be compiled and simulated without the dataset. Quantization is
 # calibrated on 128 images here, so accuracy differs from `make cifar10`.
 resnet-ci:
-	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet-ci \
+	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet-ci$(LSUF) --lanes $(LANES) \
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 cifar10-ci:
-	$(PY) tools/compile.py examples/cifar10.onnx --out build/cifar10-ci \
+	$(PY) tools/compile.py examples/cifar10.onnx --out build/cifar10-ci$(LSUF) --lanes $(LANES) \
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 vit-ci:
-	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit-ci \
+	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit-ci$(LSUF) --lanes $(LANES) \
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 # The character-level language model in examples/ (Tiny Shakespeare, trained
@@ -129,7 +133,7 @@ vit-ci:
 # the golden model's greedy continuation of each prompt, which the RTL must
 # reproduce logit by logit (640 tokens).
 charlm:
-	$(PY) tools/compile.py examples/char_lm.onnx --out build/charlm \
+	$(PY) tools/compile.py examples/char_lm.onnx --out build/charlm$(LSUF) --lanes $(LANES) \
 	    --calib examples/char_lm_calib.npz --test examples/char_lm_test.npz \
 	    --generate "ROMEO:" --generate "JULIET:"
 

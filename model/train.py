@@ -150,19 +150,27 @@ def main():
     ap.add_argument("--arch", choices=ARCHS, default="cnn")
     ap.add_argument("--n-test", type=int, default=10000)
     ap.add_argument("--onnx", type=Path, help="also write the float model as ONNX")
+    ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
+                    help="MAC lanes (the hardware's P); not 8: build/<arch>-p<N>/")
     args = ap.parse_args()
+    nnc.P = args.lanes
     arch, n_test = ARCHS[args.arch], args.n_test
     geo = nnc.geometry(arch["input"], arch["layers"], linear=arch.get("linear", ()))
     if arch.get("overlap", True):
         nnc.apply_overlap(geo)
-    out = ROOT / "build" / args.arch
+    out = ROOT / "build" / (args.arch + ("" if args.lanes == 8 else f"-p{args.lanes}"))
 
     d = datasets.load_mnist()
     xtr = (d["train_x"].reshape(-1, 784) >> 1).astype(np.int64)
     xte = (d["test_x"].reshape(-1, 784) >> 1).astype(np.int64)
     ytr, yte = d["train_y"], d["test_y"]
 
-    fparams = train(arch, geo, xtr, ytr)
+    fparams = trained = train(arch, geo, xtr, ytr)
+    # output channels to a multiple of P with zero kernels (none for P = 8)
+    specs, fparams = nnc.pad_conv_channels(arch["input"], arch["layers"], fparams)
+    geo = nnc.geometry(arch["input"], specs, linear=arch.get("linear", ()))
+    if arch.get("overlap", True):
+        nnc.apply_overlap(geo)
     fl = nnc.float_forward(geo, fparams, prep(arch, xte.astype(np.float32) / 127.0)).argmax(1)
     qparams = nnc.quantize(geo, fparams, prep(arch, xtr[:10000]))
     info = nnc.export(out, geo, qparams, prep(arch, xte[:n_test]), yte[:n_test])
@@ -178,7 +186,7 @@ def main():
     print(f"wrote {n_test} test vectors -> {out}")
     if args.onnx:
         import onnx_io
-        onnx_io.to_onnx(args.onnx, *plain_form(arch, fparams), linear=arch.get("linear", ()))
+        onnx_io.to_onnx(args.onnx, *plain_form(arch, trained), linear=arch.get("linear", ()))
         print(f"wrote float model -> {args.onnx}")
 
 
