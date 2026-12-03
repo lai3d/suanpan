@@ -6,7 +6,19 @@
 The model must take images scaled to [0, 1]. Calibration data sets the
 quantization scales; test data becomes the vectors the RTL testbench checks.
 Both are .npz files with `x` (N, C, H, W) or (N, H, W), either float in
-[0, 1] or uint8, and optionally labels `y`. `--data mnist` or `--data cifar10`
+[0, 1] or uint8, and optionally labels `y`. For a model that takes tokens
+(N, T, C), `x` is (N, T, C).
+
+A causal model (a decoder) is calibrated on whole sequences and compiled to
+run one token per inference, with its K and V as caches: every test
+sequence becomes T inputs at tok_pos 0..T-1, `y` (N, T) gives the next token
+at every position, and the per-token logits must equal those of the whole
+sequence at once (checked). With `--generate PROMPT` (the test .npz must
+hold the model's `vocab`, inputs one-hot of the token then of its
+position), the golden model also continues the prompt greedily to the end
+of the context, feeding each predicted token back in, and those inputs
+are appended to the test vectors: the RTL, checked logit by logit, writes
+the same text. `--data mnist` or `--data cifar10`
 uses that dataset's training set for calibration and its test set for the
 vectors.
 
@@ -27,10 +39,15 @@ import nnc          # noqa: E402
 import onnx_io      # noqa: E402
 
 
-def to_int_nhwc(x):
-    """Images as the hardware sees them: (N, H, W, C) integers 0..127."""
+def to_int_nhwc(x, tokens=False):
+    """Images as the hardware sees them: (N, H, W, C) integers 0..127.
+    tokens: x is (N, T, C), a row of T pixels."""
     x = np.asarray(x)
-    if x.ndim == 3:
+    if tokens:
+        if x.ndim != 3:
+            raise nnc.CompileError(f"data has shape {x.shape}; expected (N, tokens, channels)")
+        x = x.transpose(0, 2, 1)[:, :, None]          # as (N, C, 1, T)
+    elif x.ndim == 3:
         x = x[:, None]
     if x.ndim != 4:
         raise nnc.CompileError(f"data has shape {x.shape}; expected (N, C, H, W)")
@@ -44,34 +61,142 @@ def to_int_nhwc(x):
     return np.ascontiguousarray(x.transpose(0, 2, 3, 1)).astype(np.int64)
 
 
-def load_npz(path):
+def load_npz(path, tokens=False):
     d = np.load(path)
-    return to_int_nhwc(d["x"]), (d["y"].astype(np.int64) if "y" in d else None)
+    return to_int_nhwc(d["x"], tokens), (d["y"].astype(np.int64) if "y" in d else None)
 
 
-def load_data(args):
+def load_data(args, tokens=False):
     if args.data:
         d = datasets.LOADERS[args.data]()
         return (to_int_nhwc(d["train_x"][:args.n_calib]), to_int_nhwc(d["test_x"][:args.n_test]),
                 d["test_y"][:args.n_test])
     if not (args.calib and args.test):
         raise nnc.CompileError("give --data <dataset>, or both --calib and --test")
-    calib, _ = load_npz(args.calib)
-    test, labels = load_npz(args.test)
+    calib, _ = load_npz(args.calib, tokens)
+    test, labels = load_npz(args.test, tokens)
     return calib[:args.n_calib], test[:args.n_test], None if labels is None else labels[:args.n_test]
 
 
+def describe(g):
+    if g["kind"] == "pool":
+        what = f"pool {g['kh']}x{g['kw']}/{g['s']}"
+    elif g["kind"] == "fc":
+        what = f"fc {g['oc']}"
+    elif g["kind"] == "matmul":
+        what = (f"matmul x tensor {g['b']}" + (f" into {g['into']}" if g["into"] else ""))
+    elif g["kind"] == "layernorm":
+        what = "rmsnorm" if g.get("rms") else "layernorm"
+    elif g["kind"] == "softmax":
+        what = "softmax, causal" if g.get("causal") else "softmax"
+    elif g["kind"] == "transpose":
+        what = g["kind"]
+    else:
+        what = f"conv {g['kh']}x{g['kw']}/{g['s']} pad {g['p']} x{g['oc']}"
+        if g.get("act"):
+            what += f" {g['act']}"
+        if g.get("cache"):
+            what += f", {g['cache'].upper()} cache"
+    extra = (f"  + tensor {g['add']}" if g["add"] is not None
+             else "  + per-pixel bias" if g.get("pos") else "")
+    shape = "x".join(str(d) for d in g["out_shape"])
+    return f"  {what:<28} -> {shape}{extra}"
+
+
+def generate(geo, qparams, vocab, prompt, t, c):
+    """Greedy continuation of `prompt` by the golden model, to t tokens.
+    Returns the inputs (n, 1, 1, c) and the token ids (n + 1: the last
+    one predicted but not fed back)."""
+    unknown = sorted(set(prompt) - set(vocab))
+    if unknown or not prompt or len(prompt) > t:
+        raise nnc.CompileError(f"the prompt must be 1..{t} characters of the vocabulary"
+                               + (f"; not in it: {unknown}" if unknown else ""))
+    if len(vocab) + t != c:
+        raise nnc.CompileError(f"inputs have {c} channels, not {len(vocab)} characters + "
+                               f"{t} positions")
+    ids = [vocab.index(ch) for ch in prompt]
+    state, xs = {}, []
+    for p in range(t):
+        x = np.zeros((1, 1, 1, c), np.int64)
+        x[..., ids[p]] = x[..., len(vocab) + p] = 127
+        _, pred = nnc.golden(geo, qparams, x, tokpos=[p], state=state)
+        xs.append(x)
+        if p + 1 >= len(ids):
+            ids.append(int(pred[0]))
+    return np.concatenate(xs), np.array(ids)
+
+
+def compile_decoder(args, imp):
+    """A causal model: calibrate on whole sequences, run one token at a time."""
+    h, t, c = imp["input_shape"]
+    calib, test, labels = load_data(args, tokens=True)
+    if calib.shape[1:] != (h, t, c) or test.shape[1:] != (h, t, c):
+        raise nnc.CompileError(f"model input is {t} tokens of {c} channels but the data is "
+                               f"{calib.shape[1:]} / {test.shape[1:]}")
+    keys = ("specs", "links", "linear", "pos")
+    spec = {k: imp[k] for k in keys}
+    extra = dict(causal=imp["causal"], cache=imp["cache"], act=imp["act"])
+    geo_p = nnc.geometry(imp["input_shape"], *spec.values(), **extra)
+    v = geo_p[-1]["oc"]
+    float_logits = nnc.float_forward(geo_p, imp["fparams"], test / 127.0).reshape(len(test), t, v)
+    qparams = nnc.quantize(geo_p, imp["fparams"], calib)
+    whole, _ = nnc.golden(geo_p, qparams, test)
+    geo = nnc.geometry((1, 1, c), *spec.values(), **extra)
+    tokens = test.transpose(0, 2, 1, 3).reshape(-1, 1, 1, c)
+    tokpos = np.tile(np.arange(t), len(test))
+    labels = None if labels is None else labels.reshape(-1)
+    texts = []
+    for prompt in args.generate or ():
+        vocab = list(np.load(args.test)["vocab"])
+        gen, ids = generate(geo, qparams, vocab, prompt, t, c)
+        texts.append((prompt, "".join(vocab[i] for i in ids)))
+        tokens = np.concatenate([tokens, gen])
+        tokpos = np.concatenate([tokpos, np.arange(len(gen))])
+        if labels is not None:
+            labels = np.concatenate([labels, ids[1:len(gen) + 1]])
+    info = nnc.export(args.out, geo, qparams, tokens, labels, tokpos=tokpos)
+    if not (info["logits"][:whole.size // v].reshape(-1) == whole.reshape(-1)).all():
+        raise nnc.CompileError("decoding token by token does not give the logits of the "
+                               "whole sequence")
+
+    print(f"model          : {args.model}")
+    print(f"input          : {t} tokens of {c} channels; decoder, one token per inference")
+    for g in geo:
+        print(describe(g))
+    n = float_logits.size // v                  # the test sequences' positions
+    fp = float_logits.argmax(-1).reshape(-1)
+    agree = (fp == info["pred"][:n]).mean() * 100
+    if labels is not None:
+        y = labels[:n]
+        print(f"float next-token accuracy: {(fp == y).mean() * 100:.2f}%")
+        print(f"INT8  next-token accuracy: {(info['pred'][:n] == y).mean() * 100:.2f}%")
+    print(f"INT8 vs float  : same token at {agree:.2f}% of {n} positions")
+    for prompt, text in texts:
+        print(f"generated      : {text!r}  (prompt {prompt!r}, greedy)")
+    print(f"weight words   : {info['weight_words']}  ({info['weight_words'] * 8} bytes)")
+    print(f"parameter words: {info['param_words']}")
+    print(f"largest buffer : {info['act_words']} words")
+    print(f"cycles         : {info['mac_cycles']} per token (estimate)")
+    gen = f" + {len(texts)} generated" if texts else ""
+    print(f"wrote {len(tokens)} test tokens ({len(test)} sequences{gen}) -> {args.out}")
+
+
 def compile_onnx(args):
-    input_shape, specs, fparams, links, linear, pos = onnx_io.from_onnx(args.model)
+    imp = onnx_io.from_onnx(args.model, full=True)
+    if imp["cache"]:
+        return compile_decoder(args, imp)
+    input_shape, specs, fparams, links, linear, pos = (
+        imp[k] for k in ("input_shape", "specs", "fparams", "links", "linear", "pos"))
+    act = imp["act"]
     raw_shape = input_shape
-    calib, test, labels = load_data(args)
+    calib, test, labels = load_data(args, tokens=imp["tokens"])
     if calib.shape[1:] != raw_shape or test.shape[1:] != raw_shape:
         raise nnc.CompileError(f"model input is {raw_shape} (H, W, C) but the data is "
                                f"{calib.shape[1:]} / {test.shape[1:]}")
     notes = []
 
     # float reference on the model exactly as imported
-    geo0 = nnc.geometry(input_shape, specs, links, linear, pos)
+    geo0 = nnc.geometry(input_shape, specs, links, linear, pos, act=act)
     private = nnc.input_is_private(geo0)      # may the input layout be changed?
     float_pred = nnc.float_forward(geo0, fparams, test / 127.0).argmax(1)
 
@@ -93,7 +218,7 @@ def compile_onnx(args):
         calib, test = nnc.s2d_input(calib, s2d), nnc.s2d_input(test, s2d)
         notes.append("first convolution rewritten onto a space-to-depth input")
 
-    geo = nnc.geometry(input_shape, specs, links, linear, pos)
+    geo = nnc.geometry(input_shape, specs, links, linear, pos, act=act)
     if not args.no_overlap and nnc.apply_overlap(geo):
         notes.append(f"first convolution reads overlap-packed input, "
                      f"{geo[0]['ovl']} pixels per word")
@@ -103,20 +228,7 @@ def compile_onnx(args):
     print(f"model          : {args.model}")
     print(f"input          : {raw_shape[0]}x{raw_shape[1]}x{raw_shape[2]} (H x W x C)")
     for g in geo:
-        shape = "x".join(str(d) for d in g["out_shape"])
-        if g["kind"] == "pool":
-            what = f"pool {g['kh']}x{g['kw']}/{g['s']}"
-        elif g["kind"] == "fc":
-            what = f"fc {g['oc']}"
-        elif g["kind"] == "matmul":
-            what = (f"matmul x tensor {g['b']}" + (f" into {g['into']}" if g["into"] else ""))
-        elif g["kind"] in ("transpose", "softmax", "layernorm"):
-            what = g["kind"]
-        else:
-            what = f"conv {g['kh']}x{g['kw']}/{g['s']} pad {g['p']} x{g['oc']}"
-        extra = (f"  + tensor {g['add']}" if g["add"] is not None
-                 else "  + per-pixel bias" if g.get("pos") else "")
-        print(f"  {what:<24} -> {shape}{extra}")
+        print(describe(g))
     for note in notes:
         print(f"rewrite        : {note}")
     agree = (float_pred == info["pred"]).mean() * 100
@@ -140,6 +252,8 @@ def main():
     ap.add_argument("--test", type=Path, help=".npz with test images")
     ap.add_argument("--no-overlap", action="store_true",
                     help="keep one word per input pixel in the first convolution")
+    ap.add_argument("--generate", action="append", metavar="PROMPT",
+                    help="decoder: also continue PROMPT greedily (repeatable)")
     ap.add_argument("--n-calib", type=int, default=10000)
     ap.add_argument("--n-test", type=int, default=10000)
     args = ap.parse_args()

@@ -109,12 +109,17 @@ jobs:
           make vit-ci PY=python
           make sim-full PY=python MEM=build/vit-ci N_FULL=32
 
+      - name: PyTorch character-level language model from ONNX, 640 tokens incl. generated text (Verilator)
+        run: |
+          make charlm PY=python
+          make sim-full PY=python MEM=build/charlm N_FULL=640
+
       - name: PyTorch residual CIFAR-10 network from ONNX, 4 images (Verilator)
         run: |
           make resnet-ci PY=python
           make sim-full PY=python MEM=build/resnet-ci N_FULL=4
 
-      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest, smtest, lntest, vittest, lmtest, normtest and stress (Verilator)
+      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest, smtest, lntest, vittest, lmtest, normtest, charlm and stress (Verilator)
         run: |
           make sim-full PY=python MEM=build/restest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/attntest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
@@ -123,6 +128,7 @@ jobs:
           make sim-full PY=python MEM=build/vittest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/lmtest N_FULL=208 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/normtest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
+          make sim-full PY=python MEM=build/charlm N_FULL=640 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python ARCH=stress N_FULL=1000 WEXT=1 VOBJ=build/obj_wext
 
       - name: Synthesize (SKY130)

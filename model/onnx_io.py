@@ -30,6 +30,16 @@ output, as x.flatten(2).transpose(1, 2) gives them (Reshape, Transpose):
     Concat          of products along the channels (the heads), each read
                     nowhere else: they are written into one tensor
     Flatten         of tokens before the classifier, in (token, channel) order
+    RMSNorm         written x / sqrt(mean(x * x, -1) + eps) [* g] (Mul, ReduceMean,
+                    Add, Sqrt, Div); epsilon is ignored, like LayerNorm's
+    Mul / Add       of a constant per channel after a norm: its gain / offset
+    Sigmoid, Tanh   after a Conv / Gemm / MatMul: an activation table
+    Mul             x * Sigmoid(x) after one: SiLU, also a table
+    Add             of a constant causal mask (0 on and below the diagonal,
+                    -inf above) to scores: a causal softmax. The model is then
+                    a decoder (see from_onnx)
+A model may also take tokens directly: input (N, T, C) is T tokens of C
+channels.
 Shape arithmetic on constants (Shape, Gather, Concat, Unsqueeze, ...) is
 evaluated at import time. The model must take images scaled to [0, 1] with no
 other normalisation, and its last layer must produce the logits.
@@ -126,10 +136,17 @@ def _fold(op, ins, at):
     return None
 
 
-def from_onnx(path):
+def from_onnx(path, full=False):
     """Read an ONNX model.
     Returns (input_shape (H, W, C), specs, fparams, links, linear, pos); see
-    nnc.py."""
+    nnc.py. With full=True, a dict of those, of `causal`, `cache` and `act`
+    (geometry's arguments) and of `tokens` (the input is (N, tokens, C)).
+    A model that needs causal, cache or act is refused without it.
+
+    A model whose attention is causal (an added constant of -inf above the
+    diagonal before the softmax) is a decoder: its K and V projections
+    become KV caches of as many tokens as the model takes, V's transposed,
+    so that the same layers can run one token at a time."""
     import onnx
     from onnx import helper, numpy_helper
 
@@ -142,6 +159,8 @@ def from_onnx(path):
     dims = [d.dim_value for d in inputs[0].type.tensor_type.shape.dim][1:]
     if len(dims) == 3:
         c, h, w = dims
+    elif len(dims) == 2:                      # (N, tokens, channels)
+        (w, c), h = dims, 1
     elif len(dims) == 1:
         c, h, w = dims[0], 1, 1
     else:
@@ -164,10 +183,11 @@ def from_onnx(path):
     #            "tokT" (N, C, H*W)      tokens transposed (a matmul operand)
     #            "flat" (N, C*H*W)       in order "chw" (from img) or "hwc"
     #   off, n   channels off .. off+n of the tensor (a slice of tokens)
+    lay0 = "tok" if len(dims) == 2 else "flat" if (h, w) == (1, 1) else "img"
     vals = {inputs[0].name: dict(tid=0, pending=None, raw=None, nonneg=True,
-                                 shape=(c, h, w), lay="flat" if (h, w) == (1, 1) else "img",
-                                 order="chw", off=0, n=c)}
+                                 shape=(c, h, w), lay=lay0, order="chw", off=0, n=c)}
     specs, fparams, relu, links, pos = [], [], [], [], []
+    causal, act = [], {}                  # causal softmax layers; layer -> activation
     raw_used = set()      # layers whose output was read before any ReLU: linear
     consumed = set()      # tensors some layer has read
     transposed = {}       # tensor -> the transpose layer's tensor
@@ -182,10 +202,27 @@ def from_onnx(path):
              "weights must be constants stored in the model")
         return np.asarray(consts[node.input[i]], np.float32)
 
-    def value(node, i=0):
+    def value(node, i=0, pat=None):
+        """The value of input i. Partial patterns (RMSNorm's statistics, a
+        sigmoid that SiLU may complete) are only accepted where `pat` names
+        them; a lone sigmoid becomes its layer's activation."""
         need(node.input[i] in vals, node, f"input '{node.input[i]}' is not produced "
              "by a supported operator")
-        return vals[node.input[i]]
+        v = vals[node.input[i]]
+        if v.get("pat") and v["pat"] != pat:
+            if v["pat"] in ("sigmoid", "tanh"):
+                return activate(node, v, v["pat"])
+            need(False, node, "RMSNorm must be written x / sqrt(mean(x * x) + eps) "
+                 "(times a gain)")
+        return v
+
+    def activate(node, v, f):
+        """Layer v["li"] followed by activation f (an activation table)."""
+        li = v["li"]
+        need(li not in act and not relu[li], node, f"layer {li} already has an activation")
+        unread(node, li, "its activation")
+        act[li] = f
+        return dict(v["base"], raw=None, pending=None, nonneg=f == "sigmoid")
 
     def onnx_shape(v):
         c, h, w = v["shape"]
@@ -371,6 +408,60 @@ def from_onnx(path):
             last = max(lis)
             vals[out] = dict(parts[0], tid=last + 1, raw=None, shape=(total,) + parts[0]["shape"][1:],
                              n=total, nonneg=all(p["nonneg"] for p in parts))
+        elif op == "Mul" and node.input[0] == node.input[1] and node.input[0] in vals:
+            v = value(node)                       # x * x: RMSNorm's squares
+            whole(node, v, "tok")
+            vals[out] = dict(pat="sq", x=v)
+        elif op == "ReduceMean":
+            v = value(node, 0, "sq")
+            axes = at.get("axes", consts.get(node.input[1]) if len(node.input) > 1 else None)
+            need(v.get("pat") == "sq" and axes is not None and list(np.ravel(axes)) in ([-1], [2])
+                 and at.get("keepdims", 1) == 1, node,
+                 "only the mean of squares over the channels (RMSNorm) is supported")
+            vals[out] = dict(v, pat="ms")
+        elif op == "Add" and node.input[0] in vals and vals[node.input[0]].get("pat") == "ms":
+            need(node.input[1] in consts and np.asarray(consts[node.input[1]]).size == 1, node,
+                 "RMSNorm: only a constant epsilon can be added to the mean of squares")
+            vals[out] = vals[node.input[0]]
+        elif op == "Sqrt":
+            v = value(node, 0, "ms")
+            need(v.get("pat") == "ms", node, "only RMSNorm's square root is supported")
+            vals[out] = dict(v, pat="rms")
+        elif op == "Div" and node.input[1] in vals and vals[node.input[1]].get("pat") == "rms":
+            r = value(node, 1, "rms")
+            v = value(node)
+            need(v is r["x"], node, "RMSNorm divides x by the root mean square of x itself")
+            take(node, v)
+            c = v["shape"][0]
+            vals[out] = layer(("rmsnorm",), (np.ones(c, np.float32), np.zeros(c, np.float32)),
+                              v, v["shape"], False, lay="tok")
+        elif op in ("Sigmoid", "Tanh"):
+            v = value(node)
+            li = v["raw"]
+            need(li is not None and specs[li][0] in ("conv", "fc") and v["n"] == v["shape"][0],
+                 node, "an activation is only supported straight after a convolution or "
+                 "fully-connected layer")
+            vals[out] = dict(pat=op.lower(), li=li, base=v)
+        elif (op == "Mul" and all(i in vals for i in node.input[:2])
+              and any(vals[i].get("pat") == "sigmoid" for i in node.input[:2])):
+            j = 0 if vals[node.input[0]].get("pat") == "sigmoid" else 1
+            sg, v = vals[node.input[j]], value(node, 1 - j)
+            need(v["raw"] == sg["li"] and v["tid"] == sg["base"]["tid"], node,
+                 "x * sigmoid(y) is only supported with y = x (SiLU)")
+            vals[out] = activate(node, sg, "silu")
+        elif op == "Mul" and any(i in consts for i in node.input[:2]) and any(
+                i in vals and vals[i]["raw"] is not None and vals[i]["n"] == vals[i]["shape"][0]
+                and specs[vals[i]["raw"]][0] in ("layernorm", "rmsnorm") for i in node.input[:2]):
+            j = 0 if node.input[0] in consts else 1
+            v = value(node, 1 - j)                # a norm's gain
+            li = v["raw"]
+            g = weight(node, j)
+            c = v["shape"][0]
+            need(v["tid"] not in consumed and g.size in (1, c), node,
+                 "a norm's gain must be a constant per channel, applied straight after it")
+            g = np.broadcast_to(g.reshape(-1), (c,))
+            fparams[li] = (fparams[li][0] * g, fparams[li][1] * g)
+            vals[out] = v
         elif op in ("Mul", "Div"):
             k, i = scalar(node)
             need(op == "Mul" or i == 0, node, "only dividing by a constant is supported")
@@ -437,6 +528,33 @@ def from_onnx(path):
             vals[out] = layer(("fc", oc), (wt, b), v, (oc, 1, 1), True)
         elif op == "Add":
             const = [i for i in (0, 1) if node.input[i] in consts]
+            if const and node.input[1 - const[0]] in vals:
+                v = vals[node.input[1 - const[0]]]
+                li = v.get("raw")
+                if li is not None and specs[li][0] == "matmul" and v["lay"] == "tok":
+                    # a causal mask: 0 on and below the diagonal, -inf above
+                    m = weight(node, const[0])
+                    t = v["shape"][2]
+                    need(m.size == t * t and v["shape"][0] == t and v["tid"] not in consumed,
+                         node, "only a causal mask (tokens x tokens) can be added to "
+                         "attention scores")
+                    m = m.reshape(t, t)
+                    up = np.triu(np.ones((t, t), bool), 1)
+                    need((m[~up] == 0).all() and (m[up] <= -1e4).all(), node,
+                         "only a causal mask (0 on and below the diagonal, -inf above) can be "
+                         "added to attention scores")
+                    vals[out] = dict(v, causal=True)
+                    continue
+                if (li is not None and specs[li][0] in ("layernorm", "rmsnorm")
+                        and v["n"] == v["shape"][0]):
+                    b = weight(node, const[0])      # a norm's offset
+                    c = v["shape"][0]
+                    need(v["tid"] not in consumed and b.size in (1, c), node,
+                         "a norm's offset must be a constant per channel")
+                    fparams[li] = (fparams[li][0], fparams[li][1] + np.broadcast_to(
+                        b.reshape(-1), (c,)))
+                    vals[out] = v
+                    continue
             if const:                     # a bias, or a position embedding
                 v = value(node, 1 - const[0])
                 li = v["raw"]
@@ -498,6 +616,8 @@ def from_onnx(path):
             if v["lay"] == "tok" and op == "Softmax" and at.get("axis", -1) in (-1, 2):
                 whole(node, v, "tok")
                 take(node, v)
+                if v.get("causal"):
+                    causal.append(len(specs))
                 vals[out] = layer(("softmax",), None, v, v["shape"], False, lay="tok",
                                   nonneg=True)
             else:
@@ -507,7 +627,8 @@ def from_onnx(path):
             raise CompileError(
                 f"unsupported operator {op} ('{node.name or node.output[0]}'); supported: "
                 "Conv, BatchNormalization, Relu, MaxPool, Add, Flatten, Reshape, Gemm, "
-                "MatMul, Transpose, Slice, Concat, Mul, Div, Softmax, LayerNormalization")
+                "MatMul, Transpose, Slice, Concat, Mul, Div, Softmax, LayerNormalization, "
+                "Sigmoid, Tanh, Sqrt and ReduceMean (RMSNorm)")
 
     weighted = [i for i, sp in enumerate(specs) if sp[0] in ("conv", "fc")]
     if not weighted:
@@ -519,5 +640,89 @@ def from_onnx(path):
         raise CompileError("the model must end with a convolution or fully-connected layer")
     if pos and pos[-1] == len(specs) - 1:
         raise CompileError("the last layer cannot add a per-token constant")
-    linear = [i for i in weighted[:-1] if not relu[i]]
-    return input_shape, specs, fparams, [tuple(l) for l in links], linear, sorted(pos)
+    cache = {}
+    if causal:
+        specs, fparams, links, relu, pos, causal, act, cache = _decoder(
+            input_shape, specs, fparams, links, relu, pos, causal, act)
+    weighted = [i for i, sp in enumerate(specs) if sp[0] in ("conv", "fc")]
+    linear = [i for i in weighted[:-1] if not relu[i] and i not in act]
+    links = [tuple(l) for l in links]
+    if full:
+        return dict(input_shape=input_shape, specs=specs, fparams=fparams, links=links,
+                    linear=linear, pos=sorted(pos), causal=causal, cache=cache, act=act,
+                    tokens=lay0 == "tok")
+    if causal or act:
+        raise CompileError("the model has causal attention or activations other than "
+                           "ReLU; read it with from_onnx(path, full=True)")
+    return input_shape, specs, fparams, links, linear, sorted(pos)
+
+
+def _decoder(input_shape, specs, fparams, links, relu, pos, causal, act):
+    """A causal model as a decoder: the K projection of every attention
+    becomes a "k" cache, the V projection a "vt" cache that replaces V's
+    transpose, of as many tokens as the model takes."""
+    t = input_shape[0] * input_shape[1]
+    if input_shape[0] != 1:
+        raise CompileError("a decoder's input must be a row of tokens")
+    users = {}
+    for li, sp in enumerate(specs):
+        for tid in [links[li][0], links[li][1]] + (
+                [sp[1]["b"], sp[1].get("into")] if sp[0] == "matmul" else []):
+            if tid is not None:
+                users.setdefault(tid, set()).add(li)
+    cache, drop = {}, {}
+    for sm in causal:
+        score = links[sm][0] - 1
+        av = [li for li in users.get(sm + 1, ()) if specs[li][0] == "matmul"]
+        if specs[score][0] != "matmul" or len(av) != 1 or links[av[0]][0] != sm + 1:
+            raise CompileError(f"layer {sm}: a causal softmax must read Q.K^T and be read by "
+                               "one product with V")
+        k = specs[score][1]["b"] - 1
+        tr = specs[av[0]][1]["b"] - 1
+        if specs[tr][0] != "transpose":
+            raise CompileError(f"layer {av[0]}: A.V must read V through its transpose")
+        v = links[tr][0] - 1
+        for li, kind in ((k, "k"), (v, "vt")):
+            sp = specs[li] if li >= 0 else ("input",)
+            if (sp[0] != "conv" or links[li][1] is not None or li in pos or li in act
+                    or relu[li]):
+                raise CompileError(f"layer {li}: K and V must be projections of the tokens "
+                                   "(a linear layer without shortcut) to be cached")
+            cache[li] = (kind, t)
+        drop[tr] = v + 1
+    # K may only be read as the other operand of causal scores, V only by
+    # its transpose (which the cache replaces)
+    for li, (kind, _) in cache.items():
+        for u in users.get(li + 1, ()):
+            if kind == "k":
+                ok = (specs[u][0] == "matmul" and specs[u][1]["b"] == li + 1
+                      and links[u][0] != li + 1 and any(links[sm][0] == u + 1 for sm in causal))
+            else:
+                ok = u in drop
+            if not ok:
+                raise CompileError(f"layer {u}: reads the K or V projection (layer {li}) "
+                                   "other than through causal attention")
+    for tr in sorted(drop, reverse=True):
+        to = drop[tr]
+
+        def remap(tid, tr=tr, to=to):
+            if tid is None:
+                return None
+            return to if tid == tr + 1 else tid - 1 if tid > tr + 1 else tid
+        for li, sp in enumerate(specs):
+            links[li] = [remap(links[li][0]), remap(links[li][1])]
+            if sp[0] == "matmul":
+                m = dict(sp[1], b=remap(sp[1]["b"]))
+                if m.get("into") is not None:
+                    m["into"] = remap(m["into"])
+                specs[li] = ("matmul", m)
+        for lst in (specs, fparams, links, relu):
+            del lst[tr]
+
+        def shift(li, tr=tr):
+            return li - 1 if li > tr else li
+        pos = [shift(li) for li in pos]
+        causal = [shift(li) for li in causal]
+        act = {shift(li): f for li, f in act.items()}
+        cache = {shift(li): c for li, c in cache.items()}
+    return specs, fparams, links, relu, pos, causal, act, cache

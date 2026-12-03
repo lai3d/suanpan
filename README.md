@@ -139,6 +139,38 @@ and costs 2.8 times its cycles; the residual network is 7 points ahead of
 both. Quantization costs it 0.5 points: LayerNorm, softmax and the residual
 stream run in INT8 like everything else.
 
+`examples/char_lm.onnx` is a character-level language model
+(`examples/train_char_lm.py`) trained on Tiny Shakespeare. Its context is 64
+characters; each token is a one-hot of its character (65) and of its
+position (64), so the token and position embeddings are one 1x1
+convolution. Three pre-norm blocks of two-head causal attention and a SiLU
+MLP of 128, RMSNorm throughout, D = 64: 112,641 parameters, 6,000 steps in
+under a minute and a half on a laptop. The compiler finds the causal mask
+and compiles a decoder: the K and V projections become KV caches of 64
+tokens, and the network runs one character per inference.
+
+| Character-level language model from PyTorch | |
+|---|---|
+| Layers | 45: embedding; 3 × (RMSNorm, Q, K → K cache, V → Vᵀ cache, 2 × (Q·Kᵀ, causal softmax, ·V), projection + residual, RMSNorm, fc 128 with SiLU, fc 64 + residual); RMSNorm, fc 65 |
+| Next-character accuracy, float / INT8 | 55.27% / 55.47% (8 passages of the validation text, 512 positions) |
+| INT8 predicts the float model's character | 94.53% of positions |
+| RTL vs golden model, 640 tokens | 0 mismatches, 128 of them generated |
+| Weights | 108.6 KB |
+| Clock cycles per character | 20,457 on average |
+
+Greedy decoding, which the RTL reproduces logit for logit:
+
+```
+ROMEO:
+What she should be so man a stand of the sea
+That the word
+```
+
+```bash
+make charlm      # compiles it, with greedy continuations of "ROMEO:" and "JULIET:"
+make sim-full MEM=build/charlm N_FULL=640
+```
+
 What the compiler does:
 
 - **Imports** Conv, BatchNormalization (folded into the convolution), Relu,
@@ -146,7 +178,10 @@ What the compiler does:
   (folded into the convolution it follows); for transformers, tokens
   (`x.flatten(2).transpose(1, 2)`), a position embedding added to them,
   `nn.Linear` on tokens, LayerNormalization, heads sliced out of Q, K and V,
-  Q·Kᵀ and its scale, Softmax, A·V and the heads joined with Concat (see
+  Q·Kᵀ and its scale, Softmax, A·V and the heads joined with Concat; for
+  decoders, RMSNorm written out (x / sqrt(mean(x²) + ε) · g), SiLU as
+  x · sigmoid(x), sigmoid, tanh, and a causal mask added to the scores,
+  which turns the K and V projections into KV caches (see
   `model/onnx_io.py` for the exact forms).
 - **Rewrites** the network without changing what it computes: convolution
   channel counts are rounded up to a multiple of 8 with all-zero filters
@@ -185,7 +220,7 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 | Standard cells | 49,419 combinational + 3,207 flip-flops |
 | Logic area | 335,133 µm² (0.335 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
-| Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms |
+| Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms, character LM ≈ 55 µs per character |
 | Memory as configured | 1,826 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table, 16 kbit activation tables |
 | Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
@@ -677,7 +712,8 @@ buffers hold 2,048 words each; a shortcut is a stored tensor, added before
 the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
 and a LayerNorm row is at most 512 channels; a KV cache holds at most 255
 tokens (a Vᵀ cache a multiple of 8), and its layer reads a 1 × T row of
-tokens; at most 8 layers have an activation table; convolution
+tokens; at most 8 layers have an activation table; the last layer has at
+most 128 outputs; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 
@@ -694,9 +730,10 @@ outputs are written a word at a time, so their channel count is a multiple of
   integer reference model, memory-image export.
 - `model/onnx_io.py`, `tools/compile.py` — ONNX front end and command line.
 - `model/train.py` — numpy training of the built-in networks.
-- `model/datasets.py` — MNIST and CIFAR-10 loaders.
-- `examples/` — LeNet-5, a CIFAR-10 CNN, a residual CIFAR-10 network and a
-  vision transformer trained in PyTorch, with their ONNX files.
+- `model/datasets.py` — MNIST, CIFAR-10 and Tiny Shakespeare loaders.
+- `examples/` — LeNet-5, a CIFAR-10 CNN, a residual CIFAR-10 network, a
+  vision transformer and a character-level language model trained in
+  PyTorch, with their ONNX files.
 - `tests/test_compiler.py` — compiler tests. `tests/make_residual_net.py`
   builds a small random residual network for RTL regression.
 - `tb/tb_nn_accel.sv` — self-checking testbench.

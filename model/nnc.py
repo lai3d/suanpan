@@ -105,7 +105,7 @@ import numpy as np
 P = 8  # MAC lanes == bytes per memory word
 
 # Capacity of the hardware as configured by default (see rtl/nn_accel.sv).
-LIMITS = dict(W_AW=14, A_AW=11, B_AW=12, MAX_LAYERS=64, MAX_OUT=16)
+LIMITS = dict(W_AW=14, A_AW=11, B_AW=12, MAX_LAYERS=64, MAX_OUT=128)
 N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 # softmax: 2^15 * 2^(-f/32), the hardware's table (rtl/nn_accel.sv, sm_exp)

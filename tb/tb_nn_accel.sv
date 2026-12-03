@@ -24,7 +24,7 @@ module tb_nn_accel;
     localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
     localparam int MAX_IN     = 1 << A_AW;   // input words per image
-    localparam int MAX_OUT    = 16;
+    localparam int MAX_OUT    = 128;
 
     logic clk = 0, rst_n = 0;
     always #5 clk = ~clk;              // 100 MHz

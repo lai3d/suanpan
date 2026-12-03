@@ -785,7 +785,11 @@ def test_vit_import_errors():
         "Mul", o.op("MatMul", ln(o, t), o.op("Transpose", ln(o, t), perm=[0, 2, 1])),
         o.const(np.ones((1, 4, 4))))))
     expect_error("directly after a product", net(lambda o, x, t: o.op(
-        "Mul", ln(o, t), o.const(2.0))))
+        "Mul", t, o.const(2.0))))
+    expect_error("directly after a product", net(lambda o, x, t: o.op(   # not a gain
+        "Mul", o.channels(ln(o, t), 0, 8), o.const(2.0))))
+    net(lambda o, x, t: o.op("Add", o.op("Mul", ln(o, t), o.const(2.0)),   # a norm's gain
+                             o.const(np.ones(16))))()
     expect_error("sums 16 channels against 4 tokens", net(lambda o, x, t: o.op(
         "MatMul", ln(o, t), ln(o, t))))
     expect_error("a ReLU is supported only", net(lambda o, x, t: o.op("Relu", ln(o, t))))
@@ -956,6 +960,163 @@ def test_kv_cache_errors():
     geo_p, geo, q, _ = decoder_build(16)
     expect_error("do not fit", lambda: nnc.golden(geo, q, rng.integers(0, 128, (1, 1, 1, 8)),
                                                   [16]))
+
+
+LM_V, LM_T, LM_D = 8, 8, 16
+
+
+def lm_params(seed=12, mlp=32):
+    """A one-block character LM: embedding of (one-hot token, one-hot
+    position), RMSNorm, two-head causal attention, RMSNorm, SiLU MLP, RMSNorm,
+    logits. Each linear layer is (w (out, in), b); each norm a gain."""
+    r = np.random.default_rng(seed)
+    lin = lambda o, i: (r.normal(0, 1 / np.sqrt(i), (o, i)), r.normal(0, 0.1, o))
+    gain = lambda: r.uniform(0.5, 1.5, LM_D)
+    d = LM_D
+    return dict(emb=lin(d, LM_V + LM_T), n1=gain(), q=lin(d, d), k=lin(d, d), v=lin(d, d),
+                proj=lin(d, d), n2=gain(), up=lin(mlp, d), down=lin(d, mlp), nf=gain(),
+                head=lin(LM_V, d))
+
+
+def lm_ref(x, p):
+    """lm_params's model in plain numpy, x (N, T, V + T)."""
+    lin = lambda z, k: z @ p[k][0].T + p[k][1]
+    rms = lambda z, g: z / np.sqrt((z * z).mean(-1, keepdims=True)) * g
+    e = lin(x, "emb")
+    h = rms(e, p["n1"])
+    q, k, v = lin(h, "q"), lin(h, "k"), lin(h, "v")
+    t = x.shape[1]
+    o = np.zeros(e.shape)
+    for hd in range(2):
+        sl = slice(8 * hd, 8 * hd + 8)
+        s = q[..., sl] @ k[..., sl].transpose(0, 2, 1) / np.sqrt(8)
+        s = np.where(np.triu(np.ones((t, t), bool), 1), -np.inf, s)
+        a = np.exp(s - s.max(-1, keepdims=True))
+        o[..., sl] = (a / a.sum(-1, keepdims=True)) @ v[..., sl]
+    e = e + lin(o, "proj")
+    u = lin(rms(e, p["n2"]), "up")
+    e = e + lin(u / (1 + np.exp(-u)), "down")
+    return lin(rms(e, p["nf"]), "head")
+
+
+def lm_onnx(p, mask=None, silu_of=None, rms_of=None, k_shortcut=False, mean_axis=-1):
+    """lm_params's model as examples/train_char_lm.py exports it; the
+    keyword arguments break it in the ways test_lm_import_errors needs."""
+    o = OnnxWriter()
+    lin = lambda z, k: o.linear(z, *p[k])
+
+    def rms(z, g, of=None):
+        sq = o.op("Mul", z, z)
+        ms = o.op("ReduceMean", sq, axes=[mean_axis], keepdims=1)
+        r = o.op("Sqrt", o.op("Add", ms, o.const(1e-5)))
+        return o.op("Mul", o.op("Div", of or z, r), o.const(g))
+    e = lin("input", "emb")
+    h = rms(e, p["n1"])
+    q, k, v = lin(h, "q"), lin(h, "k"), lin(h, "v")
+    m = np.where(np.triu(np.ones((LM_T, LM_T), bool), 1), -np.inf, 0) if mask is None else mask
+    heads = []
+    for hd in range(2):
+        s = o.op("MatMul", o.channels(q, 8 * hd, 8 * hd + 8),
+                 o.op("Transpose", o.channels(k, 8 * hd, 8 * hd + 8), perm=[0, 2, 1]))
+        s = o.op("Add", o.op("Mul", s, o.const(1 / np.sqrt(8))), o.const(m))
+        heads.append(o.op("MatMul", o.op("Softmax", s, axis=-1),
+                          o.channels(v, 8 * hd, 8 * hd + 8)))
+    e = o.op("Add", e if not k_shortcut else k, lin(o.op("Concat", *heads, axis=-1), "proj"))
+    n2 = rms(e, p["n2"], rms_of and h)
+    u = lin(n2, "up")
+    gate = lin(n2, "up") if silu_of else u            # silu_of: a gated unit u * sigmoid(g)
+    e = o.op("Add", e, lin(o.op("Mul", u, o.op("Sigmoid", gate)), "down"))
+    lin(rms(e, p["nf"]), "head")
+    nodes = o.nodes
+    g = helper.make_graph(
+        nodes, "lm", [helper.make_tensor_value_info("input", TensorProto.FLOAT,
+                                                    ["N", LM_T, LM_V + LM_T])],
+        [helper.make_tensor_value_info(nodes[-1].output[0], TensorProto.FLOAT, None)],
+        [numpy_helper.from_array(a, n) for n, a in o.inits.items()])
+    path = TMP / "lm.onnx"
+    onnx.save(helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)]), str(path))
+    return path
+
+
+def lm_inputs(ids):
+    """(N, T) token ids -> (N, 1, T, V + T) inputs as the hardware sees them."""
+    n, t = ids.shape
+    x = np.zeros((n, 1, t, LM_V + LM_T), np.int64)
+    x[np.arange(n)[:, None], 0, np.arange(t), ids] = 127
+    x[:, 0, np.arange(t), LM_V + np.arange(t)] = 127
+    return x
+
+
+def test_lm_import():
+    """A decoder exported the way PyTorch does it imports with RMSNorm, SiLU,
+    causal softmax and K / V caches; decoding it one token at a time gives the
+    whole sequence's logits bit for bit, and greedy generation (compile.py
+    --generate) feeds back what the golden model predicts."""
+    p = lm_params()
+    imp = onnx_io.from_onnx(lm_onnx(p), full=True)
+    assert imp["tokens"] and imp["input_shape"] == (1, LM_T, LM_V + LM_T)
+    kinds = [s[0] for s in imp["specs"]]
+    assert kinds.count("rmsnorm") == 3 and "transpose" not in kinds
+    assert sorted(c[0] for c in imp["cache"].values()) == ["k", "vt"]
+    assert list(imp["act"].values()) == ["silu"] and len(imp["causal"]) == 2
+    expect_error("full=True", lambda: onnx_io.from_onnx(lm_onnx(p)))
+    spec = [imp[k] for k in ("specs", "links", "linear", "pos")]
+    extra = {k: imp[k] for k in ("causal", "cache", "act")}
+    geo_p = nnc.geometry(imp["input_shape"], *spec, **extra)
+    x = lm_inputs(rng.integers(0, LM_V, (40, LM_T)))
+    got = nnc.float_forward(geo_p, imp["fparams"], x / 127).reshape(40, LM_T, -1)
+    assert np.allclose(got, lm_ref(x[:, 0] / 127, p), atol=1e-3), np.abs(
+        got - lm_ref(x[:, 0] / 127, p)).max()
+    q = nnc.quantize(geo_p, imp["fparams"], x)
+    whole, _ = nnc.golden(geo_p, q, x[:5])
+    geo = nnc.geometry((1, 1, LM_V + LM_T), *spec, **extra)
+    toks = x[:5].transpose(0, 2, 1, 3).reshape(-1, 1, 1, LM_V + LM_T)
+    dec, _ = nnc.golden(geo, q, toks, np.tile(np.arange(LM_T), 5))
+    assert (dec == whole.reshape(dec.shape)).all()
+    # the descriptors of a decode step: hardware_run agrees with golden
+    weights, params, cfg = nnc.compile_program(geo, q)
+    A = 1 << nnc.LIMITS["A_AW"]
+    bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+    act = nnc.act_table_bytes(geo, q)
+    for i in range(2 * LM_T):
+        image = nnc.pack_words(nnc.pad_c(toks[i]).reshape(-1, 8))
+        out = hardware_run(cfg, weights, params, image, len(cfg), None, i % LM_T, bufs, act)
+        assert out == list(dec[i]), i
+    # greedy generation
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as cc
+    vocab = list("abcdefgh")
+    inputs, ids = cc.generate(geo, q, vocab, "ab", LM_T, LM_V + LM_T)
+    assert len(inputs) == LM_T and len(ids) == LM_T + 1 and list(ids[:2]) == [0, 1]
+    assert (inputs.reshape(1, 1, LM_T, -1) == lm_inputs(ids[None, :LM_T])).all()
+    pred = nnc.golden(geo_p, q, inputs.reshape(1, 1, LM_T, -1))[0].reshape(LM_T, -1).argmax(1)
+    assert list(pred[1:]) == list(ids[2:])
+    expect_error("not in it", lambda: cc.generate(geo, q, vocab, "xy", LM_T, LM_V + LM_T))
+
+    # the Tiny Shakespeare example against PyTorch's own logits
+    ex = ROOT / "examples" / "char_lm.onnx"
+    if ex.exists():
+        t = np.load(ROOT / "examples" / "char_lm_test.npz")
+        ref = np.load(ROOT / "examples" / "char_lm_ref.npz")["logits"]
+        imp = onnx_io.from_onnx(ex, full=True)
+        geo = nnc.geometry(imp["input_shape"], *(imp[k] for k in ("specs", "links", "linear",
+                                                                  "pos")),
+                           **{k: imp[k] for k in ("causal", "cache", "act")})
+        x = (t["x"] >> 1)[:, None] / 127.0
+        got = nnc.float_forward(geo, imp["fparams"], x).reshape(ref.shape)
+        assert np.allclose(got, ref, atol=1e-3 * np.abs(ref).max()), np.abs(got - ref).max()
+
+
+def test_lm_import_errors():
+    p = lm_params()
+    imp = lambda **kw: lambda: onnx_io.from_onnx(lm_onnx(p, **kw), full=True)
+    imp()()
+    bad = np.where(np.triu(np.ones((LM_T, LM_T), bool), 0), -np.inf, 0)
+    expect_error("only a causal mask", imp(mask=bad))
+    expect_error("x * sigmoid(y) is only supported with y = x", imp(silu_of=True))
+    expect_error("root mean square of x itself", imp(rms_of=True))
+    expect_error("other than through causal attention", imp(k_shortcut=True))
+    expect_error("mean of squares over the channels", imp(mean_axis=1))
 
 
 def norm_act_net(seed=9):
