@@ -279,11 +279,19 @@ def test_residual_errors():
     nodes, r = residual_graph(shortcut_relu=False)
     expect_error("also used before its ReLU",
                  lambda: onnx_io.from_onnx(save(nodes, r, (8, 6, 6))))
-    # four feature maps alive at once: two nested shortcuts
+    # two nested shortcuts: four feature maps alive at once now fit, with no
+    # layer touching one buffer twice
     specs = [("conv", 3, 1, 8, 1)] * 5 + [("fc", 3)]
     links = [(0, None), (1, None), (2, None), (3, 2), (4, 1), (5, None)]
     geo = nnc.geometry((6, 6, 8), specs, links)
-    expect_error("feature maps", lambda: nnc.allocate_buffers(geo))
+    buf = nnc.allocate_buffers(geo)
+    for li, g in enumerate(geo[:-1]):
+        used = [buf[t] for t in (g["src"], g["add"]) if t is not None] + [buf[li + 1]]
+        assert len(set(used)) == len(used)
+    # a matmul of a tensor by itself would read one buffer twice per cycle
+    geo = nnc.geometry((2, 4, 8), [("conv", 1, 1, 8), ("matmul", dict(b=1)), ("fc", 3)],
+                       linear=[0])
+    expect_error("two roles", lambda: nnc.allocate_buffers(geo))
     # shortcut of the wrong shape
     expect_error("shape", lambda: nnc.geometry(
         (6, 6, 8), [("conv", 3, 1, 8, 1), ("conv", 3, 2, 8, 1), ("fc", 3)],
@@ -356,6 +364,160 @@ def test_linear_layers():
     for lin in ([0], [2], [0, 2]):
         onnx_io.to_onnx(out, (6, 6, 8), chain, fp, linear=lin)
         assert onnx_io.from_onnx(out)[4] == lin
+
+
+def attention_net(seed=3):
+    """Tokens of a 4x4 image, D = 16, two heads of 8: embedding, Q, K, V
+    (linear 1x1 convolutions), V transposed, then per head S = Q.K^T / sqrt(8)
+    and S.V written into its half of one tensor O (no softmax yet), an output
+    projection with the residual, a layer that adds O back (so a shortcut is
+    read from a nonzero address), and a classifier."""
+    r = np.random.default_rng(seed)
+    specs = [("conv", 1, 1, 16)] * 4 + [("transpose",)]
+    a = 1 / np.sqrt(8)
+    specs += [("matmul", dict(b=3, n=8, alpha=a)),                   # S0 = Q0.K0^T
+              ("matmul", dict(b=5, b_npix=8, ctot=16)),              # O[:, :8]  = S0.V0
+              ("matmul", dict(b=3, n=8, a_off=8, b_off=8, alpha=a)),  # S1 = Q1.K1^T
+              ("matmul", dict(b=5, b_pix0=8, b_npix=8, c0=8, into=7)),  # O[:, 8:] = S1.V1
+              ("conv", 1, 1, 16), ("conv", 1, 1, 16), ("fc", 10)]
+    links = [(0, None), (1, None), (1, None), (1, None), (4, None),
+             (2, None), (6, None), (2, None), (8, None), (9, 1), (10, 9), (11, None)]
+    fparams = []
+    for spec in specs:
+        if spec[0] == "conv":
+            fparams.append((r.normal(0, 0.4, (16, 16 if fparams else 8)), r.normal(0, 0.1, 16)))
+        elif spec[0] == "fc":
+            fparams.append((r.normal(0, 0.1, (10, 256)), r.normal(0, 0.1, 10)))
+        else:
+            fparams.append(None)
+    return (4, 4, 8), specs, fparams, links, [0, 1, 2, 3]
+
+
+def attention_ref(x, fparams):
+    """The same network written directly in numpy."""
+    n = len(x)
+    lin = lambda t, li: t @ fparams[li][0].T + fparams[li][1]
+    X = lin(x.reshape(n, 16, 8), 0)
+    Q, K, V = lin(X, 1), lin(X, 2), lin(X, 3)
+    O = np.concatenate([(Q[..., h:h + 8] @ K[..., h:h + 8].transpose(0, 2, 1) / np.sqrt(8))
+                        @ V[..., h:h + 8] for h in (0, 8)], 2)
+    Y = np.maximum(lin(O, 9) + X, 0)
+    Y = np.maximum(lin(Y, 10) + O, 0)
+    return lin(Y.reshape(n, -1), 11)
+
+
+def hardware_run(cfg, weights, params, image, n_layers):
+    """The whole layer table executed the way the accelerator does, from the
+    exported images only: four buffers, the window walk, the w operand from
+    the weight memory or a buffer, the identity for `eye`, requantization,
+    the shortcut, and outputs written dst_pstride apart. Independent of
+    nnc's tensor-level model. Returns the logits."""
+    A = 1 << nnc.LIMITS["A_AW"]
+    def lanes(word):
+        b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
+        return np.where(b > 127, b - 256, b)
+    bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+    bufs[0][:len(image)] = [lanes(w) for w in image]
+    wmem = np.array([lanes(w) for w in weights])
+    for c in cfg[:n_layers]:
+        f = {name: nnc.cfg_field(c, name) for name, _ in nnc.CFG_FIELDS}
+        src, dst = bufs[f["src_buf"]], bufs[f["dst_buf"]]
+        wop = bufs[f["wsrc_buf"]] if f["wsrc_en"] else wmem
+        out_bytes, dp_pix, words_out = [], f["dst_base"], []
+        org = f["org"] - (1 << 16) if f["org"] >= 1 << 15 else f["org"]
+        for oy in range(f["out_h"]):
+            for ox in range(f["out_w"]):
+                pix_base = org + oy * f["step_y"] + ox * f["step_x"]
+                ix0, iy0 = ox * f["stride"] - f["pad"], oy * f["stride"] - f["pad"]
+                for oc in range(f["out_ch"]):
+                    a_ptr = pix_base + (oc if f["pool"] else 0)
+                    w_ptr = f["w_base"] + oc * f["w_cstride"]
+                    acc, best = 0, None
+                    for kr in range(f["kh"]):
+                        for kx in range(f["kw"]):
+                            for kcw in range(f["rd_words"]):
+                                ix, iy = ix0 + kx, iy0 + kr
+                                if f["eye"]:
+                                    x = np.zeros(8, np.int64)
+                                    if kcw == ox // 8:
+                                        x[ox % 8] = 1
+                                elif 0 <= ix < f["in_w"] and 0 <= iy < f["in_h"]:
+                                    x = src[a_ptr % A]
+                                else:
+                                    x = np.zeros(8, np.int64)
+                                if f["pool"]:
+                                    best = x if best is None else np.maximum(best, x)
+                                else:
+                                    acc += int(wop[w_ptr % len(wop)] @ x)
+                                    w_ptr += 1
+                                last_w = kcw == f["rd_words"] - 1
+                                a_ptr += (f["row_step"] if kx == f["kw"] - 1 else f["pix_step"]) \
+                                    if last_w else 1
+                    if f["pool"]:
+                        words_out.append(best)
+                        continue
+                    pw = int(params[f["b_base"] + oc])
+                    bias = (pw & 0xFFFFFFFF) - ((pw & 0x80000000) << 1)
+                    M, S = (pw >> 32) & 0xFFFF, (pw >> 48) & 0x3F
+                    acc += bias
+                    if f["last"]:
+                        out_bytes.append(acc)
+                        continue
+                    v = acc * M
+                    if f["skip_en"]:
+                        h = len(out_bytes)
+                        v += (int(bufs[f["skip_buf"]][(f["skip_base"] + h // 8) % A][h % 8])
+                              * f["skip_mult"]) << (S - nnc.SKIP_SHIFT)
+                    y = (v + (1 << (S - 1))) >> S
+                    out_bytes.append(min(127, max(-128 if f["lin"] else 0, y)))
+        if f["last"]:
+            return out_bytes
+        if not f["pool"]:
+            ob = np.array(out_bytes + [0] * (-len(out_bytes) % 8)).reshape(-1, 8)
+            words_out = list(ob)
+        per_pix = f["out_ch"] if f["pool"] else -(-f["out_ch"] // 8)
+        for i, word in enumerate(words_out):
+            dst[(f["dst_base"] + (i // per_pix) * f["dst_pstride"] + i % per_pix) % A] = word
+
+
+def test_attention():
+    shape, specs, fparams, links, linear = attention_net()
+    geo = nnc.geometry(shape, specs, links, linear)
+    loc = nnc.allocate(geo)
+    assert loc[9][1] > 0 and loc[5][1] > 0     # a shortcut and a w operand off address 0
+    assert [g["out_shape"] for g in geo[4:9]] == [(1, 16, 16), (4, 4, 16), (4, 4, 16),
+                                                   (4, 4, 16), (4, 4, 16)]
+    x = rng.integers(0, 128, (200, 4, 4, 8))
+    assert np.allclose(nnc.float_forward(geo, fparams, x / 127.0), attention_ref(x / 127.0, fparams))
+    q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300, 4, 4, 8)))
+    logits = nnc.float_forward(geo, fparams, x / 127.0)
+    top = np.sort(logits, 1)
+    clear = (top[:, -1] - top[:, -2]) > 0.25 * logits.std()
+    gl, pred = nnc.golden(geo, q, x)
+    assert (pred == logits.argmax(1))[clear].mean() > 0.9
+    # every buffer role of a layer is a different buffer
+    loc = nnc.allocate(geo)
+    for li, g in enumerate(geo[:-1]):
+        used = [loc[t][0] for t in (g["src"], g["add"], g.get("b")) if t is not None]
+        used += [loc[li + 1][0]]
+        assert len(set(used)) == len(used), li
+    # the layer table, run as the hardware runs it, gives the golden logits
+    weights, params, cfg = nnc.compile_program(geo, q)
+    for i in range(5):
+        image = nnc.pack_words(x[i].reshape(-1, 8))
+        assert hardware_run(cfg, weights, params, image, len(cfg)) == list(gl[i])
+    # misuse is explained
+    expect_error("only partly written", lambda: nnc.geometry(
+        shape, specs[:7] + [("conv", 1, 1, 16), ("fc", 10)],
+        links[:7] + [(7, None), (8, None)], linear))
+    expect_error("multiple of 8", lambda: nnc.geometry(
+        shape, specs[:5] + [("matmul", dict(b=3, n=4)), ("fc", 10)],
+        links[:6] + [(6, None)], linear))
+    # tensor 7 is written into twice; the first write overwrites it
+    expect_error("read later", lambda: nnc.geometry(
+        shape, specs[:9] + [specs[8], ("fc", 10)], links[:9] + [(8, None), (10, None)], linear))
+    # a matmul cannot be the classifier
+    expect_error("last layer", lambda: nnc.geometry(shape, specs[:6], links[:6], linear))
 
 
 def test_s2d_not_applied_when_unsafe():

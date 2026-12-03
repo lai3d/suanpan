@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -61,6 +61,9 @@ restest:
 # regression for signed activations, a signed shortcut and signed pooling.
 signtest:
 	$(PY) tests/make_residual_net.py --signed
+
+attntest:
+	$(PY) tests/make_residual_net.py --attn
 
 # Compile the PyTorch residual CIFAR-10 network in examples/ -> build/resnet
 resnet:

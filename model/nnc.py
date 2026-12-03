@@ -12,8 +12,10 @@ A network is described by
                     ("conv", k, stride, out_ch[, pad])   k is int or (kh, kw)
                     ("pool", k, stride)                  max pooling
                     ("fc", out)
-    fparams       per layer (W, b) or None for pooling, with W shaped
-                  (out_ch, kh*kw*C) in (ky, kx, c) order
+                    ("matmul", {...})   product of two activations, below
+                    ("transpose",)      (H, W, C) -> (1, C, H*W)
+    fparams       per layer (W, b) or None for pooling, matmul and transpose,
+                  with W shaped (out_ch, kh*kw*C) in (ky, kx, c) order
     links         optional, per layer (src, add). Tensor 0 is the network
                   input and tensor i+1 is the output of layer i. `src` is the
                   tensor the layer reads (default: the previous one), `add` a
@@ -25,10 +27,24 @@ A network is described by
 Hidden conv / fc layers are followed by ReLU unless they are linear; the last
 layer is not.
 
+A matmul multiplies the layer's input a (its `src`, H x W pixels) by another
+tensor b (`b`), both stored activations:
+    out[y, x, c0 + j] = alpha * sum_r a[y, x, a_off + r] * b[b_pix0 + j, b_off + r]
+for r < n and j < b_npix, with b's pixels counted row-major. The output has
+ctot channels (default b_npix); with `into` set, the other channels are those
+of tensor `into`, which is overwritten in place (the heads of multi-head
+attention writing one concatenated tensor). Q.K^T is a matmul of Q by K;
+A.V is a matmul of A by V transposed. Matmul and transpose layers are linear
+and cannot be the last layer. The keys of the dict: b, n, a_off, b_off,
+b_pix0, b_npix, alpha, c0, ctot, into; channel counts and offsets are
+multiples of 8.
+
 Hardware arithmetic (must match rtl/nn_accel.sv exactly):
     acc  = sum(w_int8 * x_int8) + bias_int32
     hidden: y = clamp((acc * M + 2^(S-1)) >> S, 0, 127), M and S per channel
             (a linear layer clamps to -128..127 instead)
+    matmul: the same with w = the other activation tensor, bias 0
+    transpose: a matmul of the identity by the tensor, M = 2^14, S = 14
     hidden with a shortcut x (int8 from another layer):
             y = clamp((acc * M + ((x * K) << (S - 14)) + 2^(S-1)) >> S, 0, 127)
     Stored activations are signed int8; after a ReLU they are 0..127.
@@ -36,7 +52,9 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
     pool  : y = max over the window, per channel
 
 Memory layout: activations are stored HWC with the channel count padded to a
-multiple of P=8, so one pixel is a whole number of 64-bit words.
+multiple of P=8, so one pixel is a whole number of 64-bit words. There are
+N_BUF activation buffers; `allocate` places each tensor in one at some
+address, so that no layer touches one buffer twice.
 """
 from pathlib import Path
 
@@ -46,7 +64,7 @@ P = 8  # MAC lanes == bytes per memory word
 
 # Capacity of the hardware as configured by default (see rtl/nn_accel.sv).
 LIMITS = dict(W_AW=14, A_AW=11, B_AW=9, MAX_LAYERS=16, MAX_OUT=16)
-N_BUF = 3          # activation buffers
+N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 
 
@@ -64,6 +82,7 @@ def geometry(input_shape, specs, links=None, linear=()):
         if not 0 <= li < len(specs) - 1 or specs[li][0] == "pool":
             raise CompileError(f"layer {li}: only a hidden conv / fc layer can be linear")
     shapes = [tuple(input_shape)]
+    cover = [None]           # per tensor: channels written, if not all of them
     out = []
     for li, spec in enumerate(specs):
         src, add = links[li] if links else (li, None)
@@ -71,6 +90,33 @@ def geometry(input_shape, specs, links=None, linear=()):
             raise CompileError(f"layer {li}: reads tensor {src}, which does not exist yet")
         h, w, c = shapes[src]
         kind = spec[0]
+        if kind in ("matmul", "transpose"):
+            if li == len(specs) - 1:
+                raise CompileError(f"layer {li}: the last layer cannot be a {kind}")
+            if add is not None:
+                raise CompileError(f"layer {li}: a {kind} cannot have a shortcut")
+            g = (matmul_geometry(li, spec[1], src, shapes) if kind == "matmul"
+                 else transpose_geometry(li, src, shapes[src]))
+            for t in operands(g):
+                if t != g.get("into") and cover[t] is not None:
+                    raise CompileError(f"layer {li}: tensor {t} is only partly written")
+            cov = None
+            if kind == "matmul" and (g["c0"], g["oc"]) != (0, g["ctot"]):
+                cov = set(range(g["c0"], g["c0"] + g["oc"]))
+                if g["into"] is not None:
+                    old = cover[g["into"]] or set(range(g["ctot"]))
+                    if old & cov:
+                        raise CompileError(f"layer {li}: channels {g['c0']}.. of tensor "
+                                           f"{g['into']} are already written")
+                    cov |= old
+                if len(cov) == g["ctot"]:
+                    cov = None
+            out.append(g)
+            shapes.append((g["oh"], g["ow"], g["ctot"] if kind == "matmul" else g["oc"]))
+            cover.append(cov)
+            continue
+        if cover[src] is not None:
+            raise CompileError(f"layer {li}: tensor {src} is only partly written")
         if kind == "fc":
             kh, kw, s, p, oc = h, w, 1, 0, spec[1]
         else:
@@ -94,6 +140,13 @@ def geometry(input_shape, specs, links=None, linear=()):
                         h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add,
                         relu=kind != "pool" and li < len(specs) - 1 and li not in linear))
         shapes.append((oh, ow, oc))
+        cover.append(None)
+    for li, g in enumerate(out):
+        g["out_shape"] = shapes[li + 1]
+        t = g.get("into")
+        if t is not None and any(t in operands(h) for h in out[li + 1:]):
+            raise CompileError(f"layer {li}: writes into tensor {t}, which is read later")
+    out[0]["input_shape"] = shapes[0]
     if out[-1]["kind"] == "pool":
         raise CompileError("the last layer must produce logits, not a pooled map")
     if out[-1]["add"] is not None:
@@ -101,11 +154,56 @@ def geometry(input_shape, specs, links=None, linear=()):
     return out
 
 
+def matmul_geometry(li, m, src, shapes):
+    h, w, c = shapes[src]
+    m = dict(m)
+    b = m.pop("b")
+    if not 0 <= b <= li:
+        raise CompileError(f"layer {li}: reads tensor {b}, which does not exist yet")
+    hb, wb, cb = shapes[b]
+    g = dict(kind="matmul", kh=1, kw=1, s=1, p=0, h=h, w=w, c=c, oh=h, ow=w,
+             src=src, add=None, relu=False, b=b, n=m.pop("n", c), a_off=m.pop("a_off", 0),
+             b_off=m.pop("b_off", 0), b_pix0=m.pop("b_pix0", 0),
+             alpha=float(m.pop("alpha", 1.0)), c0=m.pop("c0", 0), into=m.pop("into", None))
+    g["oc"] = m.pop("b_npix", hb * wb - g["b_pix0"])
+    g["ctot"] = m.pop("ctot", g["c0"] + g["oc"])
+    if m:
+        raise CompileError(f"layer {li}: unknown matmul fields {sorted(m)}")
+    for name in ("n", "a_off", "b_off", "oc", "c0", "ctot"):
+        if g[name] % P:
+            raise CompileError(f"layer {li}: matmul {name} = {g[name]} is not a multiple of {P}")
+    if g["n"] < P or g["a_off"] + g["n"] > c or g["b_off"] + g["n"] > cb:
+        raise CompileError(f"layer {li}: matmul sums over channels outside its operands")
+    if g["oc"] < P or g["b_pix0"] + g["oc"] > hb * wb or g["c0"] + g["oc"] > g["ctot"]:
+        raise CompileError(f"layer {li}: matmul output channels out of range")
+    if g["into"] is not None:
+        if not 0 <= g["into"] <= li or shapes[g["into"]] != (h, w, g["ctot"]):
+            raise CompileError(f"layer {li}: tensor {g['into']} to write into does not "
+                               f"have the output's shape {h}x{w}x{g['ctot']}")
+    return g
+
+
+def transpose_geometry(li, src, shape):
+    """(H, W, C) -> (1, C, H*W). The hardware runs it as a matmul of the
+    identity (C pixels of C channels, generated, not stored) by the tensor,
+    so its window is that of a 1 x C image of C channels."""
+    h, w, c = shape
+    if (h * w) % P or c > 255:
+        raise CompileError(f"layer {li}: transpose needs a multiple of {P} pixels "
+                           "and at most 255 channels")
+    return dict(kind="transpose", kh=1, kw=1, s=1, p=0, oc=h * w, h=1, w=c, c=c,
+                oh=1, ow=c, src=src, add=None, relu=False)
+
+
+def operands(g):
+    """The tensors a layer reads, or (`into`) writes in place."""
+    return [t for t in (g["src"], g["add"], g.get("b"), g.get("into")) if t is not None]
+
+
 def input_is_private(geo):
     """True if only layer 0 reads the network input, so its storage layout
     can be changed freely."""
-    return geo[0]["src"] == 0 and all(g["src"] != 0 and g["add"] != 0 for g in geo[1:]) \
-        and geo[0]["add"] is None
+    return operands(geo[0]) == [0] and all(0 not in operands(g) for g in geo[1:])
 
 
 def im2col(x, g):
@@ -135,11 +233,38 @@ def float_forward(geo, fparams, a):
         if g["kind"] == "pool":
             t.append(pool_windows(x, g).max(3))
             continue
+        if g["kind"] == "matmul":
+            into = None if g["into"] is None else t[g["into"]]
+            t.append(place(g["alpha"] * matmul_op(x, t[g["b"]], g), g, into))
+            continue
+        if g["kind"] == "transpose":
+            t.append(transpose_op(x))
+            continue
         z = im2col(x, g) @ fp[0].T + fp[1]
         if g["add"] is not None:
             z = z + t[g["add"]]
         t.append(np.maximum(z, 0) if g["relu"] else z)
     return t[-1].reshape(len(a), -1)
+
+
+def matmul_op(a, b, g):
+    """sum_r a[.., a_off + r] * b[b_pix0 + j, b_off + r], without alpha."""
+    a = a[..., g["a_off"]:g["a_off"] + g["n"]]
+    b = b.reshape(len(b), -1, b.shape[-1])[:, g["b_pix0"]:g["b_pix0"] + g["oc"],
+                                           g["b_off"]:g["b_off"] + g["n"]]
+    return np.einsum("nyxr,njr->nyxj", a, b)
+
+
+def place(z, g, into):
+    """A matmul's outputs as channels c0.. of its (ctot-channel) tensor."""
+    out = np.zeros(z.shape[:3] + (g["ctot"],), z.dtype) if into is None else into.copy()
+    out[..., g["c0"]:g["c0"] + g["oc"]] = z
+    return out
+
+
+def transpose_op(x):
+    n, h, w, c = x.shape
+    return x.reshape(n, h * w, c).transpose(0, 2, 1).reshape(n, 1, c, h * w)
 
 
 # ------------------------------------------------------------------ rewrites
@@ -239,6 +364,18 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
     for li, spec in enumerate(specs):
         src = links[li][0] if links else li
         c, ex = chans[src], extra[src]
+        if spec[0] in ("matmul", "transpose"):
+            b = spec[1]["b"] if spec[0] == "matmul" else src
+            if ex or extra[b]:
+                raise CompileError(f"layer {li}: a {spec[0]} operand has a channel count "
+                                   "that is not a multiple of 8")
+            if spec[0] == "matmul":
+                m = spec[1]
+                chans.append(m.get("ctot", m.get("c0", 0) + m.get("b_npix", 0)))
+            else:
+                chans.append(0)     # not read by a convolution in practice
+            extra.append(0)
+            continue
         if spec[0] == "pool":
             chans.append(c)
             extra.append(ex)
@@ -264,12 +401,18 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
 
 
 # -------------------------------------------------------------- quantization
-def int_layer(a, g, q, last, skip=None):
+def int_layer(a, g, q, last, skip=None, b=None, into=None):
     """One layer of the integer reference model. `skip` is the shortcut
-    tensor (int8) for a layer that has one."""
+    tensor (int8) for a layer that has one; `b` and `into` are a matmul's
+    other operand and the tensor it writes into."""
     if g["kind"] == "pool":
         return pool_windows(a, g).max(3)
-    acc = im2col(a, g) @ q["w"].T + q["b"]
+    if g["kind"] == "matmul":
+        acc = matmul_op(a, b, g) + q["b"]
+    elif g["kind"] == "transpose":
+        acc = transpose_op(a) + q["b"]
+    else:
+        acc = im2col(a, g) @ q["w"].T + q["b"]
     if np.abs(acc).max() >= 2**31:
         raise CompileError("accumulator overflows 32 bits")
     if last:
@@ -277,7 +420,8 @@ def int_layer(a, g, q, last, skip=None):
     v = acc * q["M"]
     if skip is not None:
         v = v + np.left_shift(skip * q["K"], q["S"] - SKIP_SHIFT)
-    return np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0 if g["relu"] else -128, 127)
+    y = np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0 if g["relu"] else -128, 127)
+    return place(y, g, into) if g["kind"] == "matmul" else y
 
 
 def requant_factor(f, s_min=1):
@@ -309,6 +453,29 @@ def quantize(geo, fparams, calib_a):
             qparams.append(None)
             t.append(int_layer(x, g, None, False))
             scale.append(s_in)
+            continue
+        if g["kind"] in ("matmul", "transpose"):
+            oc = g["oc"]
+            q = dict(w=None, b=np.zeros(oc, np.int64), M=np.full(oc, 1 << SKIP_SHIFT),
+                     S=np.full(oc, SKIP_SHIFT), K=0)
+            s_out = s_in                    # a transpose is exact
+            b = into = None
+            if g["kind"] == "matmul":
+                b = t[g["b"]]
+                into = None if g["into"] is None else t[g["into"]]
+                f = g["alpha"] * s_in * scale[g["b"]]
+                if into is not None:        # the heads share one scale
+                    s_out = scale[g["into"]]
+                else:
+                    s_out = np.percentile(np.abs(matmul_op(x, b, g) * f), 99.9) / 127
+                    if s_out <= 0:
+                        raise CompileError(f"layer {li}: every activation is zero on the "
+                                           "calibration data")
+                m, sh = requant_factor(f / s_out)
+                q["M"][:], q["S"][:] = m, sh
+            t.append(int_layer(x, g, q, False, None, b, into))
+            scale.append(s_out)
+            qparams.append(q)
             continue
         w, b = fp
         oc = g["oc"]
@@ -348,7 +515,9 @@ def golden(geo, qparams, a):
     t = [a.astype(np.int64)]
     for li, (g, q) in enumerate(zip(geo, qparams)):
         skip = None if g["add"] is None else t[g["add"]]
-        t.append(int_layer(t[g["src"]], g, q, li == len(geo) - 1, skip))
+        b = None if g.get("b") is None else t[g["b"]]
+        into = None if g.get("into") is None else t[g["into"]]
+        t.append(int_layer(t[g["src"]], g, q, li == len(geo) - 1, skip, b, into))
     logits = t[-1].reshape(len(a), -1)
     return logits, logits.argmax(1)
 
@@ -380,8 +549,10 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("out_w", 8), ("out_h", 8), ("out_ch", 12), ("w_base", 20),
               ("b_base", 12), ("pool", 1), ("last", 1),
               ("src_buf", 2), ("dst_buf", 2), ("skip_buf", 2), ("skip_en", 1),
-              ("skip_mult", 16), ("lin", 1)]
-CFG_BITS = 208
+              ("skip_mult", 16), ("lin", 1), ("wsrc_en", 1), ("wsrc_buf", 2),
+              ("w_cstride", 12), ("eye", 1), ("dst_base", 12), ("dst_pstride", 12),
+              ("skip_base", 12)]
+CFG_BITS = 256
 
 
 def cfg_word(layer, **fields):
@@ -409,11 +580,21 @@ def cfg_field(word, name):
 
 def weight_segments(cfg, n_weights):
     """(first word, word count) of each layer's weights. A layer's weights
-    run up to the next layer's w_base; pooling layers have none. A design that
-    holds one layer's weights at a time (the FPGA wrapper with the weights in
-    SDRAM) loads these before the layer runs."""
-    bases = [cfg_field(c, "w_base") for c in cfg] + [n_weights]
-    return [(bases[i], bases[i + 1] - bases[i]) for i in range(len(cfg))]
+    run up to the next w_base in the weight memory; pooling layers have none,
+    nor do layers whose w operand is an activation (their w_base is an
+    address in a buffer). A design that holds one layer's weights at a time
+    (the FPGA wrapper with the weights in SDRAM) loads these before the layer
+    runs."""
+    segs = []
+    for i, c in enumerate(cfg):
+        base = cfg_field(c, "w_base")
+        if cfg_field(c, "wsrc_en"):
+            segs.append((base, 0))
+            continue
+        nxt = next((cfg_field(d, "w_base") for d in cfg[i + 1:]
+                    if not cfg_field(d, "wsrc_en")), n_weights)
+        segs.append((base, nxt - base))
+    return segs
 
 
 def compile_program(geo, qparams):
@@ -424,27 +605,59 @@ def compile_program(geo, qparams):
     convolution reads every word of a pixel; pooling reads one word per pixel
     and is repeated for each word of the output pixel. `org` is the address of
     the first window's first word, which is negative (two's complement) when
-    the layer is padded; out-of-image words are zeroed by the hardware."""
+    the layer is padded; out-of-image words are zeroed by the hardware.
+    A matmul is a 1x1 convolution whose kernels are pixels of another stored
+    tensor (`wsrc_en`); a transpose is one whose input is the identity
+    (`eye`)."""
     weights, params, cfg = [], [], []
     n_w = n_p = 0
-    buf = allocate_buffers(geo)
+    loc = allocate(geo)
+    words = tensor_words(geo)
+
+    def cw_of(t):                              # words per pixel of tensor t
+        if t == 0 and geo[0].get("ovl"):
+            return 1
+        h, w, _ = geo[0]["input_shape"] if t == 0 else geo[t - 1]["out_shape"]
+        return words[t] // (h * w)
+
     for li, (g, q) in enumerate(zip(geo, qparams)):
         last = li == len(geo) - 1
         cw = -(-g["c"] // P)                   # words per input pixel
         has_skip = g["add"] is not None
+        sbuf, sbase = loc[g["src"]]
+        dbuf, dbase = (0, 0) if last else loc[li + 1]
         common = dict(step_x=g["s"] * cw, step_y=g["s"] * g["w"] * cw,
                       out_w=g["ow"], out_h=g["oh"], w_base=n_w, b_base=n_p,
-                      last=int(last), src_buf=buf[g["src"]],
-                      dst_buf=0 if last else buf[li + 1],
-                      skip_buf=buf[g["add"]] if has_skip else 0,
+                      last=int(last), src_buf=sbuf, dst_buf=dbuf,
+                      skip_buf=loc[g["add"]][0] if has_skip else 0,
+                      skip_base=loc[g["add"]][1] if has_skip else 0,
                       skip_en=int(has_skip), skip_mult=q["K"] if has_skip else 0,
-                      lin=int(g["kind"] != "pool" and not last and not g["relu"]))
+                      lin=int(g["kind"] != "pool" and not last and not g["relu"]),
+                      wsrc_en=0, wsrc_buf=0, w_cstride=0, eye=0,
+                      dst_base=dbase, dst_pstride=0 if last else cw_of(li + 1))
         if g["kind"] == "pool":
             cfg.append(cfg_word(
                 li, kw=g["kw"], kh=g["kh"], rd_words=1, pix_step=cw,
-                row_step=(g["w"] - g["kw"] + 1) * cw, org=0,
+                row_step=(g["w"] - g["kw"] + 1) * cw, org=sbase,
                 in_w=g["w"], in_h=g["h"], pad=0, stride=g["s"],
                 out_ch=cw, pool=1, **common))
+            continue
+        if g["kind"] in ("matmul", "transpose"):
+            if g["kind"] == "matmul":
+                bt = g["b"]
+                window = dict(rd_words=g["n"] // P, org=sbase + g["a_off"] // P,
+                              in_w=g["w"], in_h=g["h"])
+                common.update(dst_base=dbase + g["c0"] // P,
+                              w_base=loc[bt][1] + g["b_pix0"] * cw_of(bt) + g["b_off"] // P)
+            else:
+                bt = g["src"]
+                window = dict(rd_words=cw, org=0, in_w=g["w"], in_h=1)
+                common.update(eye=1, w_base=loc[bt][1])
+            common.update(wsrc_en=1, wsrc_buf=loc[bt][0], w_cstride=cw_of(bt))
+            cfg.append(cfg_word(li, kw=1, kh=1, pix_step=1, row_step=1, pad=0, stride=1,
+                                out_ch=g["oc"], pool=0, **window, **common))
+            params.append((q["b"] & 0xFFFFFFFF) | (q["M"] << 32) | (q["S"] << 48))
+            n_p += g["oc"]
             continue
         w = q["w"].reshape(g["oc"], g["kh"], g["kw"], g["c"])
         if g.get("ovl"):
@@ -454,7 +667,7 @@ def compile_program(geo, qparams):
             wp, hp = g["w"] + 2 * g["p"], g["h"] + 2 * g["p"]
             kwp = -(-g["kw"] // n)
             window = dict(kw=kwp, kh=g["kh"], rd_words=1, pix_step=n,
-                          row_step=wp - (kwp - 1) * n, org=0,
+                          row_step=wp - (kwp - 1) * n, org=sbase,
                           in_w=wp, in_h=hp, pad=0, stride=g["s"])
             common.update(step_x=g["s"], step_y=g["s"] * wp)
             w = np.pad(w, ((0, 0), (0, 0), (0, kwp * n - g["kw"]), (0, 0)))
@@ -462,7 +675,7 @@ def compile_program(geo, qparams):
         elif g["kind"] == "fc":
             # one "pixel" that is the whole input
             window = dict(kw=1, kh=1, rd_words=g["h"] * g["w"] * cw, pix_step=1,
-                          row_step=1, org=0, in_w=1, in_h=1, pad=0, stride=1)
+                          row_step=1, org=sbase, in_w=1, in_h=1, pad=0, stride=1)
         else:
             if g["oc"] % P and not last:
                 raise CompileError(f"layer {li}: convolution has {g['oc']} output "
@@ -470,62 +683,108 @@ def compile_program(geo, qparams):
                                    "(pad_conv_channels does this)")
             window = dict(kw=g["kw"], kh=g["kh"], rd_words=cw, pix_step=1,
                           row_step=(g["w"] - g["kw"]) * cw + 1,
-                          org=(-(g["p"] * g["w"] + g["p"]) * cw) & 0xFFFF,
+                          org=(sbase - (g["p"] * g["w"] + g["p"]) * cw) & 0xFFFF,
                           in_w=g["w"], in_h=g["h"], pad=g["p"], stride=g["s"])
-        cfg.append(cfg_word(li, out_ch=g["oc"], pool=0, **window, **common))
         w_words = pack_words(pad_c(w).reshape(g["oc"], -1))
+        common.update(w_cstride=len(w_words) // g["oc"])
+        cfg.append(cfg_word(li, out_ch=g["oc"], pool=0, **window, **common))
         weights.append(w_words)
         # per-output parameter word: bias, multiplier M, shift S
         params.append((q["b"] & 0xFFFFFFFF) | (q["M"] << 32) | (q["S"] << 48))
         n_w += len(w_words)
         n_p += g["oc"]
-    return np.concatenate(weights), np.concatenate(params), cfg
+    weights = np.concatenate(weights) if weights else np.zeros(0, np.uint64)
+    return weights, np.concatenate(params), cfg
 
 
 def tensor_words(geo):
     """Memory words of every tensor: the input, then each layer's output."""
-    g0 = next(g for g in geo if g["src"] == 0)
-    words = [g0["h"] * g0["w"] * -(-g0["c"] // P)]
+    h, w, c = geo[0]["input_shape"]
+    words = [h * w * -(-c // P)]
     if geo[0].get("ovl"):      # stored with its padding, one word per position
         words[0] = (geo[0]["h"] + 2 * geo[0]["p"]) * (geo[0]["w"] + 2 * geo[0]["p"])
-    return words + [g["oh"] * g["ow"] * -(-g["oc"] // P) for g in geo]
+    return words + [g["out_shape"][0] * g["out_shape"][1] * -(-g["out_shape"][2] // P)
+                    for g in geo]
+
+
+def allocate(geo):
+    """Place every stored tensor in one of the N_BUF activation buffers, at
+    some address. The input is in buffer 0 at address 0. Constraints: tensors
+    alive at the same time do not overlap, and the tensors one layer reads
+    and writes (source, shortcut, matmul operand, output) are in different
+    buffers, because each buffer is one single-port memory. A matmul with
+    `into` writes into that tensor's storage. Among the places that fit, the
+    one with the lowest end address wins, then the lowest buffer, so a plain
+    chain alternates between buffers 0 and 1. Returns (buffer, address) per
+    tensor, None for the logits."""
+    n = len(geo)
+    words = tensor_words(geo)
+    root = list(range(n + 1))
+    for li, g in enumerate(geo):
+        if g.get("into") is not None:
+            root[li + 1] = root[g["into"]]
+    life = {}                                  # root -> (first, last) layer
+
+    def touch(t, li):
+        r = root[t]
+        lo, hi = life.get(r, (li, li))
+        life[r] = (min(lo, li), max(hi, li))
+    touch(0, -1)
+    conflict = {}
+    for li, g in enumerate(geo):
+        reads = [t for t in (g["src"], g["add"], g.get("b")) if t is not None]
+        for t in operands(g):
+            touch(t, li)
+        ops = [root[t] for t in reads]
+        if li < n - 1:
+            touch(li + 1, li)
+            ops.append(root[li + 1])
+        if len(set(ops)) < len(ops):
+            raise CompileError(f"layer {li}: uses one stored tensor in two roles at once; "
+                               "each buffer has one port")
+        for r in ops:
+            conflict.setdefault(r, set()).update(o for o in ops if o != r)
+    place = {0: (0, 0)}
+    for t in range(1, n):
+        if root[t] != t:
+            continue
+        lo, hi = life[t]
+        forbidden = {place[o][0] for o in conflict.get(t, ()) if o in place}
+        best = None
+        for b in range(N_BUF):
+            if b in forbidden:
+                continue
+            used = sorted((place[o][1], place[o][1] + words[o]) for o in place
+                          if place[o][0] == b and life[o][0] <= hi and lo <= life[o][1])
+            base = 0
+            for s0, e0 in used:
+                if base + words[t] <= s0:
+                    break
+                base = max(base, e0)
+            if best is None or (base + words[t], b) < (best[1] + words[t], best[0]):
+                best = (b, base)
+        if best is None:
+            raise CompileError(f"layer {t - 1}: no activation buffer is free for its output")
+        place[t] = best
+    return [place[root[t]] for t in range(n)] + [None]
 
 
 def allocate_buffers(geo):
-    """Assign every stored tensor to one of the N_BUF activation buffers.
-    A buffer can be reused once nothing later reads the tensor in it. The
-    input is in buffer 0; a plain chain alternates between buffers 0 and 1.
-    Returns the buffer of each tensor (None for the logits)."""
-    n = len(geo)
-    last_use = [0] * (n + 1)
-    for li, g in enumerate(geo):
-        last_use[g["src"]] = li
-        if g["add"] is not None:
-            last_use[g["add"]] = li
-    buf = [0] + [None] * n
-    holder = {0: 0}                           # buffer -> tensor it holds
-    for li in range(n - 1):                   # the last layer stores nothing
-        busy = {b for b, t in holder.items() if last_use[t] >= li}
-        free = [b for b in range(N_BUF) if b not in busy]
-        if not free:
-            raise CompileError(f"layer {li}: more than {N_BUF} feature maps must be kept "
-                               "at once; the accelerator has that many buffers")
-        buf[li + 1] = free[0]
-        holder[free[0]] = li + 1
-    return buf
+    """The buffer of each tensor (see `allocate`)."""
+    return [None if p is None else p[0] for p in allocate(geo)]
 
 
 def requirements(geo, weights, params):
     """What the network needs from the hardware."""
     words = tensor_words(geo)
-    buf = allocate_buffers(geo)
+    loc = allocate(geo)
     sizes = [1] * N_BUF
-    for t, b in enumerate(buf):
-        if b is not None:
-            sizes[b] = max(sizes[b], words[t])
-    return dict(layers=len(geo), weight_words=len(weights), param_words=len(params),
+    for t, p in enumerate(loc):
+        if p is not None:
+            sizes[p[0]] = max(sizes[p[0]], p[1] + words[t])
+    return dict(layers=len(geo), weight_words=max(1, len(weights)), param_words=len(params),
                 act_words=max(sizes), bufa_words=sizes[0], bufb_words=sizes[1],
-                bufc_words=sizes[2], in_words=words[0],
+                bufc_words=sizes[2], bufd_words=sizes[3], in_words=words[0],
                 n_out=geo[-1]["oh"] * geo[-1]["ow"] * geo[-1]["oc"])
 
 
@@ -535,7 +794,7 @@ def check_limits(req, limits=LIMITS):
     if req["layers"] > limits["MAX_LAYERS"]:
         problems.append(f"{req['layers']} layers, the layer table holds {limits['MAX_LAYERS']}")
     for what, key, aw in [("weight words", "weight_words", "W_AW"),
-                          ("activation words in one feature map", "act_words", "A_AW"),
+                          ("activation words in one buffer", "act_words", "A_AW"),
                           ("parameter words", "param_words", "B_AW")]:
         if req[key] > (1 << limits[aw]):
             need = int(np.ceil(np.log2(req[key])))
@@ -570,6 +829,7 @@ def write_net_params(out, req):
         f"localparam int NET_A_WORDS  = {req['bufa_words']};",
         f"localparam int NET_B_WORDS  = {req['bufb_words']};",
         f"localparam int NET_C_WORDS  = {req['bufc_words']};",
+        f"localparam int NET_D_WORDS  = {req['bufd_words']};",
         f"localparam int NET_W_AW     = {aw(req['weight_words'])};",
         f"localparam int NET_P_AW     = {aw(req['param_words'])};",
         f"localparam int NET_A_AW     = {aw(req['act_words'])};",
@@ -592,6 +852,8 @@ def cycles(geo):
         outs = g["oh"] * g["ow"]
         if g["kind"] == "pool":
             total += outs * cw * g["kh"] * g["kw"]
+        elif g["kind"] == "matmul":
+            total += outs * g["oc"] * g["n"] // P
         elif g.get("ovl"):
             total += outs * g["oc"] * g["kh"] * -(-g["kw"] // g["ovl"])
         else:

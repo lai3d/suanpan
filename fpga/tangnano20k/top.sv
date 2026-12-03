@@ -170,7 +170,7 @@ module top #(
     // ------------------------------------------------------------ ROMs
     // With the weights in SDRAM there is no demo, so no demo image either.
     localparam int IMG_DEPTH = SDRAM ? 1 : IN_WORDS;
-    logic [207:0] cfg_rom  [0:15];
+    logic [255:0] cfg_rom  [0:15];
     logic [63:0]  img_rom  [0:IMG_DEPTH-1];
     logic [39:0]  wseg_rom [0:15];     // {first word, word count} per layer
     initial begin
@@ -182,7 +182,7 @@ module top #(
     // ----------------------------------------------------- accelerator
     logic         cfg_we, in_we, start, busy, done, logit_valid;
     logic [3:0]   cfg_addr;
-    logic [207:0] cfg_data;
+    logic [255:0] cfg_data;
     logic [A_AW-1:0] in_addr;
     logic [63:0]  in_data;
     logic [7:0]   class_idx, logit_idx;
@@ -201,7 +201,7 @@ module top #(
     nn_accel #(
         .W_AW(WM_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
         .W_DEPTH(WM_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
-        .BUFC_DEPTH(NET_C_WORDS), .B_DEPTH(NET_P_WORDS),
+        .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS),
         .W_EXT(SDRAM),
         .W_FILE(SDRAM ? "" : NET_WEIGHTS_FILE),
         .B_FILE(NET_PARAMS_FILE)

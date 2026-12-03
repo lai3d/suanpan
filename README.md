@@ -123,8 +123,9 @@ What the compiler does:
   input; an even-sized stride-2 first convolution is moved onto a
   space-to-depth input; a first convolution over few channels reads an
   overlap-packed input.
-- **Allocates** the three activation buffers, keeping a tensor until its last
-  reader has run.
+- **Allocates** the four activation buffers: every tensor gets a buffer and
+  an address in it, is kept until its last reader has run, and never shares a
+  buffer with another operand of a layer that touches it.
 - **Quantizes** to INT8 after training, using calibration images.
 - **Checks** the result against the hardware's capacity and refuses, with a
   message naming the limit, when the network does not fit.
@@ -149,8 +150,8 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 22,820 combinational + 1,616 flip-flops |
-| Logic area | 158,536 µm² (0.159 mm²), 26% of it sequential |
+| Standard cells | 23,963 combinational + 1,729 flip-flops |
+| Logic area | 168,169 µm² (0.168 mm²), 26% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
 | Memory as configured | 1,473 kbit: weights 1,049 kbit, 3 × 131 kbit activations, 28 kbit parameters, 3 kbit layer table |
@@ -180,7 +181,8 @@ comparable.
 | 7. Larger memories (2,048-word buffers, 256 parameter words) | 2.6 ns | 142,457 µm² | 6,379 | 11,355 |
 | 8. Overlap-packed input (compiler only, same hardware) | 2.6 ns | 142,457 µm² | 6,379 | 8,651 |
 | 9. Residual connections (third buffer, shortcut add, 16 layers) | 2.6 ns | 157,263 µm² | 6,379 | 8,651 |
-| 10. Current: layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
+| 10. Layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
+| 11. Current: products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -222,6 +224,17 @@ What each step changed in the RTL:
   signed. This is the first step towards transformers, whose residual stream
   and Q, K, V are signed. Synthesized with the same Yosys, the previous
   version is 157,616 µm² and 2.61 ns, so the change costs about 900 µm².
+
+- **11**: the second operand of the multipliers can be read from an
+  activation buffer instead of the weight memory, kernels `w_cstride` words
+  apart, so a layer multiplies two activations: Q·Kᵀ, and attention·V
+  (one head at a time, by choosing the channels and the pixels each side
+  reads). With `eye` the first operand is the identity matrix, generated
+  instead of read, which writes the second operand transposed (Vᵀ, exactly).
+  Outputs are written from `dst_base` with `dst_pstride` words per pixel, so
+  each head writes its channels of one concatenated tensor, and the shortcut
+  is read from `skip_base`. A fourth buffer; every buffer can hold several
+  tensors. The layer table grows to 256 bits. Logic grows by 6%.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -376,7 +389,10 @@ What has and has not been checked:
   network in the table over the UART, and every class and every logit matched
   the golden model. So did all 200 test inputs of `build/restest`, the small
   random residual network, which covers the shortcut path and the third
-  buffer on hardware (7,979 cycles on the board, as in simulation).
+  buffer on hardware (7,979 cycles on the board, as in simulation), and 100
+  test inputs of `build/attntest`, two-head attention without softmax
+  (products of two activations, a transpose, heads written into one tensor;
+  4,859 cycles on the board, as in simulation).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -454,9 +470,12 @@ flowchart LR
     ctrl -. zero out-of-image words .-> reg0
 ```
 
-There are three activation buffers. Each layer reads one and writes another,
-as the layer table says; a plain chain alternates between A and B, and the
-third is what lets a residual block keep its input while two layers run.
+There are four activation buffers. Each layer reads one and writes another,
+as the layer table says, and may read a shortcut from a third and its second
+multiplier operand from a fourth; a buffer can hold several tensors at
+different addresses. A plain chain alternates between A and B; the others
+let a residual block keep its input while two layers run, and attention keep
+Q, K, V, the scores and the heads' outputs.
 
 ### How layers are executed
 
@@ -484,12 +503,17 @@ expressed.
 
 - **Residual connections** are folded into the convolution they follow: as
   that layer's sums are requantized, the matching byte of the shortcut tensor
-  is read from a third buffer, scaled to the output's scale, and added before
+  is read from another buffer, scaled to the output's scale, and added before
   the clamp.
+- **Matrix products of two activations** (attention) are 1x1 convolutions
+  whose kernels are pixels of another stored tensor: for Q·Kᵀ each output
+  channel is a token of K. A head reads a slice of the channels on both
+  sides. A **transpose** is the same with the identity as input, and is
+  exact.
 
-Limits: pooling is max only; a network has at most 16 layers and at most
-three feature maps alive at once; a shortcut is a stored tensor, added
-before the clamp; convolution
+Limits: pooling is max only; a network has at most 16 layers; the four
+buffers hold 2,048 words each; a shortcut is a stored tensor, added before
+the clamp; there is no softmax or LayerNorm yet; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 

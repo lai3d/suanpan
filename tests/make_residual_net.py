@@ -4,10 +4,13 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py          # writes build/restest/
     make sim MEM=build/restest N=200
     python tests/make_residual_net.py --signed # writes build/signtest/
+    python tests/make_residual_net.py --attn   # writes build/attntest/
 
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
-signed values.
+signed values. --attn builds two-head attention without softmax
+(tests/test_compiler.py, attention_net): products of two activations, a
+transpose, and heads written into one tensor.
 
 It is not trained: the point is that the RTL matches the golden model on a
 network where a tensor must be kept while two layers run and then added in.
@@ -24,7 +27,21 @@ sys.path.insert(0, str(ROOT / "tests"))
 import test_compiler as tc  # noqa: E402
 
 
+def attn():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    out = ROOT / "build" / "attntest"
+    shape, specs, fparams, links, linear = tc.attention_net()
+    geo = nnc.geometry(shape, specs, links, linear)
+    rng = np.random.default_rng(7)
+    q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300,) + shape))
+    info = nnc.export(out, geo, q, rng.integers(0, 128, (200,) + shape))
+    print(f"wrote {out}: {info['mac_cycles']} MAC cycles per inference")
+
+
 def main():
+    if "--attn" in sys.argv[1:]:
+        return attn()
     signed = "--signed" in sys.argv[1:]
     out = ROOT / "build" / ("signtest" if signed else "restest")
     out.mkdir(parents=True, exist_ok=True)
