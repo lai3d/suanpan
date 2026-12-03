@@ -36,8 +36,16 @@
 //   'C'                         -> uint32, little-endian: clock cycles the
 //                                  accelerator was busy in the latest run
 //   'H'                         -> uint32, little-endian: the clock, in Hz
+//   'L'                         -> uint32, little-endian: of those cycles,
+//                                  the ones spent waiting for a layer's
+//                                  weights from SDRAM (0 without SDRAM)
+//   'T' + 2 bytes               -> 'K'   tok_pos for the following runs
+//         (little-endian; 0 after reset and for the demo image): the
+//         position of the token in a decoder with a KV cache
 //   'W' + NET_W_WORDS*8 bytes   -> 'K'                       (SDRAM = 1 only)
 //         the weights, in weights.hex order, 8 bytes little-endian each
+// The class byte is the argmax of up to 256 outputs; the LEDs show its low
+// four bits.
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
 // byte cannot leave the receiver out of step for good.
 //
@@ -181,6 +189,7 @@ module top #(
 
     // ----------------------------------------------------- accelerator
     logic         cfg_we, in_we, start, busy, done, logit_valid;
+    logic [11:0]  tpos;            // tok_pos, set with 'T'
     logic [5:0]   cfg_addr;
     logic [255:0] cfg_data;
     logic [A_AW-1:0] in_addr;
@@ -211,7 +220,7 @@ module top #(
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
-        .start, .tok_pos(12'd0), .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
+        .start, .tok_pos(tpos), .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
 
@@ -305,29 +314,39 @@ module top #(
     end
 
     // logits of the latest run, for the UART reply
-    logic [31:0] logit_mem [0:15];
-    always_ff @(posedge clk) if (logit_valid) logit_mem[logit_idx[3:0]] <= logit_data;
+    localparam int LG_AW = N_OUT > 1 ? $clog2(N_OUT) : 1;
+    logic [31:0] logit_mem [0:N_OUT-1];
+    always_ff @(posedge clk) if (logit_valid) logit_mem[logit_idx[LG_AW-1:0]] <= logit_data;
 
-    // busy cycles of the latest run, measured the way tb_nn_accel does
-    logic [31:0] run_cycles;
-    logic [31:0] qword;        // 'C' / 'H' reply
+    // busy cycles of the latest run, measured the way tb_nn_accel does, and
+    // those of them spent loading a layer's weights from SDRAM (the
+    // accelerator waits in S_WWAIT meanwhile)
+    logic [31:0] run_cycles, load_cycles;
+    logic [31:0] qword;        // 'C' / 'H' / 'L' reply
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)     run_cycles <= '0;
-        else if (start) run_cycles <= '0;
-        else if (busy)  run_cycles <= run_cycles + 1'b1;
+        if (!rst_n) begin
+            run_cycles  <= '0;
+            load_cycles <= '0;
+        end else if (start) begin
+            run_cycles  <= '0;
+            load_cycles <= '0;
+        end else if (busy) begin
+            run_cycles  <= run_cycles + 1'b1;
+            if (wl_wait) load_cycles <= load_cycles + 1'b1;
+        end
     end
 
     // ------------------------------------------------------- sequencer
     typedef enum logic [3:0] {
         T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG, T_CYC,
-        T_WRX, T_WACK
+        T_WRX, T_WACK, T_TRX
     } tstate_t;
     tstate_t     tstate;
     logic [11:0] cnt;          // layer index, then input word index
     logic [63:0] pixel;        // synchronous ROM read
     logic        pixel_v;
     logic [A_AW-1:0] pixel_addr;
-    logic [3:0]  result;
+    logic [7:0]  result;
     logic        have_result;
     logic        from_uart;    // the run in progress was requested over UART
 
@@ -347,12 +366,13 @@ module top #(
 
     // UART reply: byte 0 is the class, then N_OUT little-endian int32
     localparam int REPLY_LEN = 1 + 4 * N_OUT;
-    logic [6:0]  rcnt;
-    logic [6:0]  ridx;
+    localparam int RC_W = $clog2(REPLY_LEN + 1);   // at least LG_AW + 2
+    logic [RC_W-1:0] rcnt;
+    logic [RC_W-1:0] ridx;
     logic [31:0] rword;
     logic [7:0]  rbyte;
-    assign ridx  = rcnt - 7'd1;
-    assign rword = logit_mem[ridx[5:2]];
+    assign ridx  = rcnt - 1'b1;
+    assign rword = logit_mem[ridx[LG_AW+1:2]];
     always_comb begin
         case (ridx[1:0])
             2'd0:    rbyte = rword[7:0];
@@ -360,7 +380,7 @@ module top #(
             2'd2:    rbyte = rword[23:16];
             default: rbyte = rword[31:24];
         endcase
-        if (rcnt == '0) rbyte = {4'd0, result};
+        if (rcnt == '0) rbyte = result;
     end
 
     always_ff @(posedge clk) pixel <= img_rom[cnt[$clog2(IN_WORDS)-1:0]];
@@ -380,6 +400,7 @@ module top #(
             pixel_v     <= 1'b0;
             pixel_addr  <= '0;
             result      <= '0;
+            tpos        <= '0;
             have_result <= 1'b0;
             from_uart   <= 1'b0;
             wsh         <= '0;
@@ -429,7 +450,7 @@ module top #(
                 T_START: tstate <= T_WAIT;
 
                 T_WAIT: if (done) begin
-                    result      <= class_idx[3:0];
+                    result      <= class_idx;
                     have_result <= 1'b1;
                     rcnt        <= '0;
                     if (from_uart) tstate <= T_REPLY;
@@ -439,14 +460,15 @@ module top #(
                 T_REPLY: if (tx_ready && !tx_valid) begin
                     tx_data  <= rbyte;
                     tx_valid <= 1'b1;
-                    rcnt     <= rcnt + 7'd1;
-                    if (rcnt == 7'(REPLY_LEN - 1)) tstate <= T_IDLE;
+                    rcnt     <= rcnt + 1'b1;
+                    if (rcnt == ($bits(rcnt))'(REPLY_LEN - 1)) tstate <= T_IDLE;
                 end
 
                 T_IDLE: begin
                     if (rerun && !flash_ok) begin
                         have_result <= 1'b0;
                         from_uart   <= 1'b0;
+                        tpos        <= '0;               // the demo image
                         cnt         <= '0;
                         tstate      <= T_CFG;
                     end else if (rx_valid && rx_data == "P") begin
@@ -459,6 +481,14 @@ module top #(
                         rcnt   <= '0;
                         qword  <= 32'(CLK_HZ);
                         tstate <= T_CYC;
+                    end else if (rx_valid && rx_data == "L") begin
+                        rcnt   <= '0;
+                        qword  <= load_cycles;
+                        tstate <= T_CYC;
+                    end else if (rx_valid && rx_data == "T") begin
+                        bcnt   <= '0;
+                        tcnt   <= '0;
+                        tstate <= T_TRX;
                     end else if (SDRAM && sd_init_done && rx_valid && rx_data == "W") begin
                         ubcnt   <= '0;
                         up_next <= '0;
@@ -487,6 +517,23 @@ module top #(
                             uw_data <= {rx_data, wsh[63:8]};
                             cnt     <= cnt + 1'b1;
                             if (cnt == 12'(IN_WORDS - 1)) tstate <= T_START;
+                        end
+                    end else if (tcnt == ($bits(tcnt))'(RX_TIMEOUT)) begin
+                        tstate <= T_IDLE;                // stalled: drop the command
+                    end
+                end
+
+                // tok_pos: two bytes, low first
+                T_TRX: begin
+                    tcnt <= tcnt + 1'b1;
+                    if (rx_valid) begin
+                        tcnt <= '0;
+                        bcnt <= bcnt + 3'd1;
+                        if (bcnt == 3'd0) begin
+                            wsh[7:0] <= rx_data;
+                        end else begin
+                            tpos   <= {rx_data[3:0], wsh[7:0]};
+                            tstate <= T_PONG;
                         end
                     end else if (tcnt == ($bits(tcnt))'(RX_TIMEOUT)) begin
                         tstate <= T_IDLE;                // stalled: drop the command
@@ -536,8 +583,8 @@ module top #(
                         default: tx_data <= qword[31:24];
                     endcase
                     tx_valid <= 1'b1;
-                    rcnt     <= rcnt + 7'd1;
-                    if (rcnt == 7'd3) tstate <= T_IDLE;
+                    rcnt     <= rcnt + 1'b1;
+                    if (rcnt == ($bits(rcnt))'(3)) tstate <= T_IDLE;
                 end
 
                 default: tstate <= T_CFG;
@@ -698,5 +745,5 @@ module top #(
         end
     end
 
-    assign led = ~{have_result, busy, result};
+    assign led = ~{have_result, busy, result[3:0]};
 endmodule

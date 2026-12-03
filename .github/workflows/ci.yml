@@ -154,6 +154,7 @@ jobs:
           make fpga-sim PY=python NET=build/restest SDRAM=1 FLASH_DATA=1
           make fpga-sim PY=python NET=build/vittest
           make fpga-sim PY=python NET=build/normtest
+          make fpga-sim PY=python NET=build/charlm SDRAM=1 FPGA_N=3
           make flash-sim
 
   # The gate-level simulation alone takes about 20 minutes, so it runs as a
@@ -196,3 +197,9 @@ jobs:
 
       - name: FPGA build and gate-level simulation (Tang Nano 20K)
         run: make fpga-gatesim PY=python
+
+      # here rather than in verify, which is closer to its time limit
+      - name: FPGA build of the character-level language model, weights in SDRAM (place and route only)
+        run: |
+          make charlm PY=python
+          make fpga PY=python NET=build/charlm SDRAM=1

@@ -3,9 +3,14 @@
 //
 //   power-on        LEDs show the golden class of the demo image
 //   ping            'P' -> 'K'
-//   images over UART (N of them): class and every logit match the golden model
+//   images over UART (N of them): class and every logit match the golden model;
+//                   each is preceded by 'T' and its tok_pos (tokpos.hex), so
+//                   a decoder with a KV cache runs its tokens in order. With
+//                   SDRAM they start at image 0, otherwise at image 1 (image
+//                   0 is the demo image, already run at power-on)
 //   cycle count     'C' returns the busy cycles of the latest run, counted
-//                   here from the busy LED
+//                   here from the busy LED; 'L' those of them spent loading
+//                   weights from SDRAM (0 without SDRAM)
 //   clock           'H' returns the clock frequency
 //   stalled image   a truncated command is dropped and the link recovers
 //   button          re-runs the demo image
@@ -43,7 +48,7 @@ module tb_fpga_top;
     `include "net_params.vh"
     localparam int IN_WORDS = NET_IN_WORDS;
     localparam int N_OUT    = NET_N_OUT;
-    localparam int MAX_N    = 16;
+    localparam int MAX_N    = 1024;
 
 `ifndef CLK_MHZ
 `define CLK_MHZ 54
@@ -106,6 +111,7 @@ module tb_fpga_top;
     logic [63:0] images   [0:MAX_N*IN_WORDS-1];
     logic [7:0]  g_class  [0:MAX_N-1];
     logic [31:0] g_logits [0:MAX_N*N_OUT-1];
+    logic [11:0] tokpos   [0:MAX_N-1];
     int cpb, n, errors = 0;
 
     // cycles with the busy LED (led[4], active low) lit, since the last clear
@@ -149,10 +155,26 @@ module tb_fpga_top;
         end else $display("%0s: ping ok", what);
     endtask
 
+    task automatic set_tokpos(input int idx);
+        logic [7:0] b; logic ok;
+        fork
+            begin
+                send_byte("T");
+                send_byte(tokpos[idx][7:0]);
+                send_byte({4'd0, tokpos[idx][11:8]});
+            end
+            recv_byte(b, ok, 80 * cpb + 2000);
+        join
+        if (!ok || b !== "K") begin
+            $display("FAIL: 'T' %0d answered %0h ok=%0d", tokpos[idx], b, ok); errors++;
+        end
+    endtask
+
     task automatic classify(input int idx);
         logic [7:0] b, cls; logic ok;
         logic [31:0] lg;
         int bad = 0;
+        set_tokpos(idx);
         send_byte("I");
         for (int w = 0; w < IN_WORDS; w++)
             for (int k = 0; k < 8; k++) send_byte(images[idx*IN_WORDS + w][k*8 +: 8]);
@@ -178,29 +200,40 @@ module tb_fpga_top;
             $display("FAIL: image %0d: class %0d (golden %0d), %0d bad logit bytes/values, LEDs %0d",
                      idx, cls, g_class[idx], bad, ~led[3:0]);
             errors++;
-        end else $display("image %0d %0s: class %0d, %0d logits match", idx, how, cls, N_OUT);
+        end else $display("image %0d %0s (tok_pos %0d): class %0d, %0d logits match",
+                          idx, how, tokpos[idx], cls, N_OUT);
     endtask
 
     task automatic clear_busy();
         busy_clear = 1; @(posedge clk); #1 busy_clear = 0;
     endtask
 
-    task automatic check_cycles(input string what);
+    task automatic query(input logic [7:0] cmd, output logic [31:0] c, output int bad);
         logic [7:0] b; logic ok;
-        logic [31:0] c;
-        int bad = 0;
+        bad = 0;
         fork
-            send_byte("C");
+            send_byte(cmd);
             for (int k = 0; k < 4; k++) begin
                 recv_byte(b, ok, 40 * cpb + 2000);
                 if (!ok) bad++;
                 c[k*8 +: 8] = b;
             end
         join
+    endtask
+
+    task automatic check_cycles(input string what);
+        logic [31:0] c, l;
+        int bad, bad_l;
+        query("C", c, bad);
+        query("L", l, bad_l);
         if (bad != 0 || c !== busy_seen || busy_seen == 0) begin
             $display("FAIL (%0s): cycle count %0d, busy LED lit %0d cycles", what, c, busy_seen);
             errors++;
-        end else $display("%0s: cycle count %0d matches the busy LED", what, c);
+        end else if (bad_l != 0 || l >= c || (USE_SDRAM ? l == 0 : l != 0)) begin
+            $display("FAIL (%0s): %0d of %0d cycles loading weights", what, l, c);
+            errors++;
+        end else $display("%0s: cycle count %0d matches the busy LED, %0d of them loading weights",
+                          what, c, l);
     endtask
 
     task automatic check_clock();
@@ -256,6 +289,7 @@ module tb_fpga_top;
         $readmemh({NET_DIR, "/images.hex"}, images);
         $readmemh({NET_DIR, "/golden_class.hex"}, g_class);
         $readmemh({NET_DIR, "/golden_logits.hex"}, g_logits);
+        $readmemh({NET_DIR, "/tokpos.hex"}, tokpos);
         $readmemh({NET_DIR, "/weights.hex"}, weights);
 
         // the flash image: header, weights, images 0..FLASH_N-1
@@ -324,8 +358,9 @@ module tb_fpga_top;
         end
         if (!USE_FLASH) check_clock();
 
-        // images 1..n: image 0 is the one already in ROM
-        for (int i = 1; i <= n && !USE_FLASH; i++) begin
+        // images 1..n (image 0 is the one already in ROM), or 0..n-1 with
+        // SDRAM, where there is no demo run
+        for (int i = USE_SDRAM ? 0 : 1; i < (USE_SDRAM ? n : n + 1) && !USE_FLASH; i++) begin
             clear_busy();
             classify(i);
             check_cycles($sformatf("image %0d", i));
