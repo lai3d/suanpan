@@ -31,6 +31,17 @@ A network is described by
                   shaped like the output (OH, OW, out_ch), added before the
                   ReLU. B is stored as an int8 constant tensor and added the
                   way a shortcut is, so such a layer has no other shortcut.
+    causal        optional, the softmax layers that are causal: in row r (the
+                  r-th output pixel), channel c is left out if c > r + tok_pos
+    cache         optional, {layer: ("k" | "vt", tmax)}: hidden 1x1
+                  convolutions over a 1 x T input whose output is a KV cache,
+                  a tensor that keeps its contents from one inference to the
+                  next. Pixel p of the layer's result is token tok_pos + p.
+                  "k": the tensor is 1 x tmax pixels of out_ch channels, the
+                  token's result is its pixel tok_pos + p. "vt": the tensor is
+                  1 x out_ch pixels of tmax channels, transposed: the token's
+                  result is channel tok_pos + p of every pixel. tok_pos is
+                  given per inference (0 by default); the caches start as 0.
 
 Hidden conv / fc layers are followed by ReLU unless they are linear; the last
 layer is not.
@@ -101,11 +112,24 @@ class CompileError(Exception):
 
 
 # ------------------------------------------------------------------ geometry
-def geometry(input_shape, specs, links=None, linear=(), pos=()):
+def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache=None):
     """Resolve every layer to kernel, stride, padding and in/out shapes, and
-    to the tensors it reads (see the module docstring for `links`, `linear`
-    and `pos`)."""
-    linear, pos = set(linear), set(pos)
+    to the tensors it reads (see the module docstring for `links`, `linear`,
+    `pos`, `causal` and `cache`)."""
+    linear, pos, causal, cache = set(linear), set(pos), set(causal), dict(cache or {})
+    for li in causal:
+        if not 0 <= li < len(specs) or specs[li][0] != "softmax":
+            raise CompileError(f"layer {li}: only a softmax can be causal")
+    for li, (kind, tmax) in cache.items():
+        spec = specs[li] if 0 <= li < len(specs) - 1 else ("",)
+        if (spec[0] != "conv" or spec[1] not in (1, (1, 1)) or spec[2] != 1
+                or (len(spec) > 4 and spec[4]) or li in pos
+                or (links and links[li][1] is not None)):
+            raise CompileError(f"layer {li}: only a hidden 1x1 convolution without a "
+                               "shortcut can write a KV cache")
+        if kind not in ("k", "vt") or not 0 < tmax <= 255 or (kind == "vt" and tmax % P):
+            raise CompileError(f"layer {li}: KV cache {kind!r} of {tmax} tokens; "
+                               f"\"k\" or \"vt\", at most 255 tokens, \"vt\" a multiple of {P}")
     for li in linear:
         if not 0 <= li < len(specs) - 1 or specs[li][0] == "pool":
             raise CompileError(f"layer {li}: only a hidden conv / fc layer can be linear")
@@ -136,7 +160,8 @@ def geometry(input_shape, specs, links=None, linear=(), pos=()):
             if cover[src] is not None:
                 raise CompileError(f"layer {li}: tensor {src} is only partly written")
             out.append(dict(kind=kind, kh=1, kw=1, s=1, p=0, oc=c, h=h, w=w, c=c,
-                            oh=h, ow=w, src=src, add=None, relu=False))
+                            oh=h, ow=w, src=src, add=None, relu=False,
+                            causal=li in causal))
             shapes.append((h, w, c))
             cover.append(None)
             continue
@@ -189,6 +214,15 @@ def geometry(input_shape, specs, links=None, linear=(), pos=()):
         out.append(dict(kind=kind, kh=kh, kw=kw, s=s, p=p, oc=oc,
                         h=h, w=w, c=c, oh=oh, ow=ow, src=src, add=add, pos=li in pos,
                         relu=kind != "pool" and li < len(specs) - 1 and li not in linear))
+        if li in cache:
+            kc, tmax = cache[li]
+            if oh != 1 or ow > tmax or oc % P:
+                raise CompileError(f"layer {li}: a KV cache layer needs a 1 x T input, "
+                                   f"T <= {tmax}, and a multiple of {P} channels")
+            out[-1].update(cache=kc, tmax=tmax)
+            shapes.append((1, tmax, oc) if kc == "k" else (1, oc, tmax))
+            cover.append(None)
+            continue
         shapes.append((oh, ow, oc))
         cover.append(None)
     for li, g in enumerate(out):
@@ -291,6 +325,8 @@ def float_forward(geo, fparams, a):
             t.append(transpose_op(x))
             continue
         if g["kind"] == "softmax":
+            if g.get("causal"):
+                x = np.where(causal_mask(x.shape, 0), -np.inf, x)
             e = np.exp(x - x.max(-1, keepdims=True))
             t.append(e / e.sum(-1, keepdims=True))
             continue
@@ -303,7 +339,8 @@ def float_forward(geo, fparams, a):
             z = z + t[g["add"]]
         if g.get("pos"):
             z = z + fp[2]
-        t.append(np.maximum(z, 0) if g["relu"] else z)
+        z = np.maximum(z, 0) if g["relu"] else z
+        t.append(cache_write(z, g, None, 0) if g.get("cache") else z)
     return t[-1].reshape(len(a), -1)
 
 
@@ -322,12 +359,42 @@ def place(z, g, into):
     return out
 
 
-def softmax_int(x, q):
-    """The hardware's softmax over the last axis of int8 x."""
+def causal_mask(shape, tpos):
+    """(N,H,W,C) -> (H,W,C) bool: channel c of pixel r (row-major) is left
+    out of a causal softmax if c > r + tpos."""
+    _, h, w, c = shape
+    r = np.arange(h * w).reshape(h, w, 1)
+    return np.arange(c) > r + tpos
+
+
+def cache_write(y, g, old, tpos):
+    """A KV cache layer's result y (N,1,T,C) written into its cache tensor
+    (`old`, or zeros) at token tpos."""
+    n, _, t, c = y.shape
+    if tpos + t > g["tmax"]:
+        raise CompileError(f"tokens {tpos}..{tpos + t - 1} do not fit a KV cache "
+                           f"of {g['tmax']}")
+    if g["cache"] == "k":
+        out = np.zeros((n, 1, g["tmax"], c), y.dtype) if old is None else old.copy()
+        out[:, 0, tpos:tpos + t] = y[:, 0]
+    else:
+        out = np.zeros((n, 1, c, g["tmax"]), y.dtype) if old is None else old.copy()
+        out[:, 0, :, tpos:tpos + t] = y[:, 0].transpose(0, 2, 1)
+    return out
+
+
+def softmax_int(x, q, tpos=None):
+    """The hardware's softmax over the last axis of int8 x; causal if tpos
+    is not None (masked channels: -128 for the maximum, e = 0)."""
+    mask = None if tpos is None else causal_mask(x.shape, tpos)
+    if mask is not None:
+        x = np.where(mask, -128, x)
     d = x.max(-1, keepdims=True) - x
     t = (d * q["smk"]) >> q["smks"]
     n = t >> 5
     e = np.where(n >= 16, 0, EXP2[t & 31] >> np.minimum(n, 15))
+    if mask is not None:
+        e = np.where(mask, 0, e)
     r = (127 << SM_SHIFT) // e.sum(-1, keepdims=True)
     return (e * r + (1 << (SM_SHIFT - 1))) >> SM_SHIFT
 
@@ -503,14 +570,15 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
 
 
 # -------------------------------------------------------------- quantization
-def int_layer(a, g, q, last, skip=None, b=None, into=None):
+def int_layer(a, g, q, last, skip=None, b=None, into=None, tpos=0, old=None):
     """One layer of the integer reference model. `skip` is the shortcut
     tensor (int8) for a layer that has one; `b` and `into` are a matmul's
-    other operand and the tensor it writes into."""
+    other operand and the tensor it writes into; `tpos` the position of the
+    first token and `old` a KV cache layer's tensor before it writes."""
     if g["kind"] == "pool":
         return pool_windows(a, g).max(3)
     if g["kind"] == "softmax":
-        return softmax_int(a, q)
+        return softmax_int(a, q, tpos if g.get("causal") else None)
     if g["kind"] == "layernorm":
         return layernorm_int(a, q)
     if g["kind"] == "matmul":
@@ -527,6 +595,8 @@ def int_layer(a, g, q, last, skip=None, b=None, into=None):
     if skip is not None:
         v = v + np.left_shift(skip * q["K"], q["S"] - SKIP_SHIFT)
     y = np.clip((v + np.left_shift(1, q["S"] - 1)) >> q["S"], 0 if g["relu"] else -128, 127)
+    if g.get("cache"):
+        return cache_write(y, g, old, tpos)
     return place(y, g, into) if g["kind"] == "matmul" else y
 
 
@@ -570,7 +640,7 @@ def quantize(geo, fparams, calib_a):
             if not 0 < k < (1 << 16):
                 raise CompileError(f"layer {li}: softmax input scale {s_in:.3g} is out of range")
             q = dict(smk=k, smks=ks, K=0)
-            t.append(softmax_int(x, q))
+            t.append(int_layer(x, g, q, False))
             scale.append(1 / 127.0)
             qparams.append(q)
             continue
@@ -661,8 +731,23 @@ def quantize(geo, fparams, calib_a):
     return qparams
 
 
-def golden(geo, qparams, a):
-    """Integer-only reference; mirrors the RTL datapath bit for bit."""
+def golden(geo, qparams, a, tokpos=None, state=None):
+    """Integer-only reference; mirrors the RTL datapath bit for bit.
+    `tokpos` gives each input's tok_pos (default 0). A network with a KV
+    cache runs its inputs one after another, like the hardware, each seeing
+    the caches as the one before left them; `state` ({layer: tensor}) holds
+    them, zeros if not given, and is updated in place."""
+    if any(g.get("cache") for g in geo) or tokpos is not None:
+        state = {} if state is None else state
+        tokpos = np.zeros(len(a), np.int64) if tokpos is None else np.asarray(tokpos)
+        logits = np.concatenate([_golden_run(geo, qparams, a[i:i + 1], int(tokpos[i]), state)
+                                 for i in range(len(a))]) if len(a) else np.zeros((0, 1))
+    else:
+        logits = _golden_run(geo, qparams, a, 0, {})
+    return logits, logits.argmax(1)
+
+
+def _golden_run(geo, qparams, a, tpos, state):
     t = [a.astype(np.int64)]
     for li, (g, q) in enumerate(zip(geo, qparams)):
         skip = None if g["add"] is None else t[g["add"]]
@@ -670,9 +755,11 @@ def golden(geo, qparams, a):
             skip = q["pos"][None]
         b = None if g.get("b") is None else t[g["b"]]
         into = None if g.get("into") is None else t[g["into"]]
-        t.append(int_layer(t[g["src"]], g, q, li == len(geo) - 1, skip, b, into))
-    logits = t[-1].reshape(len(a), -1)
-    return logits, logits.argmax(1)
+        t.append(int_layer(t[g["src"]], g, q, li == len(geo) - 1, skip, b, into,
+                           tpos, state.get(li)))
+        if g.get("cache"):
+            state[li] = t[-1]
+    return t[-1].reshape(len(a), -1)
 
 
 # -------------------------------------------------------------------- export
@@ -697,7 +784,8 @@ def write_hex(path, values, digits):
 
 # Layer descriptor, LSB first. Keep in sync with rtl/nn_accel.sv.
 CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
-              ("row_step", 12), ("step_x", 12), ("step_y", 16), ("org", 16),
+              ("row_step", 12), ("step_x", 12), ("step_y", 14), ("causal", 1),
+              ("rsv", 1), ("org", 14), ("kv", 1), ("kvt", 1),
               ("in_w", 8), ("in_h", 8), ("pad", 4), ("stride", 4),
               ("out_w", 8), ("out_h", 8), ("out_ch", 12), ("w_base", 20),
               ("b_base", 12), ("pool", 1), ("last", 1),
@@ -707,12 +795,14 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("skip_base", 12), ("smax", 1), ("sm_shift", 4),
               ("ln", 1)]
 CFG_BITS = 256
+OPTIONAL_FIELDS = {"causal", "rsv", "kv", "kvt"}     # 0 unless given
+ORG_MASK = (1 << 14) - 1   # org and step_y: addresses, modulo 2^14 (A_AW <= 14)
 
 
 def cfg_word(layer, **fields):
     word, pos = 0, 0
     for name, width in CFG_FIELDS:
-        value = fields.pop(name)
+        value = fields.pop(name, 0) if name in OPTIONAL_FIELDS else fields.pop(name)
         if not 0 <= value < (1 << width):
             raise CompileError(f"layer {layer}: {name} = {value} does not fit "
                                f"in {width} bits")
@@ -783,7 +873,7 @@ def compile_program(geo, qparams):
         dbuf, dbase = (0, 0) if last else loc[li + 1]
         skloc = (loc[consts.index(li) + len(geo) + 1] if g.get("pos")
                  else loc[g["add"]] if has_skip else (0, 0))
-        common = dict(step_x=g["s"] * cw, step_y=g["s"] * g["w"] * cw,
+        common = dict(step_x=g["s"] * cw, step_y=(g["s"] * g["w"] * cw) & ORG_MASK,
                       out_w=g["ow"], out_h=g["oh"], w_base=n_w, b_base=n_p,
                       last=int(last), src_buf=sbuf, dst_buf=dbuf,
                       skip_buf=skloc[0], skip_base=skloc[1],
@@ -800,7 +890,8 @@ def compile_program(geo, qparams):
             continue
         if g["kind"] == "softmax":
             # rows are contiguous: row r starts at org + r * step_x
-            common.update(smax=1, sm_shift=q["smks"], skip_mult=q["smk"])
+            common.update(smax=1, sm_shift=q["smks"], skip_mult=q["smk"],
+                          causal=int(g.get("causal", False)))
             cfg.append(cfg_word(li, kw=1, kh=1, rd_words=cw, pix_step=1, row_step=1,
                                 org=sbase, in_w=g["w"], in_h=g["h"], pad=0, stride=1,
                                 out_ch=g["c"], pool=0, **common))
@@ -856,10 +947,12 @@ def compile_program(geo, qparams):
                                    "(pad_conv_channels does this)")
             window = dict(kw=g["kw"], kh=g["kh"], rd_words=cw, pix_step=1,
                           row_step=(g["w"] - g["kw"]) * cw + 1,
-                          org=(sbase - (g["p"] * g["w"] + g["p"]) * cw) & 0xFFFF,
+                          org=(sbase - (g["p"] * g["w"] + g["p"]) * cw) & ORG_MASK,
                           in_w=g["w"], in_h=g["h"], pad=g["p"], stride=g["s"])
         w_words = pack_words(pad_c(w).reshape(g["oc"], -1))
         common.update(w_cstride=len(w_words) // g["oc"])
+        if g.get("cache"):
+            common.update(kv=int(g["cache"] == "k"), kvt=int(g["cache"] == "vt"))
         cfg.append(cfg_word(li, out_ch=g["oc"], pool=0, **window, **common))
         weights.append(w_words)
         # per-output parameter word: bias, multiplier M, shift S
@@ -884,6 +977,11 @@ def const_layers(geo):
     """The layers with a per-pixel bias, in order: constant tensor j is the
     one of layer const_layers(geo)[j], tensor number len(geo) + 1 + j."""
     return [li for li, g in enumerate(geo) if g.get("pos")]
+
+
+def cache_tensors(geo):
+    """The KV cache tensors (outputs of the cache layers), in order."""
+    return [li + 1 for li, g in enumerate(geo) if g.get("cache")]
 
 
 def stored_words(geo):
@@ -920,6 +1018,8 @@ def allocate(geo):
     touch(0, -1)
     for j in range(len(consts)):
         life[n + 1 + j] = (-1, n)
+    for t in cache_tensors(geo):            # kept from one inference to the next
+        life[t] = (-1, n)
     conflict = {}
     for li, g in enumerate(geo):
         reads = [t for t in (g["src"], g["add"], g.get("b")) if t is not None]
@@ -937,7 +1037,9 @@ def allocate(geo):
         for r in ops:
             conflict.setdefault(r, set()).update(o for o in ops if o != r)
     place = {0: (0, 0)}
-    for t in list(range(n + 1, len(words))) + list(range(1, n)):
+    caches = cache_tensors(geo)
+    for t in (list(range(n + 1, len(words))) + caches
+              + [t for t in range(1, n) if t not in caches]):
         if root[t] != t:
             continue
         lo, hi = life[t]
@@ -996,6 +1098,8 @@ def check_limits(req, limits=LIMITS):
             need = int(np.ceil(np.log2(req[key])))
             problems.append(f"{req[key]} {what}, {aw}={limits[aw]} holds "
                             f"{1 << limits[aw]} (needs {aw}={need})")
+    if limits["A_AW"] > 14:
+        problems.append(f"A_AW={limits['A_AW']}, the layer descriptor's addresses have 14 bits")
     if req["n_out"] > limits["MAX_OUT"]:
         problems.append(f"{req['n_out']} outputs, the testbench handles {limits['MAX_OUT']}")
     if problems:
@@ -1068,24 +1172,30 @@ def cycles(geo):
 
 
 def const_images(geo, qparams):
-    """The constant tensors as preloaded buffer contents: per buffer, a list
-    of (address, words)."""
+    """The constant tensors, and the KV caches (zeros), as preloaded buffer
+    contents: per buffer, a list of (address, words)."""
     loc = allocate(geo)
+    words = tensor_words(geo)
     images = [[] for _ in range(N_BUF)]
     for j, li in enumerate(const_layers(geo)):
         buf, base = loc[len(geo) + 1 + j]
-        words = pack_words(pad_c(qparams[li]["pos"]).reshape(-1, P))
-        images[buf].append((base, words))
+        words_j = pack_words(pad_c(qparams[li]["pos"]).reshape(-1, P))
+        images[buf].append((base, words_j))
+    for t in cache_tensors(geo):
+        buf, base = loc[t]
+        images[buf].append((base, np.zeros(words[t], np.uint64)))
     return images
 
 
-def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
+def export(out, geo, qparams, test_a, labels=None, limits=LIMITS, tokpos=None):
     """Write every file the RTL testbench and the FPGA build read.
     `test_a` is (N,H,W,C) int 0..127, already in the network's input layout
-    (overlap packing, if geo[0] is marked for it, is applied here)."""
+    (overlap packing, if geo[0] is marked for it, is applied here). `tokpos`
+    is each input's tok_pos, for a network with a KV cache or causal
+    softmax; the inputs run in order."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    logits, pred = golden(geo, qparams, test_a)
+    logits, pred = golden(geo, qparams, test_a, tokpos)
     weights, params, cfg = compile_program(geo, qparams)
     req = requirements(geo, weights, params)
     check_limits(req, limits)
@@ -1113,6 +1223,8 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS):
     write_hex(out / "meta.hex", [req["in_words"], len(cfg), logits.shape[1], cmask], 8)
     write_hex(out / "images.hex", pack_words(images), 16)
     write_hex(out / "labels.hex", labels if labels is not None else pred, 2)
+    write_hex(out / "tokpos.hex", np.zeros(len(test_a), np.int64) if tokpos is None
+              else np.asarray(tokpos), 3)
     write_hex(out / "golden_class.hex", pred, 2)
     write_hex(out / "golden_logits.hex", logits.reshape(-1), 8)
     # test image 0 as input words, for the FPGA demo ROM

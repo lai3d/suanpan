@@ -567,22 +567,27 @@ def vit_onnx(fparams, shape=(4, 4, 8), heads=2, depth=2):
     return o.save(shape, "vit.onnx")
 
 
-def hardware_run(cfg, weights, params, image, n_layers, consts=None):
+def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, bufs=None):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
     the weight memory or a buffer, the identity for `eye`, requantization,
     the shortcut, softmax, layernorm, and outputs written dst_pstride apart.
     Independent of nnc's tensor-level model (except for the exp table).
     `consts` is nnc.const_images: buffer contents preloaded before the run.
+    `tpos` is tok_pos: a causal softmax leaves out channels c > row + tpos, a
+    `kv` layer writes its pixel p at row tpos + p, a `kvt` layer byte (p, j)
+    to byte tpos + p of pixel j. `bufs`, if given, are the buffers as the
+    previous run left them (the KV caches persist); they are updated.
     Returns the logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
         b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
         return np.where(b > 127, b - 256, b)
-    bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
-    for k, parts in enumerate(consts or []):
-        for base, words in parts:
-            bufs[k][base:base + len(words)] = [lanes(w) for w in words]
+    if bufs is None:
+        bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+        for k, parts in enumerate(consts or []):
+            for base, words in parts:
+                bufs[k][base:base + len(words)] = [lanes(w) for w in words]
     bufs[0][:len(image)] = [lanes(w) for w in image]
     wmem = np.array([lanes(w) for w in weights])
     for c in cfg[:n_layers]:
@@ -590,14 +595,17 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None):
         src, dst = bufs[f["src_buf"]], bufs[f["dst_buf"]]
         wop = bufs[f["wsrc_buf"]] if f["wsrc_en"] else wmem
         out_bytes, dp_pix, words_out = [], f["dst_base"], []
-        org = f["org"] - (1 << 16) if f["org"] >= 1 << 15 else f["org"]
+        org = f["org"] - (1 << 14) if f["org"] >= 1 << 13 else f["org"]
         if f["smax"]:
             for r in range(f["out_w"] * f["out_h"]):
                 row = src[[(org + r * f["step_x"] + i) % A for i in range(f["rd_words"])]]
                 x = row.reshape(-1)
-                d = [int(x.max()) - int(v) for v in x]
+                live = [not f["causal"] or c <= r + tpos for c in range(len(x))]
+                m = max(int(v) for v, ok in zip(x, live) if ok)
+                d = [m - int(v) for v in x]
                 t = [(v * f["skip_mult"]) >> f["sm_shift"] for v in d]
-                e = [0 if v >> 5 >= 16 else int(nnc.EXP2[v & 31]) >> (v >> 5) for v in t]
+                e = [0 if v >> 5 >= 16 or not ok else int(nnc.EXP2[v & 31]) >> (v >> 5)
+                     for v, ok in zip(t, live)]
                 rr = (127 << 31) // sum(e)
                 y = np.array([(v * rr + (1 << 30)) >> 31 for v in e]).reshape(-1, 8)
                 for i, word in enumerate(y):
@@ -674,6 +682,13 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None):
                     out_bytes.append(min(127, max(-128 if f["lin"] else 0, y)))
         if f["last"]:
             return out_bytes
+        if f["kvt"]:
+            for i, y in enumerate(out_bytes):
+                p, j = divmod(i, f["out_ch"])
+                dst[(f["dst_base"] + j * f["dst_pstride"] + (tpos + p) // 8) % A][(tpos + p) % 8] = y
+            continue
+        if f["kv"]:
+            f["dst_base"] += tpos * f["dst_pstride"]
         if not f["pool"]:
             ob = np.array(out_bytes + [0] * (-len(out_bytes) % 8)).reshape(-1, 8)
             words_out = list(ob)
@@ -811,6 +826,131 @@ def test_attention():
         (4, 4, 4), [("softmax",), ("fc", 10)]))
     # a matmul cannot be the classifier
     expect_error("last layer", lambda: nnc.geometry(shape, specs[:6], links[:6], linear))
+
+
+def decoder_net(t_in=1, tmax=16, classes=10, seed=5):
+    """One attention block of a decoder over T = t_in tokens of 8 channels
+    (rows of a 1 x T image), D = 16, two heads of 8, with a KV cache of tmax
+    tokens: embedding, Q, K (into the K cache), V (into the V^T cache), per
+    head causal softmax(Q.K^T / sqrt(8)).V written into one tensor O, an
+    output projection with the residual, and per-token logits (a 1x1
+    convolution). With t_in = tmax and tok_pos = 0 it is the prefill of the
+    whole sequence; with t_in = 1 it decodes one token at tok_pos."""
+    r = np.random.default_rng(seed)
+    a = 1 / np.sqrt(8)
+    specs = [("conv", 1, 1, 16)] * 4 + [
+        ("matmul", dict(b=3, n=8, alpha=a)),                        # S0 = Q0.K0^T
+        ("softmax",),                                               # A0
+        ("matmul", dict(b=4, b_npix=8, ctot=16)),                   # O[:, :8] = A0.V0
+        ("matmul", dict(b=3, n=8, a_off=8, b_off=8, alpha=a)),       # S1 = Q1.K1^T
+        ("softmax",),                                               # A1
+        ("matmul", dict(b=4, b_pix0=8, b_npix=8, c0=8, into=7)),    # O[:, 8:] = A1.V1
+        ("conv", 1, 1, 16), ("conv", 1, 1, classes)]
+    links = [(0, None), (1, None), (1, None), (1, None), (2, None), (5, None), (6, None),
+             (2, None), (8, None), (9, None), (10, 1), (11, None)]
+    fparams = []
+    for spec in specs:
+        if spec[0] == "conv":
+            oc = spec[3]
+            fparams.append((r.normal(0, 0.4, (oc, 16 if fparams else 8)), r.normal(0, 0.1, oc)))
+        else:
+            fparams.append(None)
+    cache = {2: ("k", tmax), 3: ("vt", tmax)}
+    return (1, t_in, 8), specs, fparams, links, [0, 1, 2, 3], [5, 8], cache
+
+
+def decoder_build(tmax=16, t_in=1, classes=10, seed=5):
+    """The decoder quantized on prefills of whole sequences, and its
+    geometry for t_in tokens at a time (the layers' parameters do not
+    depend on the number of tokens)."""
+    geo_p, fparams = decoder_geo(tmax, tmax, classes, seed)
+    q = nnc.quantize(geo_p, fparams, rng.integers(0, 128, (300,) + geo_p[0]["input_shape"]))
+    return geo_p, decoder_geo(t_in, tmax, classes, seed)[0], q, fparams
+
+
+def decoder_geo(t_in, tmax, classes=10, seed=5):
+    shape, specs, fparams, links, linear, causal, cache = decoder_net(t_in, tmax, classes, seed)
+    return nnc.geometry(shape, specs, links, linear, causal=causal, cache=cache), fparams
+
+
+def test_kv_cache():
+    """Decoding token by token with the KV cache gives exactly the prefill's
+    per-token logits, and the hardware walk matches the golden model for
+    decode and for prefills of 4 tokens at tok_pos 0, 4, 8, 12."""
+    tmax = 16
+    geo_p, geo, q, fparams = decoder_build(tmax)
+    seqs = rng.integers(0, 128, (3, 1, tmax, 8))
+    pre, _ = nnc.golden(geo_p, q, seqs)
+    pre = pre.reshape(3, tmax, -1)
+    # the causal mask: the prefill's token t does not see later tokens
+    later = seqs.copy()
+    later[:, :, 9:] = rng.integers(0, 128, (3, 1, tmax - 9, 8))
+    assert (nnc.golden(geo_p, q, later)[0].reshape(3, tmax, -1)[:, :9] == pre[:, :9]).all()
+    # and the float model agrees with an explicit attention
+    flt = nnc.float_forward(geo_p, fparams, seqs[:1] / 127).reshape(tmax, -1)
+    assert np.allclose(flt, decoder_ref(seqs[0, 0] / 127, fparams), atol=1e-6)
+    # decode: one token at a time, the caches carried over (a new sequence
+    # starts at tok_pos 0 and does not clear them)
+    toks = seqs.transpose(0, 2, 1, 3).reshape(-1, 1, 1, 8)
+    tokpos = np.tile(np.arange(tmax), 3)
+    dec, _ = nnc.golden(geo, q, toks, tokpos)
+    assert (dec.reshape(3, tmax, -1) == pre).all()
+    weights, params, cfg = nnc.compile_program(geo, q)
+    A = 1 << nnc.LIMITS["A_AW"]
+    bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]   # the caches start as 0
+    for i in range(20):
+        image = nnc.pack_words(nnc.pad_c(toks[i]).reshape(-1, 8))
+        out = hardware_run(cfg, weights, params, image, len(cfg), None, tokpos[i], bufs)
+        assert out == list(dec[i]), i
+    # prefill in chunks of 4 tokens
+    geo4, q4 = decoder_geo(4, tmax)[0], q
+    chunks = seqs[:1].reshape(1, 1, 4, 4, 8).transpose(2, 0, 1, 3, 4).reshape(4, 1, 4, 8)
+    out4, _ = nnc.golden(geo4, q4, chunks, [0, 4, 8, 12])
+    assert (out4.reshape(-1) == pre[0].reshape(-1)).all()
+    weights, params, cfg = nnc.compile_program(geo4, q4)
+    bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+    for i in range(4):
+        image = nnc.pack_words(nnc.pad_c(chunks[i]).reshape(-1, 8))
+        out = hardware_run(cfg, weights, params, image, len(cfg), None, 4 * i, bufs)
+        assert out == list(out4[i]), i
+    # descriptor fields
+    kinds = [(nnc.cfg_field(c, "kv"), nnc.cfg_field(c, "kvt"), nnc.cfg_field(c, "causal"))
+             for c in cfg]
+    assert kinds[2] == (1, 0, 0) and kinds[3] == (0, 1, 0)
+    assert kinds[5] == kinds[8] == (0, 0, 1)
+    assert sum(map(sum, kinds)) == 4
+
+
+def decoder_ref(x, fparams):
+    """decoder_net in plain numpy, for one sequence x (T, 8), causal."""
+    lin = lambda z, i: z @ fparams[i][0].T + fparams[i][1]
+    e = lin(x, 0)
+    qm, k, v = lin(e, 1), lin(e, 2), lin(e, 3)
+    t = len(x)
+    o = np.zeros((t, 16))
+    for h in range(2):
+        sl = slice(8 * h, 8 * h + 8)
+        s = qm[:, sl] @ k[:, sl].T / np.sqrt(8)
+        s = np.where(np.triu(np.ones((t, t), bool), 1), -np.inf, s)
+        p = np.exp(s - s.max(1, keepdims=True))
+        o[:, sl] = (p / p.sum(1, keepdims=True)) @ v[:, sl]
+    return lin(np.maximum(lin(o, 10) + e, 0), 11)
+
+
+def test_kv_cache_errors():
+    shape, specs, fparams, links, linear, causal, cache = decoder_net()
+    expect_error("KV cache", lambda: nnc.geometry(shape, specs, links, linear,
+                                                  cache={10: ("k", 16)}))
+    expect_error("KV cache", lambda: nnc.geometry(shape, specs, links, linear,
+                                                  cache={2: ("v", 16)}))
+    expect_error("multiple", lambda: nnc.geometry(shape, specs, links, linear,
+                                                  cache={3: ("vt", 12)}))
+    expect_error("causal", lambda: nnc.geometry(shape, specs, links, linear, causal=[4]))
+    expect_error("1 x T", lambda: nnc.geometry((1, 20, 8), specs, links, linear,
+                                               cache=cache))
+    geo_p, geo, q, _ = decoder_build(16)
+    expect_error("do not fit", lambda: nnc.golden(geo, q, rng.integers(0, 128, (1, 1, 1, 8)),
+                                                  [16]))
 
 
 def softmax_net(seed=4):

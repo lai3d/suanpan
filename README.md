@@ -182,8 +182,8 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 48,010 combinational + 3,085 flip-flops |
-| Logic area | 324,216 µm² (0.324 mm²), 24% of it sequential |
+| Standard cells | 49,391 combinational + 3,202 flip-flops |
+| Logic area | 334,776 µm² (0.335 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms |
 | Memory as configured | 1,810 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table |
@@ -218,7 +218,8 @@ comparable.
 | 12. Softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
 | 13. LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
 | 14. Per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
-| 15. Current: 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
+| 15. 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
+| 16. Current: causal softmax, KV cache writes | 2.7 ns | 334,776 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -306,6 +307,19 @@ What each step changed in the RTL:
   output channel of every layer, products and LayerNorms included. The
   logic is the same within mapper noise.
 
+- **16**: decoding with a KV cache. A new input, `tok_pos`, is the position
+  of the first token of the input. A causal softmax (`causal`) leaves out
+  channels c > row + tok_pos: they become −128 on the way into the max tree
+  and e = 0 in the byte pass, so they get 0. A layer with `kv` writes its
+  output pixel p as row tok_pos + p of its tensor (dst_base + tok_pos ·
+  dst_pstride, made by shift and add in up to 12 cycles); one with `kvt`
+  writes it transposed, every output byte on its own to byte tok_pos + p of
+  pixel j, through new byte enables on the activation buffers. That is how
+  V goes straight into a Vᵀ cache, which A·V reads, without transposing the
+  whole cache for every token. The descriptor had no free bits, so `org` and
+  `step_y` lose their two top bits (addresses are 14 bits, more than
+  `A_AW` = 11 needs). Logic grows by 3%.
+
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
 
@@ -339,8 +353,8 @@ nextpnr-himbaechel, gowin_pack):
 | | MNIST CNN | LeNet-5 | CIFAR-10 CNN |
 |---|---|---|---|
 | Block RAM (of 46) | 16 | 44 | 42 |
-| LUT4 (of 20,736) | 3,764 | 4,391 | 4,135 |
-| Timing (54 MHz required) | 84 MHz | 80 MHz | 79 MHz |
+| LUT4 (of 20,736) | 7,505 | 8,198 | 7,961 |
+| Timing (54 MHz required) | 78 MHz | 73 MHz | 75 MHz |
 | Routed netlist in gate-level simulation | pass | pass | pass |
 | On the board: test images, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 |
 | On the board: accuracy | 98.60% | 98.89% | 80.54% |
@@ -349,7 +363,10 @@ nextpnr-himbaechel, gowin_pack):
 | Round trip per image over the 3 Mbaud UART | 6.0 ms | 32.1 ms | 42.4 ms |
 
 Every logit matches, so the accuracy on the board is the INT8 accuracy, and
-the cycle counts the board reports are exactly the simulated ones. The round
+the cycle counts the board reports are exactly the simulated ones. About
+3,700 of the LUTs are the units added for transformers (products of two
+activations, softmax, LayerNorm, the KV cache), there even in networks that
+do not use them. The round
 trip is mostly the UART: an MNIST image is 1,569 bytes, a CIFAR-10 image
 9,249.
 
@@ -374,8 +391,8 @@ mode. On the board:
 | Residual CIFAR-10 network, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 44 |
-| LUT4 (of 20,736) | 5,690 |
-| Timing (54 MHz required) | 72 MHz |
+| LUT4 (of 20,736) | 9,269 |
+| Timing (54 MHz required) | 76 MHz |
 | Routed netlist in gate-level simulation | pass (`build/restest`; the full network was not simulated at gate level) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 87.72% |
@@ -401,8 +418,8 @@ Its 2,802 parameter words stay in block RAM (9 blocks); as logic they cost
 | Vision transformer, weights in SDRAM | |
 |---|---|
 | Block RAM (of 46) | 33 |
-| LUT4 (of 20,736) | 10,455 |
-| Timing (54 MHz required) | 66 MHz |
+| LUT4 (of 20,736) | 11,046 |
+| Timing (54 MHz required) | 77 MHz |
 | Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
 | On the board: test images, mismatches with the golden model | 10,000, 0 |
 | On the board: accuracy | 80.56% |
@@ -619,12 +636,27 @@ expressed.
   to int8 and places it in an activation buffer, where it stays for the
   whole run; it is preloaded with the weights (`buf<a..d>.hex`), not sent
   with every input, and added the way a shortcut is.
+- **Causal attention with a KV cache** (`causal` and `cache` in
+  `nnc.geometry`). A decoder runs one token per inference (or a chunk of
+  tokens: a prefill), and the host gives the first token's position,
+  `tok_pos`. The K and V projections are 1x1 convolutions whose outputs are
+  cache tensors: K as tmax pixels (one per token), V transposed, as a pixel
+  per channel with a byte per token. Both stay in their buffers from one
+  inference to the next (preloaded with zeros), and each inference writes
+  only its own tokens into them. Q·Kᵀ and A·V are ordinary matrix products
+  over the whole cache; the causal softmax gives the tokens after tok_pos
+  (not yet written) a weight of exactly 0. Decoding a sequence token by
+  token gives the same logits, bit for bit, as running the whole sequence at
+  once (`test_kv_cache`). `build/lmtest` (one token per inference, 208
+  tokens) and `build/lmptest` (six at a time) check it in the RTL.
 
 Limits: pooling is max only; a network has at most 64 layers and 4,096
 parameter words (one per output channel of each layer); the four
 buffers hold 2,048 words each; a shortcut is a stored tensor, added before
 the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
-and a LayerNorm row is at most 512 channels; convolution
+and a LayerNorm row is at most 512 channels; a KV cache holds at most 255
+tokens (a Vᵀ cache a multiple of 8), and its layer reads a 1 × T row of
+tokens; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 
