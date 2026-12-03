@@ -8,6 +8,7 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --smax   # writes build/smtest/
     python tests/make_residual_net.py --ln     # writes build/lntest/
     python tests/make_residual_net.py --vit    # writes build/vittest/
+    python tests/make_residual_net.py --lm     # writes build/lmtest/, build/lmptest/
 
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
@@ -16,6 +17,11 @@ signed values. --attn builds two-head attention without softmax
 transpose, and heads written into one tensor. --smax builds softmax corner
 cases (softmax_net), --ln layernorm corner cases (layernorm_net), --vit a
 two-block vision transformer with a position embedding, 33 layers (vit_net).
+--lm builds a decoder attention block with a KV cache (decoder_net): build/lmtest
+decodes sequences of 16 tokens one token per inference, tok_pos 0..15 and
+again, build/lmptest prefills sequences of 24 tokens 6 at a time, at tok_pos
+0, 6, 12 and 18 (chunks that cross a word of the V^T cache).
+The caches persist from one inference to the next.
 
 It is not trained: the point is that the RTL matches the golden model on a
 network where a tensor must be kept while two layers run and then added in.
@@ -78,7 +84,28 @@ def vit():
     print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
 
 
+def lm():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    rng = np.random.default_rng(21)
+    for name, t_in, tmax, n_seq, classes in (("lmtest", 1, 16, 13, 10),
+                                             ("lmptest", 6, 24, 8, 2)):
+        out = ROOT / "build" / name
+        geo_p, geo, q, _ = tc.decoder_build(tmax, t_in, classes)
+        seqs = rng.integers(0, 128, (n_seq, tmax, 8))
+        x = seqs.reshape(-1, 1, t_in, 8)
+        tokpos = np.tile(np.arange(0, tmax, t_in), n_seq)
+        info = nnc.export(out, geo, q, x, tokpos=tokpos)
+        # the same logits as a prefill of each whole sequence
+        pre, _ = nnc.golden(geo_p, q, seqs[:, None])
+        assert (info["logits"].reshape(-1) == pre.reshape(-1)).all()
+        print(f"wrote {out}: {len(x)} inferences, {info['mac_cycles']} cycles per "
+              "inference (estimate)")
+
+
 def main():
+    if "--lm" in sys.argv[1:]:
+        return lm()
     if "--attn" in sys.argv[1:]:
         return attn()
     if "--vit" in sys.argv[1:]:

@@ -31,6 +31,16 @@
 //                   is unsigned: z * G + B = z' * M - z' * 2^15 + bias with
 //                   z' = z + 2^13 >= 0. Two byte passes (statistics, output)
 //                   share the softmax machinery.
+//     causal      : a softmax over attention scores sees only the past: in
+//                   output row r, channels c > r + tok_pos count as absent
+//                   (left out of the maximum, e = 0, output 0)
+//     KV cache    : a layer with `kv` writes output pixel p as row tok_pos + p
+//                   of its tensor (dst_base + (tok_pos + p) * dst_pstride);
+//                   with `kvt` it writes it transposed, byte j of pixel p to
+//                   byte tok_pos + p of pixel j (dst_pstride words a pixel),
+//                   one byte at a time with byte enables. The cache tensors
+//                   persist from one inference to the next; tok_pos is the
+//                   position of the input's first token, set by the host.
 // bias, M and S come from one parameter word per output channel; K is per layer.
 // Stored activations are signed int8. A layer with ReLU only produces 0..127,
 // which reads the same as signed, so pooling compares and the shortcut x are
@@ -69,8 +79,12 @@
 //     [31:20]   pix_step   pointer step to the next pixel of a kernel row
 //     [43:32]   row_step   pointer step to the next kernel row
 //     [55:44]   step_x     window step per output column, in words
-//     [71:56]   step_y     window step per output row, in words
-//     [87:72]   org        address of the first window's first word
+//     [69:56]   step_y     window step per output row, in words
+//     [70]      causal     softmax: leave out channels c > row + tok_pos
+//     [71]      (unused)
+//     [85:72]   org        address of the first window's first word
+//     [86]      kv         write output pixel p at row tok_pos + p
+//     [87]      kvt        write it transposed: byte j to pixel j, byte tok_pos + p
 //     [95:88]   in_w       input width in pixels
 //     [103:96]  in_h       input height in pixels
 //     [107:104] pad        padding in pixels
@@ -168,6 +182,7 @@ module nn_accel #(
 
     // control
     input  logic                start,
+    input  logic [11:0]         tok_pos,    // first token's position (KV cache)
     input  logic [$clog2(MAX_LAYERS):0] num_layers,
     output logic                busy,
     output logic                done,       // 1-cycle pulse
@@ -194,7 +209,8 @@ module nn_accel #(
     // front end: walks layers, output pixels and kernel windows
     typedef enum logic [4:0] {
         S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE,
-        S_SM_MAX, S_SM_PASS, S_SM_DIV, S_LN_D, S_LN_MUL, S_LN_D4, S_LN_SQ, S_LN_NORM
+        S_SM_MAX, S_SM_PASS, S_SM_DIV, S_LN_D, S_LN_MUL, S_LN_D4, S_LN_SQ, S_LN_NORM,
+        S_KVOFF
     } state_t;
     state_t state;
 
@@ -203,7 +219,7 @@ module nn_accel #(
     logic [255:0] cfg;
 
     sram_sp #(.DW(256), .AW(LW), .DEPTH(L_DEPTH != 0 ? L_DEPTH : MAX_LAYERS)) u_cfg (
-        .clk, .we(cfg_we), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
+        .clk, .we(cfg_we), .be(1'b1), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
         .wdata(cfg_data), .rdata(cfg));
 
     // fields of the current layer, latched in S_LOAD  (*_last = count - 1)
@@ -221,6 +237,8 @@ module nn_accel #(
     logic        c_smax;                // softmax layer
     logic [3:0]  c_smks;                // softmax: KS
     logic        c_ln;                  // layernorm layer
+    logic        c_causal, c_kv, c_kvt;  // causal softmax, KV cache writes
+    logic [11:0] tpos;                  // tok_pos, latched at start
 
     // -------------------------------------------------------------- counters
     logic [11:0]     och;        // output channel (or output word, if pooling)
@@ -284,6 +302,7 @@ module nn_accel #(
     logic           dst_we;
     logic [A_AW-1:0] dst_addr;
     logic [P*8-1:0] dst_data;
+    logic [P-1:0]   dst_be;      // byte enables (one byte at a time for kvt)
 
     // With W_EXT the host writes the memory while the front end waits.
     logic           wm_we;
@@ -297,10 +316,10 @@ module nn_accel #(
     assign wl_base  = c_w_base;
 
     sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
-        .clk, .we(wm_we), .addr(wm_addr), .wdata(w_wdata), .rdata(w_q));
+        .clk, .we(wm_we), .be(1'b1), .addr(wm_addr), .wdata(w_wdata), .rdata(w_q));
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
-        .clk, .we(1'b0), .addr(b_ptr), .wdata('0), .rdata(b_q));
+        .clk, .we(1'b0), .be(1'b1), .addr(b_ptr), .wdata('0), .rdata(b_q));
 
     // Four single-port buffers. In any one layer a buffer has at most one
     // role: source of the window walk, destination of the outputs, shortcut,
@@ -308,29 +327,32 @@ module nn_accel #(
     // Constant tensors (per-pixel biases) are preloaded (BUFx_FILE) at
     // addresses the compiler keeps free for the whole run.
     logic            buf_we   [0:NB-1];
+    logic [P-1:0]    buf_be   [0:NB-1];
     logic [A_AW-1:0] buf_addr [0:NB-1];
     always_comb begin
         for (int k = 0; k < NB; k++) begin
             buf_we[k]   = dst_we && (c_dst == 2'(k));
+            buf_be[k]   = dst_be;
             buf_addr[k] = buf_we[k]                        ? dst_addr :
                           (c_sken && c_skb == 2'(k))       ? sk_addr  :
                           (c_wsen && c_wsb == 2'(k))       ? w_aptr : a_ptr;
         end
         if (in_we) begin
             buf_we[0]   = 1'b1;
+            buf_be[0]   = '1;
             buf_addr[0] = in_addr;
         end
     end
 
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .FILE(BUFA_FILE)) u_bufa (
-        .clk, .we(buf_we[0]), .addr(buf_addr[0]),
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .NBE(P), .FILE(BUFA_FILE)) u_bufa (
+        .clk, .we(buf_we[0]), .be(buf_be[0]), .addr(buf_addr[0]),
         .wdata(in_we ? in_data : dst_data), .rdata(buf_q[0]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .FILE(BUFB_FILE)) u_bufb (
-        .clk, .we(buf_we[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .FILE(BUFC_FILE)) u_bufc (
-        .clk, .we(buf_we[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .FILE(BUFD_FILE)) u_bufd (
-        .clk, .we(buf_we[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .NBE(P), .FILE(BUFB_FILE)) u_bufb (
+        .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .NBE(P), .FILE(BUFC_FILE)) u_bufc (
+        .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .NBE(P), .FILE(BUFD_FILE)) u_bufd (
+        .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
 
     assign a_q  = buf_q[c_src];
     assign sk_q = buf_q[c_skb];
@@ -440,6 +462,9 @@ module nn_accel #(
     logic [LP-1:0]     sm_lane;             // byte of a_q being processed
     logic [4:0]        mv;                  // max pass stage valid (mv[0]: a_q)
     logic              sm_first, sm_prime, sm_idone, sm_outp;
+    logic [15:0]       sm_lim;              // causal: last channel row sees
+    logic [11:0]       m_idx;               // word index of a_q in the max pass
+    logic              b0_m, b1_m, b2_m, b3_m;  // causal: this byte is absent
     logic signed [7:0] sm_m;                // row maximum
     logic [31:0]       sm_sum;
     logic [37:0]       sm_dvd;              // dividend bits not yet brought down
@@ -569,9 +594,20 @@ module nn_accel #(
         endcase
     end
 
-    assign dst_we    = c_pool ? pw_v : (c_smax || c_ln) ? sm_we : (pv[PN-1] && word_full);
-    assign dst_addr  = dp_addr;
-    assign dst_data  = c_pool ? pw_data : (c_smax || c_ln) ? sm_wdata : out_word_n;
+    // kvt: every output byte is written on its own, to byte kt_col of its
+    // output channel's pixel
+    logic [A_AW-1:0] kt_addr;            // word of the current output byte
+    logic [11:0]     kt_col;             // tok_pos + output pixel
+    logic [11:0]     kt_ch;              // output channel
+    // kv: dst_base + tok_pos * dst_pstride, by shift and add
+    logic [A_AW-1:0] kv_acc, kv_md;
+    logic [11:0]     kv_mr;
+    assign dst_we    = c_pool ? pw_v : (c_smax || c_ln) ? sm_we :
+                       c_kvt ? pv[PN-1] : (pv[PN-1] && word_full);
+    assign dst_addr  = c_kvt ? kt_addr : dp_addr;
+    assign dst_data  = c_pool ? pw_data : (c_smax || c_ln) ? sm_wdata :
+                       c_kvt ? {P{q}} : out_word_n;
+    assign dst_be    = c_kvt ? P'(1) << kt_col[LP-1:0] : '1;
 
     logic signed [31:0] best;
 
@@ -626,6 +662,17 @@ module nn_accel #(
             c_smax      <= 1'b0;
             c_smks      <= '0;
             c_ln        <= 1'b0;
+            c_causal    <= 1'b0;
+            c_kv        <= 1'b0;
+            c_kvt       <= 1'b0;
+            tpos        <= '0;
+            sm_lim      <= '0;
+            kt_addr     <= '0;
+            kt_col      <= '0;
+            kt_ch       <= '0;
+            kv_acc      <= '0;
+            kv_md       <= '0;
+            kv_mr       <= '0;
             ln_c        <= '0;
             ln_s1       <= '0;
             ln_s2       <= '0;
@@ -765,7 +812,11 @@ module nn_accel #(
 
             // ------------------------------------------------------ softmax
             mv <= {mv[3:0], (state == S_SM_MAX) && (sm_cnt <= c_rd_last)};
-            if (mv[0]) m0_w <= a_q;
+            m_idx <= sm_cnt;
+            if (mv[0])
+                for (int k = 0; k < P; k++)
+                    m0_w[k*8 +: 8] <= (c_causal && 16'({m_idx, LP'(k)}) > sm_lim)
+                                      ? 8'h80 : a_q[k*8 +: 8];
             if (mv[1])
                 for (int k = 0; k < 4; k++)
                     m1[k] <= ($signed(m0_w[16*k +: 8]) > $signed(m0_w[16*k+8 +: 8]))
@@ -778,6 +829,10 @@ module nn_accel #(
             bv <= {bv[8:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};
             sm_we <= sm_ov && sm_outp && (sm_ob == LP'(P-1));
             b0_x <= sm_x;
+            b0_m <= c_causal && (16'({sm_cnt, sm_lane}) > sm_lim);
+            if (bv[0]) b1_m <= b0_m;
+            if (bv[1]) b2_m <= b1_m;
+            if (bv[2]) b3_m <= b2_m;
             if (bv[0]) begin
                 if (c_ln) b1_d <= ln_ax;
                 else      b1_d <= 9'($signed(sm_m) - b0_x);
@@ -787,7 +842,7 @@ module nn_accel #(
             ln_r <= sm_r[14:0];
             if (bv[2]) b3_t <= b2_p >> c_smks;
             // e = EXP2[t % 32] >> (t / 32), 0 once t / 32 >= 16
-            if (bv[3]) b4_e <= (|b3_t[24:9]) ? 16'd0 : sm_exp >> b3_t[8:5];
+            if (bv[3]) b4_e <= (b3_m || |b3_t[24:9]) ? 16'd0 : sm_exp >> b3_t[8:5];
             if (bv[4] && !sm_outp && !c_ln) sm_sum <= sm_sum + 32'(b4_e);
             if (bv[4]) begin
                 b5_lo <= b4_e[7:0]  * sm_r;
@@ -867,6 +922,16 @@ module nn_accel #(
             end
             if (pw_v) o_cnt <= o_cnt + 16'd1;
 
+            if (c_kvt && pv[PN-1]) begin
+                if (kt_ch == c_ch_last) begin
+                    kt_ch   <= '0;
+                    kt_col  <= kt_col + 12'd1;
+                    kt_addr <= c_dbase + A_AW'((kt_col + 12'd1) >> LP);
+                end else begin
+                    kt_ch   <= kt_ch + 12'd1;
+                    kt_addr <= kt_addr + c_dps;
+                end
+            end
             // output words go to dst_base onward, dst_pstride apart per pixel
             if (dst_we) begin
                 if (dp_word == c_dw_last) begin
@@ -946,6 +1011,7 @@ module nn_accel #(
             case (state)
                 S_IDLE: if (start) begin
                     layer <= '0;
+                    tpos  <= tok_pos;
                     busy  <= 1'b1;
                     state <= S_FETCH;
                 end
@@ -960,8 +1026,11 @@ module nn_accel #(
                     c_pix_step <= cfg[31:20];
                     c_row_step <= cfg[43:32];
                     c_step_x   <= cfg[55:44];
-                    c_step_y   <= cfg[71:56];
-                    c_org      <= cfg[87:72];
+                    c_step_y   <= 16'(cfg[69:56]);
+                    c_causal   <= cfg[70];
+                    c_org      <= 16'(cfg[85:72]);
+                    c_kv       <= cfg[86];
+                    c_kvt      <= cfg[87];
                     c_in_w     <= cfg[95:88];
                     c_in_h     <= cfg[103:96];
                     c_pad      <= cfg[107:104];
@@ -1032,9 +1101,30 @@ module nn_accel #(
                     sm_outp  <= 1'b0;
                     ln_s1    <= '0;
                     ln_s2    <= '0;
+                    sm_lim   <= 16'(tpos);
+                    kt_col   <= tpos;
+                    kt_ch    <= '0;
+                    kt_addr  <= c_dbase + A_AW'(tpos >> LP);
+                    kv_acc   <= '0;
+                    kv_md    <= c_dps;
+                    kv_mr    <= tpos;
                     if (c_smax)    state <= S_SM_MAX;
                     else if (c_ln) state <= S_SM_PASS;   // statistics pass
+                    else if (c_kv) state <= S_KVOFF;
                     else           state <= S_MAC;
+                end
+
+                // kv: the first output pixel goes to row tok_pos
+                S_KVOFF: begin
+                    if (kv_mr == '0) begin
+                        dp_addr <= c_dbase + kv_acc;
+                        dp_pix  <= c_dbase + kv_acc;
+                        state   <= S_MAC;
+                    end else begin
+                        if (kv_mr[0]) kv_acc <= kv_acc + kv_md;
+                        kv_md <= kv_md << 1;
+                        kv_mr <= kv_mr >> 1;
+                    end
                 end
 
                 // softmax, pass 1: the row's maximum, a word per cycle
@@ -1089,6 +1179,7 @@ module nn_accel #(
                                 py <= py + 8'd1;
                             end
                             sm_row   <= sm_row + c_step_x[A_AW-1:0];
+                            sm_lim   <= sm_lim + 16'd1;
                             a_ptr    <= sm_row + c_step_x[A_AW-1:0];
                             sm_cnt   <= '0;
                             sm_first <= 1'b1;

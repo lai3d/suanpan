@@ -210,7 +210,7 @@ module top #(
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
-        .start, .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
+        .start, .tok_pos(12'd0), .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
 

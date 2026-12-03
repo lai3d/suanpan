@@ -8,6 +8,10 @@
 //   +N=<count>   number of images to run (default 100)
 //   +VCD         dump waves to build/tb.vcd
 //
+// Inputs run in order and the activation buffers are not cleared between
+// them, so a network with a KV cache sees the tokens of a sequence one
+// inference after another; tokpos.hex gives each input's position.
+//
 // WEXT (compile with -DWEXT): the accelerator is built with W_EXT = 1, and
 // the testbench plays the host that loads each layer's weights from wseg.hex
 // into the weight memory while the accelerator waits, as the FPGA wrapper
@@ -32,6 +36,7 @@ module tb_nn_accel;
     logic [A_AW-1:0]    in_addr = 0;
     logic [63:0]        in_data = 0;
     logic               start = 0;
+    logic [11:0]        tok_pos = 0;
     logic [6:0]         num_layers = 0;
     logic               busy, done, logit_valid;
     logic [7:0]         class_idx, logit_idx;
@@ -57,7 +62,7 @@ module tb_nn_accel;
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
-        .start, .num_layers, .busy, .done, .class_idx,
+        .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
 
@@ -103,6 +108,7 @@ module tb_nn_accel;
     logic [31:0]  meta     [0:3];            // in_words, n_layers, n_out, constants
     logic [63:0]  images   [0:MAX_N*MAX_IN-1];
     logic [7:0]   labels   [0:MAX_N-1];
+    logic [11:0]  tokpos   [0:MAX_N-1];
     logic [7:0]   g_class  [0:MAX_N-1];
     logic [31:0]  g_logits [0:MAX_N*MAX_OUT-1];
 
@@ -144,6 +150,8 @@ module tb_nn_accel;
         $readmemh({mem, "/meta.hex"}, meta);
         $readmemh({mem, "/images.hex"}, images);
         $readmemh({mem, "/labels.hex"}, labels);
+        for (int i = 0; i < MAX_N; i++) tokpos[i] = '0;
+        $readmemh({mem, "/tokpos.hex"}, tokpos);
         $readmemh({mem, "/golden_class.hex"}, g_class);
         $readmemh({mem, "/golden_logits.hex"}, g_logits);
         in_words = int'(meta[0]);
@@ -181,8 +189,9 @@ module tb_nn_accel;
                 in_data <= images[img*in_words + i];
                 @(posedge clk);
             end
-            in_we <= 0;
-            start <= 1;
+            in_we   <= 0;
+            tok_pos <= tokpos[img];
+            start   <= 1;
             @(posedge clk);
             start <= 0;
             @(posedge clk);
