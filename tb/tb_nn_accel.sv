@@ -15,8 +15,11 @@
 // WEXT (compile with -DWEXT): the accelerator is built with W_EXT = 1, and
 // the testbench plays the host that loads each layer's weights from wseg.hex
 // into the weight memory while the accelerator waits, as the FPGA wrapper
-// does from SDRAM. The weight memory starts as X, so a word read that was
-// not loaded shows up as a mismatch.
+// does from SDRAM. The memory is a ring of 2^W_AW - 1 words (not a power of
+// two, so the wrap is a compare, not dropped carries): each layer goes where
+// the last one ended, and the address wraps within layers too once the
+// weights of all inputs run have passed its end. The weight memory starts as
+// X, so a word read that was not loaded shows up as a mismatch.
 `timescale 1ns/1ps
 module tb_nn_accel;
     localparam int P          = 8;
@@ -48,7 +51,7 @@ module tb_nn_accel;
     logic [6:0]         wl_layer;
     logic [19:0]        wl_base;
     logic               w_we = 0;
-    logic [W_AW-1:0]    w_waddr = 0;
+    logic [W_AW-1:0]    w_waddr = 0, wl_off = 0;
     logic [63:0]        w_wdata = 0;
 
     // GATE: a synthesized netlist has no parameters and no named memories;
@@ -56,12 +59,14 @@ module tb_nn_accel;
 `ifdef GATE
     nn_accel dut (
 `elsif WEXT
-    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1)) dut (
+    localparam int RING = (1 << W_AW) - 1;
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
+               .W_DEPTH(RING)) dut (
 `else
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
         .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
@@ -72,6 +77,7 @@ module tb_nn_accel;
     logic [39:0] wseg  [0:MAX_LAYERS-1];
     bit          wl_busy = 0;
     int          wl_i, wl_n, wl_delay, wl_bad = 0;
+    int          wl_pos = 0;           // ring address of the next layer's first word
     longint      wl_loads = 0, wl_words = 0;
     always @(posedge clk) begin
         w_we     <= 0;
@@ -91,12 +97,14 @@ module tb_nn_accel;
                 wl_delay <= wl_delay - 1;
             end else if (wl_i < wl_n) begin
                 w_we    <= 1;
-                w_waddr <= W_AW'(wl_i);
+                w_waddr <= W_AW'((wl_pos + wl_i) % RING);
                 w_wdata <= wfull[int'(wseg[wl_layer][39:20]) + wl_i];
                 wl_i    <= wl_i + 1;
                 wl_words++;
             end else begin
                 wl_ready <= 1;
+                wl_off   <= W_AW'(wl_pos);
+                wl_pos   <= (wl_pos + wl_n) % RING;
                 wl_busy  <= 0;
                 wl_loads++;
             end
@@ -143,7 +151,7 @@ module tb_nn_accel;
         $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
 `elsif GATE
 `else
-        $readmemh({mem, "/weights.hex"}, dut.u_wmem.mem);
+        $readmemh({mem, "/weights.hex"}, dut.g_wm.u_wmem.mem);
         $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
 `endif
         $readmemh({mem, "/cfg.hex"}, cfg_rom);

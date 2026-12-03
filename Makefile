@@ -149,7 +149,7 @@ FLASH ?= 1
 # FLASH_DATA=1: the simulations put a flash image in the flash model and
 # check that it is played; otherwise the flash is erased and must be ignored
 FLASH_DATA ?= 0
-TBDEFS = -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) $(if $(filter 1,$(FLASH_DATA)),-DFLASH)
+TBDEFS = -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) $(if $(filter 1,$(FLASH_DATA)),-DFLASH) $(if $(W_RING),-DW_RING=$(W_RING))
 
 # RTL simulation of the board wrapper: the LEDs must show the golden class.
 fpga-sim: $(NET)/net_params.vh

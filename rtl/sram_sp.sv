@@ -30,3 +30,28 @@ module sram_sp #(
         rdata <= mem[addr];
     end
 endmodule
+
+/* verilator lint_off DECLFILENAME */
+// Simple dual-port synchronous-read memory: one write port and one read
+// port, usable in the same cycle (block RAM in semi-dual-port mode). A read
+// of the address being written returns don't-care.
+module sram_sdp #(
+    parameter int DW    = 64,
+    parameter int AW    = 8,
+    parameter int DEPTH = 1 << AW
+) (
+    input  logic          clk,
+    input  logic          we,
+    input  logic [AW-1:0] waddr,
+    input  logic [DW-1:0] wdata,
+    input  logic [AW-1:0] raddr,
+    output logic [DW-1:0] rdata
+);
+    logic [DW-1:0] mem [0:DEPTH-1];
+
+    always_ff @(posedge clk) begin
+        if (we) mem[waddr] <= wdata;
+        rdata <= mem[raddr];
+    end
+endmodule
+/* verilator lint_on DECLFILENAME */

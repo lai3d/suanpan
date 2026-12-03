@@ -150,6 +150,7 @@ jobs:
         run: |
           make fpga-sim PY=python
           make fpga-sim PY=python NET=build/restest SDRAM=1
+          make fpga-sim PY=python NET=build/restest SDRAM=1 W_RING=1
           make fpga-sim PY=python FLASH_DATA=1
           make fpga-sim PY=python NET=build/restest SDRAM=1 FLASH_DATA=1
           make fpga-sim PY=python NET=build/vittest

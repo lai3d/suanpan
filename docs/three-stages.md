@@ -60,9 +60,9 @@ MNIST CNN, LeNet-5 and the CIFAR-10 CNN, and 200 inputs of a small residual
 network, with no mismatch. The cycle counts read back from the board equal
 the simulated ones: with the PLL at 54 MHz an MNIST image takes 0.16 ms, a
 CIFAR-10 image 7.4 ms. The residual CIFAR-10 network does not fit the board's block RAM,
-so its weights live in the board's SDRAM and are copied on chip one layer at
-a time: all 10,000 test images give the golden logits (87.72%), at 40.7 ms
-per image.
+so its weights live in the board's SDRAM and stream on chip layer by layer
+while the layers run: all 10,000 test images give the golden logits
+(87.72%), at 40.3 ms per image.
 
 An FPGA is not a small ASIC. It is slower and far less power-efficient than
 the same design as a custom chip, and FPGA-specific blocks (block RAM, DSP
