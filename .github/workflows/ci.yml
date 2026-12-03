@@ -99,6 +99,11 @@ jobs:
           make vittest PY=python
           make sim-full PY=python MEM=build/vittest N_FULL=200
 
+      - name: PyTorch vision transformer on CIFAR-10 from ONNX, 32 images (Verilator)
+        run: |
+          make vit-ci PY=python
+          make sim-full PY=python MEM=build/vit-ci N_FULL=32
+
       - name: PyTorch residual CIFAR-10 network from ONNX, 4 images (Verilator)
         run: |
           make resnet-ci PY=python
@@ -121,6 +126,9 @@ jobs:
 
       - name: FPGA build of the residual CIFAR-10 network, weights in SDRAM (place and route only)
         run: make fpga PY=python NET=build/resnet-ci SDRAM=1
+
+      - name: FPGA build of the vision transformer, weights in SDRAM (place and route only)
+        run: make fpga PY=python NET=build/vit-ci SDRAM=1
 
       - name: SDRAM controller with the SDRAM model, at 27 and 54 MHz
         run: make sdram-sim

@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lenet5 cifar10 cifar10-ci resnet resnet-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -84,6 +84,10 @@ vittest:
 resnet:
 	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet --data cifar10
 
+# Compile the PyTorch vision transformer in examples/ -> build/vit
+vit:
+	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit --data cifar10
+
 # Compile the PyTorch LeNet-5 in examples/ -> build/lenet5
 lenet5:
 	$(PY) tools/compile.py examples/lenet5.onnx --out build/lenet5 --data mnist
@@ -102,6 +106,10 @@ resnet-ci:
 
 cifar10-ci:
 	$(PY) tools/compile.py examples/cifar10.onnx --out build/cifar10-ci \
+	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
+
+vit-ci:
+	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit-ci \
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------

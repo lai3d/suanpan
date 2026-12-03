@@ -62,7 +62,7 @@ def load_data(args):
 
 
 def compile_onnx(args):
-    input_shape, specs, fparams, links, linear = onnx_io.from_onnx(args.model)
+    input_shape, specs, fparams, links, linear, pos = onnx_io.from_onnx(args.model)
     raw_shape = input_shape
     calib, test, labels = load_data(args)
     if calib.shape[1:] != raw_shape or test.shape[1:] != raw_shape:
@@ -71,7 +71,7 @@ def compile_onnx(args):
     notes = []
 
     # float reference on the model exactly as imported
-    geo0 = nnc.geometry(input_shape, specs, links, linear)
+    geo0 = nnc.geometry(input_shape, specs, links, linear, pos)
     private = nnc.input_is_private(geo0)      # may the input layout be changed?
     float_pred = nnc.float_forward(geo0, fparams, test / 127.0).argmax(1)
 
@@ -93,7 +93,7 @@ def compile_onnx(args):
         calib, test = nnc.s2d_input(calib, s2d), nnc.s2d_input(test, s2d)
         notes.append("first convolution rewritten onto a space-to-depth input")
 
-    geo = nnc.geometry(input_shape, specs, links, linear)
+    geo = nnc.geometry(input_shape, specs, links, linear, pos)
     if not args.no_overlap and nnc.apply_overlap(geo):
         notes.append(f"first convolution reads overlap-packed input, "
                      f"{geo[0]['ovl']} pixels per word")
@@ -103,14 +103,20 @@ def compile_onnx(args):
     print(f"model          : {args.model}")
     print(f"input          : {raw_shape[0]}x{raw_shape[1]}x{raw_shape[2]} (H x W x C)")
     for g in geo:
-        shape = f"{g['oh']}x{g['ow']}x{g['oc']}"
+        shape = "x".join(str(d) for d in g["out_shape"])
         if g["kind"] == "pool":
-            print(f"  pool {g['kh']}x{g['kw']}/{g['s']:<14} -> {shape}")
+            what = f"pool {g['kh']}x{g['kw']}/{g['s']}"
         elif g["kind"] == "fc":
-            print(f"  fc {g['oc']:<19} -> {shape}")
+            what = f"fc {g['oc']}"
+        elif g["kind"] == "matmul":
+            what = (f"matmul x tensor {g['b']}" + (f" into {g['into']}" if g["into"] else ""))
+        elif g["kind"] in ("transpose", "softmax", "layernorm"):
+            what = g["kind"]
         else:
-            skip = "" if g["add"] is None else f"  + tensor {g['add']}"
-            print(f"  conv {g['kh']}x{g['kw']}/{g['s']} pad {g['p']} x{g['oc']:<5} -> {shape}{skip}")
+            what = f"conv {g['kh']}x{g['kw']}/{g['s']} pad {g['p']} x{g['oc']}"
+        extra = (f"  + tensor {g['add']}" if g["add"] is not None
+                 else "  + per-pixel bias" if g.get("pos") else "")
+        print(f"  {what:<24} -> {shape}{extra}")
     for note in notes:
         print(f"rewrite        : {note}")
     agree = (float_pred == info["pred"]).mean() * 100

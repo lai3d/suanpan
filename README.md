@@ -112,11 +112,42 @@ channels with a strided convolution between them.
 It is 7 points more accurate than the plain CNN above, for 5.4 times the
 cycles and 3.8 times the weights.
 
+`examples/cifar10_vit.onnx` is a small vision transformer
+(`examples/train_cifar10_vit.py`): 4×4 patches make 64 tokens of 48
+channels, with a learned position embedding; four pre-norm blocks of
+two-head attention and a ReLU MLP of 96; then a final LayerNorm, each token
+reduced to 8 channels, and one classifier over all of them (the accelerator
+has no average pooling). It has 86,882 parameters and trains in 8 minutes on
+a laptop GPU (100 epochs).
+
+| Vision transformer from PyTorch | |
+|---|---|
+| Layers | 64: patch embedding (conv 4×4/4) + position embedding; 4 × (LayerNorm, Q, K, V, V transposed, 2 × (Q·Kᵀ, softmax, ·V), projection + residual, LayerNorm, MLP + residual); LayerNorm, fc 8 per token, fc 10 |
+| Accuracy, float / INT8 | 81.07% / 80.56% |
+| INT8 picks the float model's class | 96.06% of test images |
+| RTL vs golden model, 10,000 images | 0 mismatches |
+| Weights | 80.4 KB |
+| Clock cycles per inference | 1,113,596 on average (LayerNorm varies a little with the data) |
+
+```bash
+python tools/compile.py examples/cifar10_vit.onnx --out build/vit --data cifar10
+make sim-full MEM=build/vit N_FULL=200
+```
+
+At this size the transformer is no better than the plain CNN (81.1% / 80.5%)
+and costs 2.8 times its cycles; the residual network is 7 points ahead of
+both. Quantization costs it 0.5 points: LayerNorm, softmax and the residual
+stream run in INT8 like everything else.
+
 What the compiler does:
 
 - **Imports** Conv, BatchNormalization (folded into the convolution), Relu,
   MaxPool, Flatten, Gemm / MatMul + Add, and Add as a residual connection
-  (folded into the convolution it follows).
+  (folded into the convolution it follows); for transformers, tokens
+  (`x.flatten(2).transpose(1, 2)`), a position embedding added to them,
+  `nn.Linear` on tokens, LayerNormalization, heads sliced out of Q, K and V,
+  Q·Kᵀ and its scale, Softmax, A·V and the heads joined with Concat (see
+  `model/onnx_io.py` for the exact forms).
 - **Rewrites** the network without changing what it computes: convolution
   channel counts are rounded up to a multiple of 8 with all-zero filters
   (LeNet's 6 becomes 8); a leading fully-connected layer gets a densely packed
@@ -133,7 +164,8 @@ What the compiler does:
   which is what the RTL is compared against.
 
 Requirements on the model: one input; a chain of layers, optionally with
-residual connections whose shortcut is an earlier stored tensor; images
+residual connections whose shortcut is an earlier stored tensor, or a
+transformer over the pixels of a convolution's output; images
 scaled to [0, 1] with no other normalization; a hidden convolution or
 fully-connected layer may be followed by ReLU or not (without it the layer is
 linear and its output signed, -128..127); raw logits at the end. Anything else is rejected with
@@ -150,11 +182,11 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 47,919 combinational + 3,079 flip-flops |
-| Logic area | 324,267 µm² (0.324 mm²), 24% of it sequential |
+| Standard cells | 48,010 combinational + 3,085 flip-flops |
+| Logic area | 324,216 µm² (0.324 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
-| Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
-| Memory as configured | 1,617 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 28 kbit parameters, 16 kbit layer table |
+| Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms |
+| Memory as configured | 1,810 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table |
 | Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
 These are logic-synthesis estimates, not sign-off numbers: there is no
@@ -185,7 +217,8 @@ comparable.
 | 11. Products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
 | 12. Softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
 | 13. LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
-| 14. Current: per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
+| 14. Per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
+| 15. Current: 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -266,6 +299,12 @@ What each step changed in the RTL:
   the weights. The compiler stores a per-pixel bias (a position embedding)
   as an int8 constant tensor in a buffer it keeps for the whole run, and the
   shortcut path adds it. Logic grows by 0.1%.
+
+- **15**: no new datapath. The parameter memory grows from 512 to 4,096
+  words (three more address bits; the descriptor's 12-bit `b_base` already
+  reached that far), because the vision transformer needs 2,802: one per
+  output channel of every layer, products and LayerNorms included. The
+  logic is the same within mapper noise.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -351,7 +390,25 @@ word, row changes and refreshes included. (The first version opened and
 closed a row for every word, about 9 cycles each, and cost 14%.) The
 cycle count in this mode includes the loading, and depends slightly on where
 SDRAM refreshes fall, so it is not exactly the simulated one. To fit the
-cache, the per-channel parameters are built from logic instead of block RAM.
+cache, the per-channel parameters are built from logic instead of block RAM
+when there are at most 512 of them, as here.
+
+The vision transformer runs the same way (`make fpga NET=build/vit SDRAM=1`):
+its 80.4 KB of weights also exceed the block RAM left beside its buffers.
+Its 2,802 parameter words stay in block RAM (9 blocks); as logic they cost
+6,900 LUTs and brought the clock down to 56 MHz.
+
+| Vision transformer, weights in SDRAM | |
+|---|---|
+| Block RAM (of 46) | 33 |
+| LUT4 (of 20,736) | 10,455 |
+| Timing (54 MHz required) | 66 MHz |
+| Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) |
+| On the board: test images, mismatches with the golden model | 10,000, 0 |
+| On the board: accuracy | 80.56% |
+| Accelerator cycles per inference, read from the board | 1,135,261 (about 1,113,600 computing, the rest, 1.9%, loading weights) |
+| Inference time at 54 MHz | 21.0 ms |
+| Round trip per image over the 3 Mbaud UART | 50.0 ms |
 
 The SDRAM read data is sampled 2.5 cycles after the READ command at 54 MHz
 (on the falling edge) and 2 cycles after it at 27 MHz. The board's clock and
@@ -428,6 +485,8 @@ What has and has not been checked:
   varies a little with the data, because normalizing q takes one cycle per
   leading zero), and 100 of `build/vittest`, a two-block vision transformer
   on random weights with a position embedding, 33 layers (30,402 cycles).
+  The trained vision transformer ran its whole test set with its weights in
+  SDRAM (above).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -466,7 +525,7 @@ flowchart LR
 
     subgraph mem[Memories]
         wmem[(Weights<br/>16384 × 64 bit)]
-        bmem[(Parameters<br/>512 × 54 bit)]
+        bmem[(Parameters<br/>4,096 × 54 bit)]
         bufa[(Activation<br/>buffers A, B, C<br/>2048 × 64 bit each)]
     end
 
@@ -561,7 +620,8 @@ expressed.
   whole run; it is preloaded with the weights (`buf<a..d>.hex`), not sent
   with every input, and added the way a shortcut is.
 
-Limits: pooling is max only; a network has at most 64 layers; the four
+Limits: pooling is max only; a network has at most 64 layers and 4,096
+parameter words (one per output channel of each layer); the four
 buffers hold 2,048 words each; a shortcut is a stored tensor, added before
 the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
 and a LayerNorm row is at most 512 channels; convolution
@@ -582,8 +642,8 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `model/onnx_io.py`, `tools/compile.py` — ONNX front end and command line.
 - `model/train.py` — numpy training of the built-in networks.
 - `model/datasets.py` — MNIST and CIFAR-10 loaders.
-- `examples/` — LeNet-5, a CIFAR-10 CNN and a residual CIFAR-10 network
-  trained in PyTorch, with their ONNX files.
+- `examples/` — LeNet-5, a CIFAR-10 CNN, a residual CIFAR-10 network and a
+  vision transformer trained in PyTorch, with their ONNX files.
 - `tests/test_compiler.py` — compiler tests. `tests/make_residual_net.py`
   builds a small random residual network for RTL regression.
 - `tb/tb_nn_accel.sv` — self-checking testbench.
