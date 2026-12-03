@@ -150,12 +150,12 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 23,963 combinational + 1,729 flip-flops |
-| Logic area | 168,169 µm² (0.168 mm²), 26% of it sequential |
+| Standard cells | 33,507 combinational + 2,286 flip-flops |
+| Logic area | 231,289 µm² (0.231 mm²), 25% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
-| Memory as configured | 1,473 kbit: weights 1,049 kbit, 3 × 131 kbit activations, 28 kbit parameters, 3 kbit layer table |
-| Memory the MNIST CNN alone needs | 109 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 3 kbit layer table |
+| Memory as configured | 1,605 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 28 kbit parameters, 4 kbit layer table |
+| Memory the MNIST CNN alone needs | 110 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 4 kbit layer table |
 
 These are logic-synthesis estimates, not sign-off numbers: there is no
 placement, routing, clock tree or SRAM macro yet (SRAM access time may well
@@ -182,7 +182,8 @@ comparable.
 | 8. Overlap-packed input (compiler only, same hardware) | 2.6 ns | 142,457 µm² | 6,379 | 8,651 |
 | 9. Residual connections (third buffer, shortcut add, 16 layers) | 2.6 ns | 157,263 µm² | 6,379 | 8,651 |
 | 10. Layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
-| 11. Current: products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
+| 11. Products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
+| 12. Current: softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -235,6 +236,16 @@ What each step changed in the RTL:
   each head writes its channels of one concatenated tensor, and the shortcut
   is read from `skip_base`. A fourth buffer; every buffer can hold several
   tensors. The layer table grows to 256 bits. Logic grows by 6%.
+
+- **12**: a softmax unit. A layer with `smax` reads each pixel's channels
+  three times: one word per cycle for the maximum, through a pipelined max
+  tree, then one byte per cycle to sum e = 2^(−(m−x)·K/2^KS), from a 32-entry
+  table and a shift, then once more to write e · R, where R = ⌊127·2³¹ / sum⌋
+  comes from a restoring divider, one bit per cycle, between the two byte
+  passes. Every step is one operation per pipeline stage, so the unit is not
+  slower than the MAC. Logic grows by 38%, most of it the divider, the
+  multipliers for (m−x)·K and e·R, and their pipeline registers; a smaller
+  unit would share the MAC's multipliers, at the cost of more control.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -390,9 +401,9 @@ What has and has not been checked:
   the golden model. So did all 200 test inputs of `build/restest`, the small
   random residual network, which covers the shortcut path and the third
   buffer on hardware (7,979 cycles on the board, as in simulation), and 100
-  test inputs of `build/attntest`, two-head attention without softmax
-  (products of two activations, a transpose, heads written into one tensor;
-  4,859 cycles on the board, as in simulation).
+  test inputs of `build/attntest`, two-head attention with softmax
+  (products of two activations, a transpose, softmax, heads written into one
+  tensor; 7,973 cycles on the board, as in simulation).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -510,10 +521,16 @@ expressed.
   channel is a token of K. A head reads a slice of the channels on both
   sides. A **transpose** is the same with the identity as input, and is
   exact.
+- **Softmax** runs over the channels of each pixel (a row of attention
+  scores) in integers only: e is a power of two looked up in a 32-entry table
+  and shifted, the row sum is divided once, and every output is e times that
+  reciprocal, rounded, at scale 1/127. The compiler picks K and its shift from
+  the input's scale; rows within about 0.02 of the real softmax.
 
 Limits: pooling is max only; a network has at most 16 layers; the four
 buffers hold 2,048 words each; a shortcut is a stored tensor, added before
-the clamp; there is no softmax or LayerNorm yet; convolution
+the clamp; softmax rows are a multiple of 8 channels long, and there is no
+LayerNorm yet; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 

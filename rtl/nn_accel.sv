@@ -14,6 +14,12 @@
 //                   (attention's Q.K^T and A.V)
 //     transpose   : with `eye` the x operand is the identity matrix instead of
 //                   a buffer, so a matmul against it writes its w tensor transposed
+//     softmax     : per output pixel (a row of C channels, C = out_ch):
+//                   m = max x;  t = ((m - x) * K) >> KS;  e = EXP2[t % 32] >> (t / 32)
+//                   (EXP2[f] = 2^15 * 2^(-f/32), 0 once t / 32 >= 16);
+//                   R = floor(127 * 2^31 / sum e);  y = (e * R + 2^30) >> 31, 0..127
+//                   K is skip_mult and KS sm_shift; the three passes over a row
+//                   (max, sum, output) and the divider run in their own states.
 // bias, M and S come from one parameter word per output channel; K is per layer.
 // Stored activations are signed int8. A layer with ReLU only produces 0..127,
 // which reads the same as signed, so pooling compares and the shortcut x are
@@ -79,6 +85,8 @@
 //     [225:214] dst_base   address of the output's first word
 //     [237:226] dst_pstride  words from one output pixel to the next
 //     [249:238] skip_base  address of the shortcut tensor's first word
+//     [250]     smax       softmax over each output pixel's channels
+//     [254:251] sm_shift   KS (K is skip_mult)
 //
 // Parameter word, one per output channel: [31:0] bias, [47:32] M, [53:48] S.
 //
@@ -167,7 +175,8 @@ module nn_accel #(
 
     // front end: walks layers, output pixels and kernel windows
     typedef enum logic [3:0] {
-        S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE
+        S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE,
+        S_SM_MAX, S_SM_PASS, S_SM_DIV
     } state_t;
     state_t state;
 
@@ -191,6 +200,8 @@ module nn_accel #(
     logic [11:0] c_wcs;                 // w words between output channels' kernels
     logic [A_AW-1:0] c_dbase, c_dps, c_skbase;
     logic [11:0] c_dw_last;             // words per output pixel - 1
+    logic        c_smax;                // softmax layer
+    logic [3:0]  c_smks;                // softmax: KS
 
     // -------------------------------------------------------------- counters
     logic [11:0]     och;        // output channel (or output word, if pooling)
@@ -393,9 +404,95 @@ module nn_accel #(
             out_word_n[k*8 +: 8] = (o_cnt[LP-1:0] == LP'(k)) ? q : out_word[k*8 +: 8];
     end
     assign word_full = (o_cnt[LP-1:0] == LP'(P-1)) || pe[PN-1];
-    assign dst_we    = c_pool ? pw_v : (pv[PN-1] && word_full);
+    // ------------------------------------------------------------- softmax
+    // A row is read three times: one word per cycle for its maximum, then one
+    // byte per cycle for the sum of e, then again for the outputs, with the
+    // divider in between. One operation per stage, so that none of this is
+    // slower than the MAC (P = 8 is assumed by the max tree):
+    //   max pass:   m0 word, m1 / m2 / m3 levels of the max tree, then m
+    //   byte passes: b0 x  b1 d = m - x  b2 d * K  b3 t = >> KS  b4 e
+    //                b5 sum += e (sum pass) or e * R as e[7:0] * R and e[15:8] * R
+    //                b6 e * R + 2^30, whose bits 38:31 are y (output pass)
+    // Rows are contiguous: row r starts at org + r * step_x.
+    logic [A_AW-1:0]   sm_row;              // first word of the current row
+    logic [11:0]       sm_cnt;              // words of the row issued in this pass
+    logic [LP-1:0]     sm_lane;             // byte of a_q being processed
+    logic [4:0]        mv;                  // max pass stage valid (mv[0]: a_q)
+    logic              sm_first, sm_prime, sm_idone, sm_outp;
+    logic signed [7:0] sm_m;                // row maximum
+    logic [31:0]       sm_sum;
+    logic [37:0]       sm_dvd;              // dividend bits not yet brought down
+    logic [32:0]       sm_rem;
+    logic [23:0]       sm_r;                // R
+    logic [5:0]        sm_dcnt;
+    logic [P*8-1:0]    m0_w;
+    logic signed [7:0] m1 [0:3];
+    logic signed [7:0] m2 [0:1];
+    logic signed [7:0] m3;
+    logic [6:0]        bv;                  // byte pass stage valid
+    logic signed [7:0] b0_x;
+    logic [8:0]        b1_d;
+    logic [24:0]       b2_p, b3_t;
+    logic [15:0]       b4_e;
+    logic [31:0]       b5_lo, b5_hi;        // e[7:0] * R, e[15:8] * R
+    logic [39:0]       b6_y;
+    logic [LP-1:0]     sm_ob;               // output byte within the word
+    logic [P*8-1:0]    sm_word, sm_word_n, sm_wdata;
+    logic              sm_we;
+    logic signed [7:0] sm_x;
+    logic [15:0]       sm_exp;
+    logic [32:0]       sm_rem2;
+    assign sm_rem2 = {sm_rem[31:0], sm_dvd[37]};
+    always_comb begin
+        sm_x = '0;
+        for (int k = 0; k < P; k++)
+            if (sm_lane == LP'(k)) sm_x = a_q[k*8 +: 8];
+    end
+    always_comb begin
+        for (int k = 0; k < P; k++)
+            sm_word_n[k*8 +: 8] = (sm_ob == LP'(k)) ? b6_y[38:31] : sm_word[k*8 +: 8];
+    end
+    always_comb begin
+        case (b3_t[4:0])
+            5'd0: sm_exp = 16'd32768;
+            5'd1: sm_exp = 16'd32066;
+            5'd2: sm_exp = 16'd31379;
+            5'd3: sm_exp = 16'd30706;
+            5'd4: sm_exp = 16'd30048;
+            5'd5: sm_exp = 16'd29405;
+            5'd6: sm_exp = 16'd28774;
+            5'd7: sm_exp = 16'd28158;
+            5'd8: sm_exp = 16'd27554;
+            5'd9: sm_exp = 16'd26964;
+            5'd10: sm_exp = 16'd26386;
+            5'd11: sm_exp = 16'd25821;
+            5'd12: sm_exp = 16'd25268;
+            5'd13: sm_exp = 16'd24726;
+            5'd14: sm_exp = 16'd24196;
+            5'd15: sm_exp = 16'd23678;
+            5'd16: sm_exp = 16'd23170;
+            5'd17: sm_exp = 16'd22674;
+            5'd18: sm_exp = 16'd22188;
+            5'd19: sm_exp = 16'd21713;
+            5'd20: sm_exp = 16'd21247;
+            5'd21: sm_exp = 16'd20792;
+            5'd22: sm_exp = 16'd20347;
+            5'd23: sm_exp = 16'd19911;
+            5'd24: sm_exp = 16'd19484;
+            5'd25: sm_exp = 16'd19066;
+            5'd26: sm_exp = 16'd18658;
+            5'd27: sm_exp = 16'd18258;
+            5'd28: sm_exp = 16'd17867;
+            5'd29: sm_exp = 16'd17484;
+            5'd30: sm_exp = 16'd17109;
+            5'd31: sm_exp = 16'd16743;
+            default: sm_exp = 16'd0;
+        endcase
+    end
+
+    assign dst_we    = c_pool ? pw_v : c_smax ? sm_we : (pv[PN-1] && word_full);
     assign dst_addr  = dp_addr;
-    assign dst_data  = c_pool ? pw_data : out_word_n;
+    assign dst_data  = c_pool ? pw_data : c_smax ? sm_wdata : out_word_n;
 
     logic signed [31:0] best;
 
@@ -447,6 +544,39 @@ module nn_accel #(
             c_dps       <= '0;
             c_skbase    <= '0;
             c_dw_last   <= '0;
+            c_smax      <= 1'b0;
+            c_smks      <= '0;
+            sm_row      <= '0;
+            sm_cnt      <= '0;
+            sm_lane     <= '0;
+            mv          <= '0;
+            m0_w        <= '0;
+            for (int k = 0; k < 4; k++) m1[k] <= '0;
+            for (int k = 0; k < 2; k++) m2[k] <= '0;
+            m3          <= '0;
+            bv          <= '0;
+            b0_x        <= '0;
+            b1_d        <= '0;
+            b2_p        <= '0;
+            b3_t        <= '0;
+            b4_e        <= '0;
+            b5_lo       <= '0;
+            b5_hi       <= '0;
+            b6_y        <= '0;
+            sm_first    <= 1'b0;
+            sm_prime    <= 1'b0;
+            sm_idone    <= 1'b0;
+            sm_outp     <= 1'b0;
+            sm_m        <= '0;
+            sm_sum      <= '0;
+            sm_dvd      <= '0;
+            sm_rem      <= '0;
+            sm_r        <= '0;
+            sm_dcnt     <= '0;
+            sm_ob       <= '0;
+            sm_word     <= '0;
+            sm_wdata    <= '0;
+            sm_we       <= 1'b0;
             v0          <= 1'b0;
             v1          <= 1'b0;
             v2          <= 1'b0;
@@ -518,6 +648,38 @@ module nn_accel #(
         end else begin
             done        <= 1'b0;
             logit_valid <= 1'b0;
+
+            // ------------------------------------------------------ softmax
+            mv <= {mv[3:0], (state == S_SM_MAX) && (sm_cnt <= c_rd_last)};
+            if (mv[0]) m0_w <= a_q;
+            if (mv[1])
+                for (int k = 0; k < 4; k++)
+                    m1[k] <= ($signed(m0_w[16*k +: 8]) > $signed(m0_w[16*k+8 +: 8]))
+                             ? m0_w[16*k +: 8] : m0_w[16*k+8 +: 8];
+            if (mv[2])
+                for (int k = 0; k < 2; k++)
+                    m2[k] <= (m1[2*k] > m1[2*k+1]) ? m1[2*k] : m1[2*k+1];
+            if (mv[3]) m3 <= (m2[0] > m2[1]) ? m2[0] : m2[1];
+
+            bv <= {bv[5:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};
+            sm_we <= bv[6] && sm_outp && (sm_ob == LP'(P-1));
+            b0_x <= sm_x;
+            if (bv[0]) b1_d <= 9'($signed(sm_m) - b0_x);
+            if (bv[1]) b2_p <= b1_d * c_skm;
+            if (bv[2]) b3_t <= b2_p >> c_smks;
+            // e = EXP2[t % 32] >> (t / 32), 0 once t / 32 >= 16
+            if (bv[3]) b4_e <= (|b3_t[24:9]) ? 16'd0 : sm_exp >> b3_t[8:5];
+            if (bv[4] && !sm_outp) sm_sum <= sm_sum + 32'(b4_e);
+            if (bv[4]) begin
+                b5_lo <= b4_e[7:0]  * sm_r;
+                b5_hi <= b4_e[15:8] * sm_r;
+            end
+            if (bv[5]) b6_y <= (40'(b5_hi) << 8) + 40'(b5_lo) + (40'd1 << 30);
+            if (bv[6] && sm_outp) begin
+                sm_ob    <= sm_ob + 1'b1;
+                sm_word  <= (sm_ob == LP'(P-1)) ? '0 : sm_word_n;
+                sm_wdata <= sm_word_n;
+            end
 
             // ------------------------------------------------ MAC pipeline
             v0 <= (state == S_MAC);
@@ -671,6 +833,8 @@ module nn_accel #(
                     c_dbase    <= cfg[214 +: A_AW];
                     c_dps      <= cfg[226 +: A_AW];
                     c_skbase   <= cfg[238 +: A_AW];
+                    c_smax     <= cfg[250];
+                    c_smks     <= cfg[254:251];
                     // words per output pixel: pooling counts words, else bytes
                     if (cfg[172]) c_dw_last <= cfg[139:128] - 12'd1;
                     else          c_dw_last <= (cfg[139:128] - 12'd1) >> LP;
@@ -704,7 +868,93 @@ module nn_accel #(
                     o_cnt    <= '0;
                     h_cnt    <= '0;
                     out_word <= '0;
-                    state    <= S_MAC;
+                    sm_row   <= c_org[A_AW-1:0];
+                    sm_cnt   <= '0;
+                    sm_first <= 1'b1;
+                    if (c_smax) state <= S_SM_MAX;
+                    else        state <= S_MAC;
+                end
+
+                // softmax, pass 1: the row's maximum, a word per cycle
+                S_SM_MAX: begin
+                    if (sm_cnt <= c_rd_last) begin
+                        a_ptr  <= a_ptr + 1'b1;
+                        sm_cnt <= sm_cnt + 12'd1;
+                    end
+                    if (mv[4]) begin
+                        if (sm_first || m3 > sm_m) sm_m <= m3;
+                        sm_first <= 1'b0;
+                    end
+                    if (sm_cnt > c_rd_last && mv == '0) begin
+                        a_ptr    <= sm_row;
+                        sm_cnt   <= '0;
+                        sm_lane  <= '0;
+                        sm_prime <= 1'b1;
+                        sm_idone <= 1'b0;
+                        sm_outp  <= 1'b0;
+                        sm_sum   <= '0;
+                        state    <= S_SM_PASS;
+                    end
+                end
+
+                // softmax, passes 2 and 3: a byte per cycle into b0. The next
+                // word is addressed while the last byte of this one is used.
+                S_SM_PASS: begin
+                    if (sm_prime) begin
+                        sm_prime <= 1'b0;
+                    end else if (!sm_idone) begin
+                        if (sm_lane == LP'(P-2)) a_ptr <= a_ptr + 1'b1;
+                        sm_lane <= sm_lane + 1'b1;
+                        if (sm_lane == LP'(P-1)) begin
+                            sm_cnt <= sm_cnt + 12'd1;
+                            if (sm_cnt == c_rd_last) sm_idone <= 1'b1;
+                        end
+                    end else if (bv == '0 && !sm_we) begin
+                        if (!sm_outp) begin
+                            sm_dvd  <= 38'd127 << 31;
+                            sm_rem  <= '0;
+                            sm_dcnt <= 6'd37;
+                            state   <= S_SM_DIV;
+                        end else if (col_end && py == c_oh_last) begin
+                            state <= S_DRAIN;
+                        end else begin
+                            if (!col_end) begin
+                                px <= px + 8'd1;
+                            end else begin
+                                px <= '0;
+                                py <= py + 8'd1;
+                            end
+                            sm_row   <= sm_row + c_step_x[A_AW-1:0];
+                            a_ptr    <= sm_row + c_step_x[A_AW-1:0];
+                            sm_cnt   <= '0;
+                            sm_first <= 1'b1;
+                            state    <= S_SM_MAX;
+                        end
+                    end
+                end
+
+                // softmax: R = floor(127 * 2^31 / sum), one quotient bit a cycle
+                S_SM_DIV: begin
+                    if (sm_rem2 >= 33'(sm_sum)) begin
+                        sm_rem <= sm_rem2 - 33'(sm_sum);
+                        sm_r   <= {sm_r[22:0], 1'b1};
+                    end else begin
+                        sm_rem <= sm_rem2;
+                        sm_r   <= {sm_r[22:0], 1'b0};
+                    end
+                    sm_dvd  <= sm_dvd << 1;
+                    sm_dcnt <= sm_dcnt - 6'd1;
+                    if (sm_dcnt == '0) begin
+                        a_ptr    <= sm_row;
+                        sm_cnt   <= '0;
+                        sm_lane  <= '0;
+                        sm_prime <= 1'b1;
+                        sm_idone <= 1'b0;
+                        sm_outp  <= 1'b1;
+                        sm_ob    <= '0;
+                        sm_word  <= '0;
+                        state    <= S_SM_PASS;
+                    end
                 end
 
                 // Walk the window one word per cycle. A kernel's words are
