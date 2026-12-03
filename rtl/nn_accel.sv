@@ -9,6 +9,11 @@
 //     pooling     : y = lane-wise maximum over the window, written as a word
 //     shortcut    : a hidden layer can add another layer's output x before the
 //                   clamp:  y = clamp((acc * M + ((x * K) << (S-14)) + 2^(S-1)) >>> S, 0, 127)
+//     matmul      : the w operand can come from an activation buffer instead of
+//                   the weight memory, so a layer multiplies two activations
+//                   (attention's Q.K^T and A.V)
+//     transpose   : with `eye` the x operand is the identity matrix instead of
+//                   a buffer, so a matmul against it writes its w tensor transposed
 // bias, M and S come from one parameter word per output channel; K is per layer.
 // Stored activations are signed int8. A layer with ReLU only produces 0..127,
 // which reads the same as signed, so pooling compares and the shortcut x are
@@ -40,7 +45,7 @@
 //
 // The network is a small table of layer descriptors (the "program") in a
 // memory the host writes through the cfg_* port while the core is idle.
-// Each 208-bit entry is, LSB first (keep in sync with model/nnc.py):
+// Each 256-bit entry is, LSB first (keep in sync with model/nnc.py):
 //     [3:0]     kw         kernel width in pixels
 //     [7:4]     kh         kernel rows
 //     [19:8]    rd_words   words read per window pixel
@@ -66,15 +71,24 @@
 //     [180]     skip_en    add the shortcut (residual connection)
 //     [196:181] skip_mult  K, the shortcut's scale as a fraction of 2^14
 //     [197]     lin        no ReLU: clamp the output to -128..127, not 0..127
+//     [198]     wsrc_en    read the w operand from an activation buffer
+//     [200:199] wsrc_buf   ... this one; w_base is then an address in it
+//     [212:201] w_cstride  w words from one output channel's kernel to the next
+//     [213]     eye        x operand is the identity: word k of output pixel
+//                          px is 1 in byte px - 8k, else 0 (no buffer read)
+//     [225:214] dst_base   address of the output's first word
+//     [237:226] dst_pstride  words from one output pixel to the next
+//     [249:238] skip_base  address of the shortcut tensor's first word
 //
 // Parameter word, one per output channel: [31:0] bias, [47:32] M, [53:48] S.
 //
 // Weights for one output pixel are out_ch consecutive kernels, and the same
-// kernels are reused for every pixel. There are three activation buffers; each
-// layer names the one it reads and the one it writes, and a shortcut is read
-// from a third. A plain chain alternates between buffers 0 and 1; the third is
-// what lets a residual block keep its input while two layers run. The host
-// loads the input into buffer 0.
+// kernels are reused for every pixel. There are four activation buffers; each
+// layer names the one it reads, the one it writes, the one holding a shortcut
+// and the one holding an activation used as its w operand, all different.
+// A buffer can hold several tensors at different addresses. A plain chain
+// alternates between buffers 0 and 1. The host loads the input into buffer 0
+// at address 0.
 //
 // Off-chip weights (W_EXT = 1): the weight memory then holds one layer at a
 // time and is addressed from 0 within the layer. After reading a layer's
@@ -97,6 +111,7 @@ module nn_accel #(
     parameter int BUFA_DEPTH = 0,
     parameter int BUFB_DEPTH = 0,
     parameter int BUFC_DEPTH = 0,
+    parameter int BUFD_DEPTH = 0,
     parameter int B_DEPTH    = 0,
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
     // optional $readmemh images for the weight and parameter memories (ROM use)
@@ -109,7 +124,7 @@ module nn_accel #(
     // host: program the layer table (only while idle)
     input  logic                cfg_we,
     input  logic [$clog2(MAX_LAYERS)-1:0] cfg_addr,
-    input  logic [207:0]        cfg_data,
+    input  logic [255:0]        cfg_data,
 
     // host: load input activations into buffer A (only while idle)
     input  logic                in_we,
@@ -144,6 +159,10 @@ module nn_accel #(
     localparam int BUF0_WORDS = (BUFA_DEPTH != 0) ? BUFA_DEPTH : (1 << A_AW);
     localparam int BUF1_WORDS = (BUFB_DEPTH != 0) ? BUFB_DEPTH : (1 << A_AW);
     localparam int BUF2_WORDS = (BUFC_DEPTH != 0) ? BUFC_DEPTH : (1 << A_AW);
+    localparam int BUF3_WORDS = (BUFD_DEPTH != 0) ? BUFD_DEPTH : (1 << A_AW);
+    localparam int NB = 4;                   // activation buffers
+    // the w pointer addresses either the weight memory or a buffer
+    localparam int WP = (W_AW > A_AW) ? W_AW : A_AW;
     localparam int B_WORDS = (B_DEPTH != 0) ? B_DEPTH    : (1 << B_AW);
 
     // front end: walks layers, output pixels and kernel windows
@@ -154,9 +173,9 @@ module nn_accel #(
 
     // ---------------------------------------------------------------- config
     logic [4:0]   layer;
-    logic [207:0] cfg;
+    logic [255:0] cfg;
 
-    sram_sp #(.DW(208), .AW(LW)) u_cfg (
+    sram_sp #(.DW(256), .AW(LW)) u_cfg (
         .clk, .we(cfg_we), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
         .wdata(cfg_data), .rdata(cfg));
 
@@ -166,9 +185,12 @@ module nn_accel #(
     logic [15:0] c_step_y, c_org;
     logic [7:0]  c_in_w, c_in_h, c_ow_last, c_oh_last;
     logic [19:0] c_w_base;
-    logic        c_pool, c_last, c_sken, c_lin;
-    logic [1:0]  c_src, c_dst, c_skb;   // buffers: read, write, shortcut
+    logic        c_pool, c_last, c_sken, c_lin, c_wsen, c_eye;
+    logic [1:0]  c_src, c_dst, c_skb, c_wsb;   // buffers: read, write, shortcut, w
     logic [15:0] c_skm;                 // shortcut multiplier K
+    logic [11:0] c_wcs;                 // w words between output channels' kernels
+    logic [A_AW-1:0] c_dbase, c_dps, c_skbase;
+    logic [11:0] c_dw_last;             // words per output pixel - 1
 
     // -------------------------------------------------------------- counters
     logic [11:0]     och;        // output channel (or output word, if pooling)
@@ -180,7 +202,10 @@ module nn_accel #(
     logic [A_AW-1:0] a_ptr;      // activation read pointer
     logic [A_AW-1:0] pix_base;   // window origin for the current output pixel
     logic [A_AW-1:0] row_base;   // window origin for the current output row
-    logic [W_AW-1:0] w_ptr;      // running weight address
+    logic [WP-1:0]   w_ptr;      // running w address
+    logic [WP-1:0]   w_chan;     // start of the current output channel's kernel
+    logic [A_AW-1:0] w_aptr;     // w_ptr as a buffer address
+    assign w_aptr = w_ptr[A_AW-1:0];
     logic [B_AW-1:0] b_ptr;      // running parameter address
 
     logic pix_end, row_end, mac_first, mac_last, ch_end, col_end, layer_end, oob;
@@ -222,7 +247,8 @@ module nn_accel #(
 
     // -------------------------------------------------------------- memories
     logic [P*8-1:0] w_q, a_q, sk_q;
-    logic [P*8-1:0] buf_q [0:2];
+    logic [P*8-1:0] buf_q [0:NB-1];
+    logic [P*8-1:0] w_op;        // w operand: weight memory or a buffer
     logic [A_AW-1:0] sk_addr;    // shortcut read address
     logic [53:0]    b_q;         // {S[5:0], M[15:0], bias[31:0]}
     logic           dst_we;
@@ -232,10 +258,10 @@ module nn_accel #(
     // With W_EXT the host writes the memory while the front end waits.
     logic           wm_we;
     logic [W_AW-1:0] wm_addr;
-    logic [W_AW-1:0] w_origin;   // weight address of the layer's first word
+    logic [WP-1:0]   w_origin;   // w address of the layer's first word
     assign wm_we    = W_EXT && w_we;
-    assign wm_addr  = wm_we ? w_waddr : w_ptr;
-    assign w_origin = W_EXT ? '0 : c_w_base[W_AW-1:0];
+    assign wm_addr  = wm_we ? w_waddr : w_ptr[W_AW-1:0];
+    assign w_origin = (W_EXT && !c_wsen) ? '0 : WP'(c_w_base);
     assign wl_wait  = (state == S_WWAIT);
     assign wl_layer = layer;
     assign wl_base  = c_w_base;
@@ -246,16 +272,17 @@ module nn_accel #(
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
         .clk, .we(1'b0), .addr(b_ptr), .wdata('0), .rdata(b_q));
 
-    // Three single-port buffers. In any one layer a buffer has at most one
-    // role: source of the window walk, destination of the outputs, or shortcut.
-    // The host writes the input into buffer 0 while the core is idle.
-    logic            buf_we   [0:2];
-    logic [A_AW-1:0] buf_addr [0:2];
+    // Four single-port buffers. In any one layer a buffer has at most one
+    // role: source of the window walk, destination of the outputs, shortcut,
+    // or w operand. The host writes the input into buffer 0 while idle.
+    logic            buf_we   [0:NB-1];
+    logic [A_AW-1:0] buf_addr [0:NB-1];
     always_comb begin
-        for (int k = 0; k < 3; k++) begin
+        for (int k = 0; k < NB; k++) begin
             buf_we[k]   = dst_we && (c_dst == 2'(k));
             buf_addr[k] = buf_we[k]                        ? dst_addr :
-                          (c_sken && c_skb == 2'(k))       ? sk_addr  : a_ptr;
+                          (c_sken && c_skb == 2'(k))       ? sk_addr  :
+                          (c_wsen && c_wsb == 2'(k))       ? w_aptr : a_ptr;
         end
         if (in_we) begin
             buf_we[0]   = 1'b1;
@@ -270,9 +297,12 @@ module nn_accel #(
         .clk, .we(buf_we[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS)) u_bufc (
         .clk, .we(buf_we[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS)) u_bufd (
+        .clk, .we(buf_we[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
 
     assign a_q  = buf_q[c_src];
     assign sk_q = buf_q[c_skb];
+    assign w_op = c_wsen ? buf_q[c_wsb] : w_q;
 
     // ------------------------------------------------------------- MAC pipe
     //   cycle n   : address issued (state == S_MAC)
@@ -290,6 +320,8 @@ module nn_accel #(
     logic                  l0, l1, l2, l3;
     logic                  e0, e1, e2, e3;
     logic                  z0;
+    logic                  eh0;                // eye: this word holds the 1
+    logic [LP-1:0]         el0;                // eye: ... in this lane
     logic [P*8-1:0]        w_r, a_r;           // stage-0 operands
     logic signed [31:0]    acc;
     logic [53:0]           par_r0, par_r1, par_r2;   // parameters, aligned with f0..f2
@@ -326,7 +358,7 @@ module nn_accel #(
     //
     // Shortcut. Outputs are numbered as they are handed off (h_cnt); the
     // shortcut tensor has the output's shape, so its byte for output i is byte
-    // i of the shortcut buffer. The word is read during the hand-off cycle and
+    // i counted from skip_base (sk_ptr follows h_cnt a word at a time). The word is read during the hand-off cycle and
     // the byte follows the output down the pipeline:
     //   p1 : shortcut byte x        p2 : x * K
     //   p3 : (x*K + 2^13) << (S-14), which is the shortcut term and the
@@ -344,10 +376,13 @@ module nn_accel #(
     logic [15:0]        o_cnt;               // outputs (bytes, or words if pooling) written
     logic [15:0]        h_cnt;               // outputs handed off in this layer
     logic [LP-1:0]      p0_lane;             // lane of the shortcut byte
+    logic [A_AW-1:0]    sk_ptr;              // shortcut word of output h_cnt
+    logic [A_AW-1:0]    dp_addr, dp_pix;     // output word, start of its pixel
+    logic [11:0]        dp_word;             // output word within the pixel
     logic [7:0]         p1_skip;
     logic signed [24:0] p2_sk;               // x * K, x signed
     logic [P*8-1:0]     sk_lanes;
-    assign sk_addr  = h_cnt[LP +: A_AW];
+    assign sk_addr  = sk_ptr;
     assign sk_lanes = sk_q >> {p0_lane, 3'b000};
 
     // output word assembly: collect P bytes, then one full-word write
@@ -359,7 +394,7 @@ module nn_accel #(
     end
     assign word_full = (o_cnt[LP-1:0] == LP'(P-1)) || pe[PN-1];
     assign dst_we    = c_pool ? pw_v : (pv[PN-1] && word_full);
-    assign dst_addr  = c_pool ? o_cnt[A_AW-1:0] : o_cnt[LP +: A_AW];
+    assign dst_addr  = dp_addr;
     assign dst_data  = c_pool ? pw_data : out_word_n;
 
     logic signed [31:0] best;
@@ -382,6 +417,7 @@ module nn_accel #(
             pix_base    <= '0;
             row_base    <= '0;
             w_ptr       <= '0;
+            w_chan      <= '0;
             b_ptr       <= '0;
             c_kw_last   <= '0;
             c_kh_last   <= '0;
@@ -403,6 +439,14 @@ module nn_accel #(
             c_pool      <= 1'b0;
             c_last      <= 1'b0;
             c_lin       <= 1'b0;
+            c_wsen      <= 1'b0;
+            c_eye       <= 1'b0;
+            c_wsb       <= '0;
+            c_wcs       <= '0;
+            c_dbase     <= '0;
+            c_dps       <= '0;
+            c_skbase    <= '0;
+            c_dw_last   <= '0;
             v0          <= 1'b0;
             v1          <= 1'b0;
             v2          <= 1'b0;
@@ -420,6 +464,8 @@ module nn_accel #(
             e2          <= 1'b0;
             e3          <= 1'b0;
             z0          <= 1'b0;
+            eh0         <= 1'b0;
+            el0         <= '0;
             w_r         <= '0;
             a_r         <= '0;
             par_r0      <= '0;
@@ -437,6 +483,10 @@ module nn_accel #(
             p0_s        <= '0;
             h_cnt       <= '0;
             p0_lane     <= '0;
+            sk_ptr      <= '0;
+            dp_addr     <= '0;
+            dp_pix      <= '0;
+            dp_word     <= '0;
             p1_skip     <= '0;
             p2_sk       <= '0;
             c_sken      <= 1'b0;
@@ -478,9 +528,13 @@ module nn_accel #(
             v1 <= v0;  f1 <= f0;  l1 <= l0;  e1 <= e0;
             v2 <= v1;  f2 <= f1;  l2 <= l1;  e2 <= e1;
             v3 <= v2;  f3 <= f2;  l3 <= l2;  e3 <= e2;
+            eh0 <= (kcw == 12'(px[7:LP]));
+            el0 <= px[LP-1:0];
             if (v0) begin
-                w_r <= w_q;
-                a_r <= z0 ? '0 : a_q;
+                w_r <= w_op;
+                if (z0)         a_r <= '0;
+                else if (c_eye) a_r <= eh0 ? (P*8)'(1) << {el0, 3'b000} : '0;
+                else            a_r <= a_q;
             end
             // b_q holds this output's parameters only in the cycle its first
             // word is at stage 0 (windows can be a single word long)
@@ -498,6 +552,18 @@ module nn_accel #(
             end
             if (pw_v) o_cnt <= o_cnt + 16'd1;
 
+            // output words go to dst_base onward, dst_pstride apart per pixel
+            if (dst_we) begin
+                if (dp_word == c_dw_last) begin
+                    dp_word <= '0;
+                    dp_pix  <= dp_pix + c_dps;
+                    dp_addr <= dp_pix + c_dps;
+                end else begin
+                    dp_word <= dp_word + 12'd1;
+                    dp_addr <= dp_addr + 1'b1;
+                end
+            end
+
             // ----------------------------------------------- post pipeline
             pv <= {pv[PN-2:1], pv[0] & ~c_last, handoff};
             pe <= {pe[PN-2:0], e3};
@@ -507,6 +573,7 @@ module nn_accel #(
                 p0_s    <= par_r2[53:48];
                 p0_lane <= h_cnt[LP-1:0];
                 h_cnt   <= h_cnt + 16'd1;
+                if (h_cnt[LP-1:0] == LP'(P-1)) sk_ptr <= sk_ptr + 1'b1;
             end
             if (pv[0]) begin
                 p1_pp[3] <= $signed({p0_acc[31], p0_acc[31:24]}) * $signed({1'b0, p0_m});
@@ -597,6 +664,16 @@ module nn_accel #(
                     c_sken     <= cfg[180];
                     c_skm      <= cfg[196:181];
                     c_lin      <= cfg[197];
+                    c_wsen     <= cfg[198];
+                    c_wsb      <= cfg[200:199];
+                    c_wcs      <= cfg[212:201];
+                    c_eye      <= cfg[213];
+                    c_dbase    <= cfg[214 +: A_AW];
+                    c_dps      <= cfg[226 +: A_AW];
+                    c_skbase   <= cfg[238 +: A_AW];
+                    // words per output pixel: pooling counts words, else bytes
+                    if (cfg[172]) c_dw_last <= cfg[139:128] - 12'd1;
+                    else          c_dw_last <= (cfg[139:128] - 12'd1) >> LP;
                     if (W_EXT) state <= S_WWAIT;
                     else       state <= S_LAYER;
                 end
@@ -605,7 +682,12 @@ module nn_accel #(
 
                 S_LAYER: begin
                     w_ptr    <= w_origin;
+                    w_chan   <= w_origin;
                     b_ptr    <= c_b_base[B_AW-1:0];
+                    sk_ptr   <= c_skbase;
+                    dp_addr  <= c_dbase;
+                    dp_pix   <= c_dbase;
+                    dp_word  <= '0;
                     och      <= '0;
                     px       <= '0;
                     py       <= '0;
@@ -625,13 +707,16 @@ module nn_accel #(
                     state    <= S_MAC;
                 end
 
-                // Walk the window one word per cycle. Weights are read
-                // strictly in order. On the last word, every counter moves on
-                // to the next output so that its first word follows in the
-                // very next cycle.
+                // Walk the window one word per cycle. A kernel's words are
+                // read in order; kernels start w_cstride apart (for weights
+                // in the weight memory, that is the kernel's length). On the
+                // last word, every counter moves on to the next output so that
+                // its first word follows in the very next cycle.
                 S_MAC: begin
                     w_ptr <= w_ptr + 1'b1;
                     if (mac_last) begin
+                        w_ptr  <= w_chan + WP'(c_wcs);
+                        w_chan <= w_chan + WP'(c_wcs);
                         kcw      <= '0;
                         kx       <= '0;
                         kr       <= '0;
@@ -647,7 +732,8 @@ module nn_accel #(
                             b_ptr <= b_ptr + 1'b1;
                         end else begin
                             // next output pixel: same kernels, shifted window
-                            w_ptr <= w_origin;
+                            w_ptr  <= w_origin;
+                            w_chan <= w_origin;
                             b_ptr <= c_b_base[B_AW-1:0];
                             if (!col_end) begin
                                 px <= px + 8'd1;
