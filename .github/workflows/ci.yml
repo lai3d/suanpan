@@ -28,11 +28,14 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # Recent Icarus Verilog, Verilator and Yosys in one bundle.
-      # Authenticated, so the action's API call is not rate-limited with
-      # other jobs that share the runner's IP address.
+      # Icarus Verilog, Verilator and Yosys in one bundle, at a fixed release:
+      # the newest one sometimes appears before its Linux package does
+      # (2026-12-03), and synthesis figures move between Yosys versions.
+      # Bump the date by hand. Authenticated, so the action's API call is not
+      # rate-limited with other jobs that share the runner's IP address.
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
+          version: '2026-12-02'
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tool versions
