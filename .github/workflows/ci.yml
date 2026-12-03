@@ -84,7 +84,7 @@ jobs:
           make cifar10-ci PY=python
           make sim-full PY=python MEM=build/cifar10-ci N_FULL=32
 
-      - name: Residual connections, signed activations, attention, softmax and LayerNorm, random networks, 200 inputs each (Verilator)
+      - name: Residual connections, signed activations, attention, softmax, LayerNorm and a small ViT, random networks, 200 inputs each (Verilator)
         run: |
           make restest PY=python
           make sim-full PY=python MEM=build/restest N_FULL=200
@@ -96,18 +96,21 @@ jobs:
           make sim-full PY=python MEM=build/smtest N_FULL=200
           make lntest PY=python
           make sim-full PY=python MEM=build/lntest N_FULL=200
+          make vittest PY=python
+          make sim-full PY=python MEM=build/vittest N_FULL=200
 
       - name: PyTorch residual CIFAR-10 network from ONNX, 4 images (Verilator)
         run: |
           make resnet-ci PY=python
           make sim-full PY=python MEM=build/resnet-ci N_FULL=4
 
-      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest, smtest, lntest and stress (Verilator)
+      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest, smtest, lntest, vittest and stress (Verilator)
         run: |
           make sim-full PY=python MEM=build/restest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/attntest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/smtest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/lntest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
+          make sim-full PY=python MEM=build/vittest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python ARCH=stress N_FULL=1000 WEXT=1 VOBJ=build/obj_wext
 
       - name: Synthesize (SKY130)
@@ -128,7 +131,46 @@ jobs:
           make fpga-sim PY=python NET=build/restest SDRAM=1
           make fpga-sim PY=python FLASH_DATA=1
           make fpga-sim PY=python NET=build/restest SDRAM=1 FLASH_DATA=1
+          make fpga-sim PY=python NET=build/vittest
           make flash-sim
+
+  # The gate-level simulation alone takes about 20 minutes, so it runs as a
+  # job of its own, in parallel, with its own time limit.
+  gatesim:
+    name: FPGA gate-level simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # the same release as the verify job; bump both together
+      - uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          version: '2026-12-02'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tool versions
+        run: |
+          iverilog -V | head -1
+          verilator --version
+          yosys -V
+
+      - name: Cache MNIST
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: mnist-v1
+
+      - name: Train, quantize and export the MNIST CNN
+        run: make model PY=python ARCH=cnn
 
       - name: FPGA build and gate-level simulation (Tang Nano 20K)
         run: make fpga-gatesim PY=python

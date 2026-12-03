@@ -7,13 +7,15 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --attn   # writes build/attntest/
     python tests/make_residual_net.py --smax   # writes build/smtest/
     python tests/make_residual_net.py --ln     # writes build/lntest/
+    python tests/make_residual_net.py --vit    # writes build/vittest/
 
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
 signed values. --attn builds two-head attention without softmax
 (tests/test_compiler.py, attention_net): products of two activations, a
 transpose, and heads written into one tensor. --smax builds softmax corner
-cases (softmax_net), --ln layernorm corner cases (layernorm_net).
+cases (softmax_net), --ln layernorm corner cases (layernorm_net), --vit a
+two-block vision transformer with a position embedding, 33 layers (vit_net).
 
 It is not trained: the point is that the RTL matches the golden model on a
 network where a tensor must be kept while two layers run and then added in.
@@ -64,9 +66,23 @@ def ln():
     print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
 
 
+def vit():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    out = ROOT / "build" / "vittest"
+    shape, specs, fparams, links, linear, pos = tc.vit_net()
+    geo = nnc.geometry(shape, specs, links, linear, pos)
+    rng = np.random.default_rng(12)
+    q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300,) + shape))
+    info = nnc.export(out, geo, q, rng.integers(0, 128, (200,) + shape))
+    print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
+
+
 def main():
     if "--attn" in sys.argv[1:]:
         return attn()
+    if "--vit" in sys.argv[1:]:
+        return vit()
     if "--ln" in sys.argv[1:]:
         return ln()
     if "--smax" in sys.argv[1:]:

@@ -414,18 +414,106 @@ def attention_ref(x, fparams):
     return lin(Y.reshape(n, -1), 13)
 
 
-def hardware_run(cfg, weights, params, image, n_layers):
+def vit_net(seed=11, shape=(4, 4, 8), d=16, heads=2, depth=2, mlp=32, classes=10):
+    """A small vision transformer on random weights, one token per pixel:
+    an embedding with a position embedding (a per-pixel bias), `depth`
+    pre-norm blocks (LayerNorm, Q, K, V, per head softmax(Q.K^T / sqrt(dh)).V
+    written into one tensor, a projection with the residual, LayerNorm, a ReLU
+    MLP with the residual), a final LayerNorm and a classifier over every
+    token. Returns (shape, specs, fparams, links, linear, pos)."""
+    r = np.random.default_rng(seed)
+    h, w, c = shape
+    ntok, dh = h * w, d // heads
+    specs, fparams, links, linear = [], [], [], []
+
+    def layer(spec, fp, src, add=None, lin=False):
+        specs.append(spec)
+        fparams.append(fp)
+        links.append((src, add))
+        if lin:
+            linear.append(len(specs) - 1)
+        return len(specs)                      # the tensor it writes
+
+    def conv(src, cin, cout, add=None, lin=True, scale=0.4):
+        return layer(("conv", 1, 1, cout), (r.normal(0, scale / np.sqrt(cin / 8), (cout, cin)),
+                                            r.normal(0, 0.1, cout)), src, add, lin)
+
+    def ln(src, cc):
+        return layer(("layernorm",), (r.normal(1, 0.2, cc), r.normal(0, 0.2, cc)), src)
+
+    x = conv(0, c, d)
+    fparams[0] = fparams[0] + (r.normal(0, 0.5, (h, w, d)),)
+    for _ in range(depth):
+        n1 = ln(x, d)
+        q, k, v = conv(n1, d, d), conv(n1, d, d), conv(n1, d, d)
+        vt = layer(("transpose",), None, v)
+        o = None
+        for hd in range(heads):
+            s = layer(("matmul", dict(b=k, n=dh, a_off=hd * dh, b_off=hd * dh,
+                                      alpha=1 / np.sqrt(dh))), None, q)
+            a = layer(("softmax",), None, s)
+            m = dict(b=vt, b_pix0=hd * dh, b_npix=dh, c0=hd * dh, ctot=d)
+            if o is not None:
+                m["into"] = o
+            t = layer(("matmul", m), None, a)
+            o = t if o is None else o
+        x = conv(t, d, d, add=x)               # the last head's tensor is the whole of O
+        n2 = ln(x, d)
+        hid = conv(n2, d, mlp, lin=False)
+        x = conv(hid, mlp, d, add=x)
+    nf = ln(x, d)
+    layer(("fc", classes), (r.normal(0, 0.1, (classes, ntok * d)), r.normal(0, 0.1, classes)), nf)
+    return shape, specs, fparams, links, linear, [0]
+
+
+def vit_ref(x, fparams, heads=2, depth=2):
+    """vit_net written directly in numpy, in float."""
+    n, h, w, c = x.shape
+    it = iter(fparams)
+    def lin(t):
+        wt, b = next(it)[:2]
+        return t @ wt.T + b
+    def lnorm(t):
+        g, b = next(it)
+        return (t - t.mean(-1, keepdims=True)) / np.sqrt(t.var(-1, keepdims=True) + 1e-5) * g + b
+    def softmax(z):
+        e = np.exp(z - z.max(-1, keepdims=True))
+        return e / e.sum(-1, keepdims=True)
+    X = lin(x.reshape(n, h * w, c)) + fparams[0][2].reshape(h * w, -1)
+    d = X.shape[-1]
+    dh = d // heads
+    for _ in range(depth):
+        N = lnorm(X)
+        Q, K, V = lin(N), lin(N), lin(N)
+        next(it)                                         # transpose
+        O = []
+        for hd in range(heads):
+            sl = slice(hd * dh, (hd + 1) * dh)
+            S = Q[..., sl] @ K[..., sl].transpose(0, 2, 1) / np.sqrt(dh)
+            next(it); next(it); next(it)                 # matmul, softmax, matmul
+            O.append(softmax(S) @ V[..., sl])
+        X = lin(np.concatenate(O, 2)) + X
+        N = lnorm(X)
+        X = lin(np.maximum(lin(N), 0)) + X
+    return lin(lnorm(X).reshape(n, -1))
+
+
+def hardware_run(cfg, weights, params, image, n_layers, consts=None):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
     the weight memory or a buffer, the identity for `eye`, requantization,
     the shortcut, softmax, layernorm, and outputs written dst_pstride apart.
     Independent of nnc's tensor-level model (except for the exp table).
+    `consts` is nnc.const_images: buffer contents preloaded before the run.
     Returns the logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
         b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
         return np.where(b > 127, b - 256, b)
     bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+    for k, parts in enumerate(consts or []):
+        for base, words in parts:
+            bufs[k][base:base + len(words)] = [lanes(w) for w in words]
     bufs[0][:len(image)] = [lanes(w) for w in image]
     wmem = np.array([lanes(w) for w in weights])
     for c in cfg[:n_layers]:
@@ -523,6 +611,43 @@ def hardware_run(cfg, weights, params, image, n_layers):
         per_pix = f["out_ch"] if f["pool"] else -(-f["out_ch"] // 8)
         for i, word in enumerate(words_out):
             dst[(f["dst_base"] + (i // per_pix) * f["dst_pstride"] + i % per_pix) % A] = word
+
+
+def test_vit_net():
+    """A per-pixel bias and a layer table of more than 32 layers."""
+    shape, specs, fparams, links, linear, pos = vit_net()
+    geo = nnc.geometry(shape, specs, links, linear, pos)
+    assert len(geo) > 32 and geo[0]["pos"] and not any(g.get("pos") for g in geo[1:])
+    x = rng.integers(0, 128, (100,) + shape)
+    fl = nnc.float_forward(geo, fparams, x / 127.0)
+    assert np.allclose(fl, vit_ref(x / 127.0, fparams))
+    q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300,) + shape))
+    gl, pred = nnc.golden(geo, q, x)
+    top = np.sort(fl, 1)
+    clear = (top[:, -1] - top[:, -2]) > 0.25 * fl.std()
+    assert (pred == fl.argmax(1))[clear].mean() > 0.85
+    # the bias is a constant tensor, kept apart from everything else
+    loc = nnc.allocate(geo)
+    words = nnc.stored_words(geo)
+    cb, ca = loc[len(geo) + 1]
+    assert (cb, ca) != (0, 0) and loc[1][0] != cb and loc[0][0] != cb
+    for t, p in enumerate(loc[:-1]):
+        if p is not None and p[0] == cb and t != len(geo) + 1:
+            assert p[1] + words[t] <= ca or ca + words[-1] <= p[1], t
+    weights, params, cfg = nnc.compile_program(geo, q)
+    consts = nnc.const_images(geo, q)
+    for i in range(4):
+        image = nnc.pack_words(x[i].reshape(-1, 8))
+        assert hardware_run(cfg, weights, params, image, len(cfg), consts) == list(gl[i])
+    # without its bias the network gives other logits
+    assert hardware_run(cfg, weights, params, nnc.pack_words(x[0].reshape(-1, 8)),
+                        len(cfg)) != list(gl[0])
+    expect_error("per-pixel bias", lambda: nnc.geometry(shape, specs, links, linear, [1]))
+    expect_error("per-pixel bias", lambda: nnc.geometry(
+        shape, specs, links, linear, [len(specs) - 1]))
+    big = [("conv", 1, 1, 8)] * 64 + [("fc", 3)]
+    req = nnc.requirements(nnc.geometry((1, 1, 8), big), [0], [0] * 8)
+    expect_error("layer table holds 64", lambda: nnc.check_limits(req))
 
 
 def test_attention():
@@ -761,7 +886,7 @@ def test_errors_are_explained():
     req = dict(layers=2, weight_words=10, param_words=18, act_words=64 * 64, in_words=4096, n_out=10)
     expect_error("A_AW=12", lambda: nnc.check_limits(req))
     assert big[0]["oh"] == 64
-    expect_error("17 layers", lambda: nnc.check_limits(dict(req, act_words=10, layers=17)))
+    expect_error("65 layers", lambda: nnc.check_limits(dict(req, act_words=10, layers=65)))
 
 
 def test_roundtrip_is_byte_identical():

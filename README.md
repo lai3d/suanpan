@@ -150,12 +150,12 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 47,876 combinational + 3,077 flip-flops |
-| Logic area | 323,813 µm² (0.324 mm²), 24% of it sequential |
+| Standard cells | 47,919 combinational + 3,079 flip-flops |
+| Logic area | 324,267 µm² (0.324 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
-| Memory as configured | 1,605 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 28 kbit parameters, 4 kbit layer table |
-| Memory the MNIST CNN alone needs | 110 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 4 kbit layer table |
+| Memory as configured | 1,617 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 28 kbit parameters, 16 kbit layer table |
+| Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
 These are logic-synthesis estimates, not sign-off numbers: there is no
 placement, routing, clock tree or SRAM macro yet (SRAM access time may well
@@ -184,7 +184,8 @@ comparable.
 | 10. Layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
 | 11. Products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
 | 12. Softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
-| 13. Current: LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
+| 13. LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
+| 14. Current: per-pixel bias, 64 layers | 2.7 ns | 324,267 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -259,6 +260,12 @@ What each step changed in the RTL:
   The first version was 10% slower than the MAC: it shared registers with
   the softmax datapath, whose fanout grew; giving it its own copy of R and
   its own squaring multiplier, and making D by shift and add, fixed that.
+
+- **14**: no new datapath. The layer table grows to 64 entries (two more
+  bits of layer counter), and the activation buffers can be preloaded like
+  the weights. The compiler stores a per-pixel bias (a position embedding)
+  as an int8 constant tensor in a buffer it keeps for the whole run, and the
+  shortcut path adds it. Logic grows by 0.1%.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -419,7 +426,8 @@ What has and has not been checked:
   tensor; 7,973 cycles on the board, as in simulation), and 100 of
   `build/lntest`, LayerNorm corner cases (about 37,100 cycles; the count
   varies a little with the data, because normalizing q takes one cycle per
-  leading zero).
+  leading zero), and 100 of `build/vittest`, a two-block vision transformer
+  on random weights with a position embedding, 33 layers (30,402 cycles).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -547,8 +555,13 @@ expressed.
   per channel, γ and β as a multiplier, an offset and a shift. Outputs that
   are not clamped are within one unit of the real LayerNorm of the same
   input. A constant row gives β, as with a real LayerNorm.
+- **A per-pixel bias** (a position embedding, `pos` in `nnc.geometry`) is a
+  constant tensor shaped like the layer's output. The compiler quantizes it
+  to int8 and places it in an activation buffer, where it stays for the
+  whole run; it is preloaded with the weights (`buf<a..d>.hex`), not sent
+  with every input, and added the way a shortcut is.
 
-Limits: pooling is max only; a network has at most 16 layers; the four
+Limits: pooling is max only; a network has at most 64 layers; the four
 buffers hold 2,048 words each; a shortcut is a stored tensor, added before
 the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
 and a LayerNorm row is at most 512 channels; convolution

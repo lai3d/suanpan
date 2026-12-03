@@ -122,7 +122,7 @@ module nn_accel #(
     parameter int W_AW       = 14,   // weight memory address bits (words)
     parameter int A_AW       = 11,   // activation buffer address bits (words)
     parameter int B_AW       = 9,    // parameter memory address bits
-    parameter int MAX_LAYERS = 16,
+    parameter int MAX_LAYERS = 64,
     // Memory depths in words; 0 means the full 2^AW. A design built for one
     // network can use the exact sizes the compiler reports (net_params.vh).
     // The compiler decides which tensors live in which activation buffer, so
@@ -133,10 +133,16 @@ module nn_accel #(
     parameter int BUFC_DEPTH = 0,
     parameter int BUFD_DEPTH = 0,
     parameter int B_DEPTH    = 0,
+    parameter int L_DEPTH    = 0,    // layer table entries (0 = MAX_LAYERS)
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
-    // optional $readmemh images for the weight and parameter memories (ROM use)
+    // optional $readmemh images for the weight and parameter memories (ROM
+    // use), and for the buffers: constant tensors the compiler placed there
     parameter     W_FILE     = "",
-    parameter     B_FILE     = ""
+    parameter     B_FILE     = "",
+    parameter     BUFA_FILE  = "",
+    parameter     BUFB_FILE  = "",
+    parameter     BUFC_FILE  = "",
+    parameter     BUFD_FILE  = ""
 ) (
     input  logic                clk,
     input  logic                rst_n,
@@ -153,7 +159,7 @@ module nn_accel #(
 
     // host: per-layer weight loading (W_EXT = 1 only)
     output logic                wl_wait,    // waiting for this layer's weights
-    output logic [4:0]          wl_layer,   // layer whose weights are wanted
+    output logic [$clog2(MAX_LAYERS):0] wl_layer, // layer whose weights are wanted
     output logic [19:0]         wl_base,    // its first weight word
     input  logic                wl_ready,   // 1-cycle pulse: weights loaded
     input  logic                w_we,
@@ -162,7 +168,7 @@ module nn_accel #(
 
     // control
     input  logic                start,
-    input  logic [4:0]          num_layers,
+    input  logic [$clog2(MAX_LAYERS):0] num_layers,
     output logic                busy,
     output logic                done,       // 1-cycle pulse
     output logic [7:0]          class_idx,  // argmax of the final layer
@@ -193,10 +199,10 @@ module nn_accel #(
     state_t state;
 
     // ---------------------------------------------------------------- config
-    logic [4:0]   layer;
+    logic [LW:0]  layer;
     logic [255:0] cfg;
 
-    sram_sp #(.DW(256), .AW(LW)) u_cfg (
+    sram_sp #(.DW(256), .AW(LW), .DEPTH(L_DEPTH != 0 ? L_DEPTH : MAX_LAYERS)) u_cfg (
         .clk, .we(cfg_we), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
         .wdata(cfg_data), .rdata(cfg));
 
@@ -299,6 +305,8 @@ module nn_accel #(
     // Four single-port buffers. In any one layer a buffer has at most one
     // role: source of the window walk, destination of the outputs, shortcut,
     // or w operand. The host writes the input into buffer 0 while idle.
+    // Constant tensors (per-pixel biases) are preloaded (BUFx_FILE) at
+    // addresses the compiler keeps free for the whole run.
     logic            buf_we   [0:NB-1];
     logic [A_AW-1:0] buf_addr [0:NB-1];
     always_comb begin
@@ -314,14 +322,14 @@ module nn_accel #(
         end
     end
 
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS)) u_bufa (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .FILE(BUFA_FILE)) u_bufa (
         .clk, .we(buf_we[0]), .addr(buf_addr[0]),
         .wdata(in_we ? in_data : dst_data), .rdata(buf_q[0]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS)) u_bufb (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .FILE(BUFB_FILE)) u_bufb (
         .clk, .we(buf_we[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS)) u_bufc (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .FILE(BUFC_FILE)) u_bufc (
         .clk, .we(buf_we[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS)) u_bufd (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .FILE(BUFD_FILE)) u_bufd (
         .clk, .we(buf_we[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
 
     assign a_q  = buf_q[c_src];
@@ -1262,10 +1270,10 @@ module nn_accel #(
                 S_DRAIN: if (!v0 && !v1 && !v2 && !v3 && !pw_v && pv == '0) state <= S_NEXT;
 
                 S_NEXT: begin
-                    if (c_last || layer == num_layers - 5'd1) begin
+                    if (c_last || layer == num_layers - 1'b1) begin
                         state <= S_DONE;
                     end else begin
-                        layer <= layer + 5'd1;
+                        layer <= layer + 1'b1;
                         state <= S_FETCH;
                     end
                 end
