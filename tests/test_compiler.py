@@ -567,7 +567,8 @@ def vit_onnx(fparams, shape=(4, 4, 8), heads=2, depth=2):
     return o.save(shape, "vit.onnx")
 
 
-def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, bufs=None):
+def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, bufs=None,
+                 act=None):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
     the weight memory or a buffer, the identity for `eye`, requantization,
@@ -577,7 +578,8 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
     `tpos` is tok_pos: a causal softmax leaves out channels c > row + tpos, a
     `kv` layer writes its pixel p at row tpos + p, a `kvt` layer byte (p, j)
     to byte tpos + p of pixel j. `bufs`, if given, are the buffers as the
-    previous run left them (the KV caches persist); they are updated.
+    previous run left them (the KV caches persist); they are updated. `act`
+    is the activation tables' bytes (nnc.act_table_bytes).
     Returns the logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
@@ -616,7 +618,7 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                 row = src[[(org + r * f["step_x"] + i) % A for i in range(f["rd_words"])]]
                 x = [int(v) for v in row.reshape(-1)]
                 c = len(x)
-                s1, s2 = sum(x), sum(v * v for v in x)
+                s1, s2 = 0 if f["rms"] else sum(x), sum(v * v for v in x)
                 d = c * s2 - s1 * s1
                 rr, sh = 0, 22
                 if d:
@@ -678,8 +680,11 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                         h = len(out_bytes)
                         v += (int(bufs[f["skip_buf"]][(f["skip_base"] + h // 8) % A][h % 8])
                               * f["skip_mult"]) << (S - nnc.SKIP_SHIFT)
-                    y = (v + (1 << (S - 1))) >> S
-                    out_bytes.append(min(127, max(-128 if f["lin"] else 0, y)))
+                    y = min(127, max(-128 if f["lin"] else 0, (v + (1 << (S - 1))) >> S))
+                    if f["act"]:
+                        y = int(act[f["act_sel"] * 256 + (y & 255)])
+                        y -= 256 if y > 127 else 0
+                    out_bytes.append(y)
         if f["last"]:
             return out_bytes
         if f["kvt"]:
@@ -951,6 +956,80 @@ def test_kv_cache_errors():
     geo_p, geo, q, _ = decoder_build(16)
     expect_error("do not fit", lambda: nnc.golden(geo, q, rng.integers(0, 128, (1, 1, 1, 8)),
                                                   [16]))
+
+
+def norm_act_net(seed=9):
+    """RMSNorm and activation tables: RMSNorm over 16 channels, two 1x1
+    convolutions with SiLU and GELU, a projection back with the residual,
+    a second RMSNorm (over 64 channels) with a learned beta, a layer with
+    a sigmoid table and a shortcut, a tanh fc layer, and a classifier."""
+    r = np.random.default_rng(seed)
+    specs = [("rmsnorm",), ("conv", 1, 1, 32), ("conv", 1, 1, 32), ("conv", 1, 1, 16),
+             ("conv", 1, 1, 64), ("rmsnorm",), ("conv", 1, 1, 64), ("fc", 24), ("fc", 10)]
+    links = [(0, None), (1, None), (1, None), (2, 0), (4, None), (5, None), (6, 5),
+             (7, None), (8, None)]
+    act = {1: "silu", 2: "gelu", 6: "sigmoid", 7: "tanh"}
+    fparams = [(r.normal(1, 0.3, 16), np.zeros(16)),
+               (r.normal(0, 0.4, (32, 16)), r.normal(0, 0.2, 32)),
+               (r.normal(0, 0.4, (32, 16)), r.normal(0, 0.2, 32)),
+               (r.normal(0, 0.2, (16, 32)), r.normal(0, 0.1, 16)),
+               (r.normal(0, 0.3, (64, 16)), r.normal(0, 0.1, 64)),
+               (r.normal(1, 0.3, 64), r.normal(0, 0.2, 64)),
+               (r.normal(0, 0.2, (64, 64)), r.normal(0, 0.1, 64)),
+               (r.normal(0, 0.05, (24, 512)), r.normal(0, 0.1, 24)),
+               (r.normal(0, 0.3, (10, 24)), r.normal(0, 0.1, 10))]
+    return (2, 4, 16), specs, fparams, links, [3, 4], act
+
+
+def norm_act_images(n, seed=8):
+    """Random pixels, with constant, all-zero and single-spike rows mixed in
+    (RMSNorm: D = 0, and the largest normalized value, sqrt(C) * 256)."""
+    r = np.random.default_rng(seed)
+    x = r.integers(0, 128, (n, 2, 4, 16))
+    x[::3, 0, 0] = r.integers(0, 128, (len(x[::3]), 1))
+    x[1::3, 0, 1] = 0
+    x[2::3, 1, 2] = 0
+    x[2::3, 1, 2, 5] = 127
+    return x
+
+
+def norm_act_build():
+    shape, specs, fparams, links, linear, act = norm_act_net()
+    geo = nnc.geometry(shape, specs, links, linear, act=act)
+    return geo, nnc.quantize(geo, fparams, norm_act_images(300, 9)), fparams
+
+
+def test_rmsnorm_and_activation_tables():
+    geo, q, fparams = norm_act_build()
+    assert [g.get("rms", False) for g in geo] == [True] + [False] * 4 + [True] + [False] * 3
+    assert nnc.act_layers(geo) == [1, 2, 6, 7] and not any(g["relu"] for g in geo[:3])
+    x = norm_act_images(60)
+    gl, _ = nnc.golden(geo, q, x)
+    weights, params, cfg = nnc.compile_program(geo, q)
+    tables = nnc.act_table_bytes(geo, q)
+    assert len(tables) == 4 * 256
+    for i in range(len(x)):
+        image = nnc.pack_words(x[i].reshape(-1, 8))
+        assert hardware_run(cfg, weights, params, image, len(cfg), act=tables) == list(gl[i])
+    assert [nnc.cfg_field(c, "act_sel") for c in cfg if nnc.cfg_field(c, "act")] == [0, 1, 2, 3]
+    assert [nnc.cfg_field(c, "rms") for c in cfg] == [1, 0, 0, 0, 0, 1, 0, 0, 0]
+    # RMSNorm in integers tracks the float one; the all-zero row gives beta
+    z = nnc.layernorm_z(x, rms=True) / 256
+    ref = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-9)
+    assert np.abs(z - ref).max() < 0.01
+    assert (z[1::3, 0, 1] == 0).all()
+    # the quantized network tracks the float one
+    f = nnc.float_forward(geo, fparams, x / 127)
+    assert np.corrcoef(f.reshape(-1), gl.reshape(-1))[0, 1] > 0.98
+    # the tables are the activation at the right scales: silu(-x) small
+    silu = q[1]["act"]
+    assert silu[127] == 127 and abs(silu[128]) <= 2 and silu[0] == 0
+    expect_error("activation table", lambda: nnc.geometry((2, 4, 16), [("pool", 2, 2), ("fc", 3)],
+                                                          act={0: "silu"}))
+    expect_error("unknown activation", lambda: nnc.geometry((2, 4, 16), [("conv", 1, 1, 8),
+                                                            ("fc", 3)], act={0: "swish"}))
+    expect_error("tables", lambda: nnc.geometry((2, 4, 16), [("conv", 1, 1, 8)] * 9 + [("fc", 3)],
+                                                act={i: "silu" for i in range(9)}))
 
 
 def softmax_net(seed=4):

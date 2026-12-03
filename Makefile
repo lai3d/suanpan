@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -85,6 +85,11 @@ vittest:
 # regression for tok_pos, the causal softmax and the KV cache writes.
 lmtest:
 	$(PY) tests/make_residual_net.py --lm
+
+# A random network of RMSNorm and activation-table layers -> build/normtest.
+# RTL regression for the RMSNorm bit and the activation tables.
+normtest:
+	$(PY) tests/make_residual_net.py --norm
 
 # Compile the PyTorch residual CIFAR-10 network in examples/ -> build/resnet
 resnet:

@@ -34,6 +34,12 @@
 //     causal      : a softmax over attention scores sees only the past: in
 //                   output row r, channels c > r + tok_pos count as absent
 //                   (left out of the maximum, e = 0, output 0)
+//     rms         : RMSNorm, the layernorm unit with S1 taken as 0, so that
+//                   D = C * S2 and z = C * x * R (the parameters carry no beta)
+//     act         : after the clamp, the output byte q is replaced by
+//                   T[act_sel][q], a 256-entry table of int8 (SiLU, GELU ...),
+//                   preloaded like the weights. The table is read in the
+//                   cycle q is registered, so the pipeline is no longer.
 //     KV cache    : a layer with `kv` writes output pixel p as row tok_pos + p
 //                   of its tensor (dst_base + (tok_pos + p) * dst_pstride);
 //                   with `kvt` it writes it transposed, byte j of pixel p to
@@ -79,12 +85,14 @@
 //     [31:20]   pix_step   pointer step to the next pixel of a kernel row
 //     [43:32]   row_step   pointer step to the next kernel row
 //     [55:44]   step_x     window step per output column, in words
-//     [69:56]   step_y     window step per output row, in words
-//     [70]      causal     softmax: leave out channels c > row + tok_pos
-//     [71]      (unused)
-//     [85:72]   org        address of the first window's first word
-//     [86]      kv         write output pixel p at row tok_pos + p
-//     [87]      kvt        write it transposed: byte j to pixel j, byte tok_pos + p
+//     [67:56]   step_y     window step per output row, in words
+//     [68]      causal     softmax: leave out channels c > row + tok_pos
+//     [80:69]   org        address of the first window's first word
+//     [81]      kv         write output pixel p at row tok_pos + p
+//     [82]      kvt        write it transposed: byte j to pixel j, byte tok_pos + p
+//     [83]      rms        layernorm without the mean: RMSNorm
+//     [84]      act        each output byte goes through activation table act_sel
+//     [87:85]   act_sel    which of the ACT_TABLES tables
 //     [95:88]   in_w       input width in pixels
 //     [103:96]  in_h       input height in pixels
 //     [107:104] pad        padding in pixels
@@ -149,6 +157,7 @@ module nn_accel #(
     parameter int B_DEPTH    = 0,
     parameter int L_DEPTH    = 0,    // layer table entries (0 = MAX_LAYERS)
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
+    parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
     // optional $readmemh images for the weight and parameter memories (ROM
     // use), and for the buffers: constant tensors the compiler placed there
     parameter     W_FILE     = "",
@@ -156,7 +165,8 @@ module nn_accel #(
     parameter     BUFA_FILE  = "",
     parameter     BUFB_FILE  = "",
     parameter     BUFC_FILE  = "",
-    parameter     BUFD_FILE  = ""
+    parameter     BUFD_FILE  = "",
+    parameter     ACT_FILE   = ""
 ) (
     input  logic                clk,
     input  logic                rst_n,
@@ -238,6 +248,8 @@ module nn_accel #(
     logic [3:0]  c_smks;                // softmax: KS
     logic        c_ln;                  // layernorm layer
     logic        c_causal, c_kv, c_kvt;  // causal softmax, KV cache writes
+    logic        c_rms, c_act;          // RMSNorm, activation table
+    logic [2:0]  c_asel;                // which activation table
     logic [11:0] tpos;                  // tok_pos, latched at start
 
     // -------------------------------------------------------------- counters
@@ -439,12 +451,35 @@ module nn_accel #(
     assign sk_addr  = sk_ptr;
     assign sk_lanes = sk_q >> {p0_lane, 3'b000};
 
+    // the clamp, and the activation table addressed with its result, so that
+    // the table's byte is ready when q is
+    logic [7:0] q_c, q_o, act_q;
+    always_comb begin
+        if (!c_lin)
+            q_c = p5_shf[47] ? 8'd0 : (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
+        else if (p5_shf[47])
+            q_c = (&p5_shf[46:7]) ? p5_shf[7:0] : 8'h80;
+        else
+            q_c = (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
+    end
+    generate
+        if (ACT_TABLES > 0) begin : g_act
+            localparam int AT_AW = $clog2(ACT_TABLES) + 8;
+            sram_sp #(.DW(8), .AW(AT_AW), .DEPTH(ACT_TABLES * 256), .FILE(ACT_FILE)) u_act (
+                .clk, .we(1'b0), .be(1'b1), .addr(AT_AW'({c_asel, q_c})), .wdata('0),
+                .rdata(act_q));
+        end else begin : g_noact
+            assign act_q = '0;
+        end
+    endgenerate
+    assign q_o = c_act ? act_q : q;
+
     // output word assembly: collect P bytes, then one full-word write
     logic [P*8-1:0] out_word, out_word_n;
     logic           word_full;
     always_comb begin
         for (int k = 0; k < P; k++)
-            out_word_n[k*8 +: 8] = (o_cnt[LP-1:0] == LP'(k)) ? q : out_word[k*8 +: 8];
+            out_word_n[k*8 +: 8] = (o_cnt[LP-1:0] == LP'(k)) ? q_o : out_word[k*8 +: 8];
     end
     assign word_full = (o_cnt[LP-1:0] == LP'(P-1)) || pe[PN-1];
     // ------------------------------------------------------------- softmax
@@ -606,7 +641,7 @@ module nn_accel #(
                        c_kvt ? pv[PN-1] : (pv[PN-1] && word_full);
     assign dst_addr  = c_kvt ? kt_addr : dp_addr;
     assign dst_data  = c_pool ? pw_data : (c_smax || c_ln) ? sm_wdata :
-                       c_kvt ? {P{q}} : out_word_n;
+                       c_kvt ? {P{q_o}} : out_word_n;
     assign dst_be    = c_kvt ? P'(1) << kt_col[LP-1:0] : '1;
 
     logic signed [31:0] best;
@@ -663,6 +698,9 @@ module nn_accel #(
             c_smks      <= '0;
             c_ln        <= 1'b0;
             c_causal    <= 1'b0;
+            c_rms       <= 1'b0;
+            c_act       <= 1'b0;
+            c_asel      <= '0;
             c_kv        <= 1'b0;
             c_kvt       <= 1'b0;
             tpos        <= '0;
@@ -850,7 +888,7 @@ module nn_accel #(
             end
             if (bv[5]) b6_y <= (40'(b5_hi) << 8) + 40'(b5_lo) + (40'd1 << 30);
             // layernorm statistics
-            if (bv[0] && !sm_outp) ln_s1 <= ln_s1 + 18'(b0_x);
+            if (bv[0] && !sm_outp && !c_rms) ln_s1 <= ln_s1 + 18'(b0_x);
             if (bv[2] && !sm_outp) ln_s2 <= ln_s2 + 24'(ln_sq);
             // layernorm output
             // RND, once R is known (rows do not overlap)
@@ -982,14 +1020,7 @@ module nn_accel #(
             if (pv[4]) p5_shf <= p4_rnd >>> p4_s;
             // ReLU: negative -> 0; any bit above bit 6 set -> saturate at 127.
             // Linear: saturate at -128 / 127 unless bits 47..7 are all equal.
-            if (pv[5]) begin
-                if (!c_lin)
-                    q <= p5_shf[47] ? 8'd0 : (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
-                else if (p5_shf[47])
-                    q <= (&p5_shf[46:7]) ? p5_shf[7:0] : 8'h80;
-                else
-                    q <= (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
-            end
+            if (pv[5]) q <= q_c;
             if (pv[PN-1]) begin
                 out_word <= word_full ? '0 : out_word_n;
                 o_cnt    <= o_cnt + 16'd1;
@@ -1026,11 +1057,14 @@ module nn_accel #(
                     c_pix_step <= cfg[31:20];
                     c_row_step <= cfg[43:32];
                     c_step_x   <= cfg[55:44];
-                    c_step_y   <= 16'(cfg[69:56]);
-                    c_causal   <= cfg[70];
-                    c_org      <= 16'(cfg[85:72]);
-                    c_kv       <= cfg[86];
-                    c_kvt      <= cfg[87];
+                    c_step_y   <= 16'(cfg[67:56]);
+                    c_causal   <= cfg[68];
+                    c_org      <= 16'(cfg[80:69]);
+                    c_kv       <= cfg[81];
+                    c_kvt      <= cfg[82];
+                    c_rms      <= cfg[83];
+                    c_act      <= cfg[84];
+                    c_asel     <= cfg[87:85];
                     c_in_w     <= cfg[95:88];
                     c_in_h     <= cfg[103:96];
                     c_pad      <= cfg[107:104];

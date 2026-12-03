@@ -164,6 +164,8 @@ module tb_nn_accel;
         if (meta[3][1]) $readmemh({mem, "/bufb.hex"}, dut.u_bufb.mem);
         if (meta[3][2]) $readmemh({mem, "/bufc.hex"}, dut.u_bufc.mem);
         if (meta[3][3]) $readmemh({mem, "/bufd.hex"}, dut.u_bufd.mem);
+        // activation tables (SiLU, GELU ...), 256 bytes each
+        $readmemh({mem, "/act.hex"}, dut.g_act.u_act.mem);
 `endif
         errors = 0; correct = 0; logits_seen = 0; busy_cycles = 0;
 
