@@ -121,7 +121,7 @@ module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
     parameter int A_AW       = 11,   // activation buffer address bits (words)
-    parameter int B_AW       = 9,    // parameter memory address bits
+    parameter int B_AW       = 12,   // parameter memory address bits
     parameter int MAX_LAYERS = 64,
     // Memory depths in words; 0 means the full 2^AW. A design built for one
     // network can use the exact sizes the compiler reports (net_params.vh).

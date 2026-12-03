@@ -87,7 +87,7 @@ import numpy as np
 P = 8  # MAC lanes == bytes per memory word
 
 # Capacity of the hardware as configured by default (see rtl/nn_accel.sv).
-LIMITS = dict(W_AW=14, A_AW=11, B_AW=9, MAX_LAYERS=64, MAX_OUT=16)
+LIMITS = dict(W_AW=14, A_AW=11, B_AW=12, MAX_LAYERS=64, MAX_OUT=16)
 N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 # softmax: 2^15 * 2^(-f/32), the hardware's table (rtl/nn_accel.sv, sm_exp)
@@ -402,7 +402,7 @@ def rewrite_s2d(input_shape, specs, fparams):
     new_spec = ("conv", (kh // 2, kw // 2), 1, spec[3])
     new_w = s2d_weights(fparams[0][0], kh, kw, c)
     return ((h // 2, w // 2, 4 * c), [new_spec] + list(specs[1:]),
-            [(new_w, fparams[0][1])] + list(fparams[1:]), 2)
+            [(new_w, fparams[0][1]) + tuple(fparams[0][2:])] + list(fparams[1:]), 2)
 
 
 def rewrite_fc_input(input_shape, specs):

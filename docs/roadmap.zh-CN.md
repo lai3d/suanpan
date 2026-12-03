@@ -12,7 +12,7 @@
 |---|---|
 | INT8 加速器：卷积、最大池化、全连接、残差连接 | ✅ 已完成 |
 | 逐位一致的黄金模型，比对每一个 logit | ✅ 已完成 |
-| ONNX 编译器（PyTorch 的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络） | ✅ 已完成 |
+| ONNX 编译器（PyTorch 的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络、vision transformer） | ✅ 已完成 |
 | SKY130 上的布局前综合估算 | ✅ 已完成 |
 
 ## 层次 2：FPGA（Tang Nano 20K）
@@ -25,7 +25,7 @@
 | SDRAM 在打开的行内流式读取（加载开销 14% -> 1.6%） | ✅ 已完成 |
 | 用 PLL 把系统时钟从 27 MHz 提到 54 MHz（每个网络快一倍） | ✅ 已完成 |
 | 独立运行：比特流写入闪存，权重和演示图放在 SPI flash，上电时拷到 SDRAM；不需要电脑 | ✅ 已完成 |
-| Transformer 支持：两个激活值相乘的矩阵乘（Q·Kᵀ、注意力·V）、softmax、LayerNorm；在板上跑一个 CIFAR-10 上的小 ViT。已完成：不带 ReLU 的层（有符号激活值）；两个激活值相乘、转置、多个头写进同一个张量、四个缓冲区；softmax；LayerNorm；逐像素偏置（位置编码）和 64 项的层配置表 | 进行中 |
+| Transformer 支持：两个激活值相乘的矩阵乘（Q·Kᵀ、注意力·V）、softmax、LayerNorm、位置编码、64 项的层配置表和 4,096 个参数字；用 PyTorch 训练、从 ONNX 导入的小 ViT 在板上跑完 CIFAR-10 测试集，与 golden 模型逐位一致（80.56%，权重放在 SDRAM，每张图 21 ms） | ✅ 已完成 |
 | 微型扩散 Transformer（DiT）在板上生成 32×32 图像：验证注意力引擎和多步去噪，即缩小版的视频模型负载 | 计划中 |
 | 板上跑一个小语言模型，逐 token 生成文字：带 KV 缓存的因果注意力、词嵌入查表、RMSNorm、SiLU；每个 token 都从 SDRAM 流式读一遍权重，即 LLM 解码受带宽限制的情形 | 计划中 |
 | 加宽数据通路，P = 8 -> 16 路（编译器、层描述表、测试平台；块 RAM 是瓶颈） | 计划中 |

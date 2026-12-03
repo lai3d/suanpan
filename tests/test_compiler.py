@@ -29,14 +29,14 @@ def rand(*shape):
     return rng.normal(0, 0.5, shape).astype(np.float32)
 
 
-def save(nodes, inits, in_shape, name="m.onnx"):
+def save(nodes, inits, in_shape, name="m.onnx", opset=13):
     graph = helper.make_graph(
         nodes, "t",
         [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["N", *in_shape])],
         [helper.make_tensor_value_info(nodes[-1].output[0], TensorProto.FLOAT, None)],
         [numpy_helper.from_array(a, n) for n, a in inits.items()])
     path = TMP / name
-    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]), str(path))
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)]), str(path))
     return path
 
 
@@ -55,7 +55,7 @@ def conv_ref(x, w, b, stride=1, pad=0):
 
 
 def run_imported(path, x_nchw):
-    shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
+    shape, specs, fparams, links, linear, _ = onnx_io.from_onnx(path)
     geo = nnc.geometry(shape, specs, links, linear)
     return nnc.float_forward(geo, fparams, x_nchw.transpose(0, 2, 3, 1))
 
@@ -232,7 +232,7 @@ def test_residual_import_matches_reference():
     for swap in (False, True):
         nodes, r = residual_graph(swap)
         path = save(nodes, r, (8, 6, 6))
-        shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
+        shape, specs, fparams, links, linear, _ = onnx_io.from_onnx(path)
         assert links == [(0, None), (1, None), (2, 1), (3, None)], links
         assert linear == []
         x = rng.random((3, 8, 6, 6)).astype(np.float32)
@@ -247,7 +247,7 @@ def test_residual_import_matches_reference():
 
 def test_residual_quantized_and_buffers():
     nodes, r = residual_graph()
-    shape, specs, fparams, links, _ = onnx_io.from_onnx(save(nodes, r, (8, 6, 6)))
+    shape, specs, fparams, links, _, _ = onnx_io.from_onnx(save(nodes, r, (8, 6, 6)))
     geo = nnc.geometry(shape, specs, links)
     # tensor 1 (the shortcut) must survive layers 1 and 2: three buffers in use
     assert nnc.allocate_buffers(geo) == [0, 1, 0, 2, None]
@@ -328,7 +328,7 @@ def test_linear_layers():
     negative activations and still track the float model."""
     nodes, r = signed_graph()
     path = save(nodes, r, (8, 6, 6))
-    shape, specs, fparams, links, linear = onnx_io.from_onnx(path)
+    shape, specs, fparams, links, linear, _ = onnx_io.from_onnx(path)
     assert links == [(0, None), (1, None), (2, 1), (3, None), (4, None)], links
     assert linear == [0, 2], linear
     x = rng.random((3, 8, 6, 6)).astype(np.float32)
@@ -498,6 +498,75 @@ def vit_ref(x, fparams, heads=2, depth=2):
     return lin(lnorm(X).reshape(n, -1))
 
 
+class OnnxWriter:
+    """Builds an ONNX graph node by node, for the importer tests."""
+    def __init__(self):
+        self.nodes, self.inits, self.k = [], {}, 0
+
+    def const(self, a, dtype=np.float32):
+        self.k += 1
+        name = f"k{self.k}"
+        self.inits[name] = np.asarray(a, dtype)
+        return name
+
+    def op(self, op, *ins, **attrs):
+        self.k += 1
+        out = f"v{self.k}"
+        self.nodes.append(helper.make_node(op, list(ins), [out], **attrs))
+        return out
+
+    def linear(self, x, w, b):                   # nn.Linear as PyTorch exports it
+        return self.op("Add", self.const(b), self.op("MatMul", x, self.const(w.T)))
+
+    def tokens(self, x, d):          # (N, C, H, W) -> (N, H*W, C), as x.flatten(2).transpose(1, 2)
+        r = self.op("Reshape", x, self.const([0, d, -1], np.int64))
+        return self.op("Transpose", r, perm=[0, 2, 1])
+
+    def channels(self, x, a, b):
+        return self.op("Slice", x, *(self.const([v], np.int64) for v in (a, b, -1, 1)))
+
+    def save(self, shape, name="t.onnx"):
+        h, w, c = shape
+        return save(self.nodes, self.inits, (c, h, w), name, opset=17)
+
+
+def vit_onnx(fparams, shape=(4, 4, 8), heads=2, depth=2):
+    """vit_net as PyTorch exports such a model (see
+    examples/train_cifar10_vit.py): the importer's other input."""
+    o = OnnxWriter()
+    it = iter(fparams)
+    h, w, c = shape
+    wt, b, pe = next(it)
+    d = len(b)
+    dh = d // heads
+    x = o.op("Conv", "input", o.const(wt.reshape(d, c, 1, 1)), o.const(b), kernel_shape=[1, 1])
+    x = o.op("Add", o.tokens(x, d), o.const(pe.reshape(1, h * w, d)))
+
+    def ln(x):
+        g, b = next(it)
+        return o.op("LayerNormalization", x, o.const(g), o.const(b), axis=-1, epsilon=1e-5)
+
+    def lin(x):
+        return o.linear(x, *next(it)[:2])
+    for _ in range(depth):
+        n1 = ln(x)
+        q, k, v = lin(n1), lin(n1), lin(n1)
+        next(it)                                           # transpose
+        outs = []
+        for hd in range(heads):
+            next(it), next(it), next(it)                   # matmul, softmax, matmul
+            kt = o.op("Transpose", o.channels(k, hd * dh, (hd + 1) * dh), perm=[0, 2, 1])
+            s = o.op("MatMul", o.channels(q, hd * dh, (hd + 1) * dh), kt)
+            a = o.op("Softmax", o.op("Div", s, o.const(np.sqrt(dh))), axis=-1)
+            outs.append(o.op("MatMul", a, o.channels(v, hd * dh, (hd + 1) * dh)))
+        x = o.op("Add", x, lin(o.op("Concat", *outs, axis=-1)))
+        x = o.op("Add", x, lin(o.op("Relu", lin(ln(x)))))
+    f = o.op("Flatten", ln(x), axis=1)
+    wc, bc = next(it)
+    o.op("Gemm", f, o.const(wc), o.const(bc), transB=1)
+    return o.save(shape, "vit.onnx")
+
+
 def hardware_run(cfg, weights, params, image, n_layers, consts=None):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
@@ -650,6 +719,58 @@ def test_vit_net():
     expect_error("layer table holds 64", lambda: nnc.check_limits(req))
 
 
+def test_vit_import():
+    """A transformer exported the way PyTorch does it imports as the same
+    network: a position embedding, LayerNorm, heads sliced out of Q, K and V,
+    scaled scores, softmax, heads joined, residuals."""
+    shape, specs, fparams, links, linear, pos = vit_net()
+    ishape, ispecs, ifp, ilinks, ilinear, ipos = onnx_io.from_onnx(vit_onnx(fparams))
+    assert ishape == shape and ipos == [0] and len(ispecs) == len(specs)
+    assert sorted(s[0] for s in ispecs) == sorted(s[0] for s in specs)
+    x = rng.integers(0, 128, (20,) + shape) / 127.0
+    geo = nnc.geometry(ishape, ispecs, ilinks, ilinear, ipos)
+    assert np.allclose(nnc.float_forward(geo, ifp, x), vit_ref(x, fparams), atol=1e-5)
+
+    # the CIFAR-10 example against PyTorch's own logits
+    ex = ROOT / "examples" / "cifar10_vit.onnx"
+    if ex.exists():
+        t = np.load(ROOT / "examples" / "cifar10_test.npz")
+        ref = np.load(ROOT / "examples" / "cifar10_vit_ref.npz")["logits"]
+        s, sp, fp, lk, ln_, ps = onnx_io.from_onnx(ex)
+        got = nnc.float_forward(nnc.geometry(s, sp, lk, ln_, ps), fp,
+                                (t["x"] >> 1).transpose(0, 2, 3, 1) / 127.0)
+        assert np.allclose(got, ref, atol=1e-3 * np.abs(ref).max()), np.abs(got - ref).max()
+
+
+def test_vit_import_errors():
+    def net(build, shape=(2, 2, 8)):
+        o = OnnxWriter()
+        x = o.op("Conv", "input", o.const(rand(16, 8, 1, 1)), o.const(rand(16)), kernel_shape=[1, 1])
+        y = build(o, x, o.tokens(x, 16))
+        o.op("Gemm", o.op("Flatten", y, axis=1), o.const(rand(3, 64)), o.const(rand(3)), transB=1)
+        return lambda: onnx_io.from_onnx(o.save(shape))
+
+    def ln(o, t):
+        return o.op("LayerNormalization", t, o.const(np.ones(16)), o.const(np.zeros(16)), axis=-1)
+    # the same network imports when nothing is wrong
+    net(lambda o, x, t: ln(o, t))()
+    expect_error("whole tensor of tokens",
+                 net(lambda o, x, t: o.op("LayerNormalization", x, o.const(np.ones(16)),
+                                          o.const(np.zeros(16)), axis=-1)))
+    expect_error("step 1", net(lambda o, x, t: o.op(
+        "Slice", t, *(o.const([v], np.int64) for v in (0, 16, -1, 2)))))
+    expect_error("outputs of matmuls", net(lambda o, x, t: o.op(
+        "Concat", o.channels(ln(o, t), 0, 8), o.channels(ln(o, t), 8, 16), axis=-1)))
+    expect_error("constant scalar", net(lambda o, x, t: o.op(
+        "Mul", o.op("MatMul", ln(o, t), o.op("Transpose", ln(o, t), perm=[0, 2, 1])),
+        o.const(np.ones((1, 4, 4))))))
+    expect_error("directly after a product", net(lambda o, x, t: o.op(
+        "Mul", ln(o, t), o.const(2.0))))
+    expect_error("sums 16 channels against 4 tokens", net(lambda o, x, t: o.op(
+        "MatMul", ln(o, t), ln(o, t))))
+    expect_error("a ReLU is supported only", net(lambda o, x, t: o.op("Relu", ln(o, t))))
+
+
 def test_attention():
     shape, specs, fparams, links, linear = attention_net()
     geo = nnc.geometry(shape, specs, links, linear)
@@ -765,8 +886,8 @@ def layernorm_net(seed=6):
     constant rows, and rows where one value differs by 1: the smallest nonzero
     variance, and a normalized value of sqrt(263), beyond 13 bits once scaled
     by 256), over 104 channels of a layer whose outputs saturate, and over
-    rows of one word; outputs that saturate too. The parameter memory (512
-    words) bounds the channel counts."""
+    rows of one word; outputs that saturate too. Its channel counts were
+    chosen to fit a parameter memory of 512 words."""
     r = np.random.default_rng(seed)
     specs = [("layernorm",), ("conv", 1, 1, 104), ("layernorm",), ("conv", 1, 1, 8),
              ("layernorm",), ("fc", 10)]

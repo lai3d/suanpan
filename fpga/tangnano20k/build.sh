@@ -35,10 +35,14 @@ FAMILY=GW2A-18C
 mkdir -p $OUT
 
 # With the weights in SDRAM, block RAM holds three activation buffers and the
-# largest layer's weights; the per-channel parameters (a ROM) become logic to make
-# room (the residual CIFAR-10 network needs 44 of 46 blocks that way).
+# largest layer's weights; a small parameter ROM becomes logic to make room (the
+# residual CIFAR-10 network needs 44 of 46 blocks that way). A large one stays in
+# block RAM: the vision transformer's 2,802 words would cost 6,900 LUTs.
+P_WORDS=$(sed -n 's/.*NET_P_WORDS *= *\([0-9]*\);.*/\1/p' $NET/net_params.vh)
 PARAM_ROM=""
-[ "$SDRAM" = 1 ] && PARAM_ROM='setattr -set ram_style "logic" top/u_accel.u_bmem.mem'
+if [ "$SDRAM" = 1 ] && [ "$P_WORDS" -le 512 ]; then
+    PARAM_ROM='setattr -set ram_style "logic" top/u_accel.u_bmem.mem'
+fi
 
 # Block RAMs are limited to 18-bit data. Yosys would otherwise use the 36-bit
 # single-port mode for small wide memories, and nextpnr reports hold violations
