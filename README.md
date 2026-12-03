@@ -150,8 +150,8 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 33,507 combinational + 2,286 flip-flops |
-| Logic area | 231,289 µm² (0.231 mm²), 25% of it sequential |
+| Standard cells | 47,876 combinational + 3,077 flip-flops |
+| Logic area | 323,813 µm² (0.324 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms |
 | Memory as configured | 1,605 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 28 kbit parameters, 4 kbit layer table |
@@ -183,7 +183,8 @@ comparable.
 | 9. Residual connections (third buffer, shortcut add, 16 layers) | 2.6 ns | 157,263 µm² | 6,379 | 8,651 |
 | 10. Layers without ReLU (signed activations) | 2.7 ns | 158,536 µm² | 6,379 | 8,651 |
 | 11. Products of two activations, transpose, four buffers with addresses | 2.7 ns | 168,169 µm² | 6,379 | 8,651 |
-| 12. Current: softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
+| 12. Softmax | 2.7 ns | 231,289 µm² | 6,379 | 8,651 |
+| 13. Current: LayerNorm | 2.7 ns | 323,813 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -246,6 +247,18 @@ What each step changed in the RTL:
   slower than the MAC. Logic grows by 38%, most of it the divider, the
   multipliers for (m−x)·K and e·R, and their pipeline registers; a smaller
   unit would share the MAC's multipliers, at the cost of more control.
+
+- **13**: LayerNorm, on the softmax unit's two byte passes. The first sums x
+  and x² over a pixel's channels; then D = C·ΣX² − (ΣX)² (C² times the
+  variance) by shift and add, q = √(D·2¹⁶) one bit per cycle, q shifted up
+  to bit 23, and R = ⌊(2³⁸−1)/q⌋ from the softmax divider. The second pass
+  writes y = clamp((z·G + B) >> S), where z = (C·x − ΣX)·R, shifted, is the
+  normalized value times 256, and G, B, S (γ, β and a shift) are a
+  parameter word per channel. Every multiply in it is unsigned, with the
+  offsets folded into per-row constants and into B. Logic grows by 40%.
+  The first version was 10% slower than the MAC: it shared registers with
+  the softmax datapath, whose fanout grew; giving it its own copy of R and
+  its own squaring multiplier, and making D by shift and add, fixed that.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -403,7 +416,10 @@ What has and has not been checked:
   buffer on hardware (7,979 cycles on the board, as in simulation), and 100
   test inputs of `build/attntest`, two-head attention with softmax
   (products of two activations, a transpose, softmax, heads written into one
-  tensor; 7,973 cycles on the board, as in simulation).
+  tensor; 7,973 cycles on the board, as in simulation), and 100 of
+  `build/lntest`, LayerNorm corner cases (about 37,100 cycles; the count
+  varies a little with the data, because normalizing q takes one cycle per
+  leading zero).
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -526,11 +542,16 @@ expressed.
   and shifted, the row sum is divided once, and every output is e times that
   reciprocal, rounded, at scale 1/127. The compiler picks K and its shift from
   the input's scale; rows within about 0.02 of the real softmax.
+- **LayerNorm** also runs over the channels of each pixel, in integers only:
+  the input's scale cancels, so the compiler only picks the output scale and,
+  per channel, γ and β as a multiplier, an offset and a shift. Outputs that
+  are not clamped are within one unit of the real LayerNorm of the same
+  input. A constant row gives β, as with a real LayerNorm.
 
 Limits: pooling is max only; a network has at most 16 layers; the four
 buffers hold 2,048 words each; a shortcut is a stored tensor, added before
-the clamp; softmax rows are a multiple of 8 channels long, and there is no
-LayerNorm yet; convolution
+the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
+and a LayerNorm row is at most 512 channels; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 

@@ -5,6 +5,7 @@
 Run `make model ARCH=<arch>` for cnn, mlp and stress first: the round-trip
 test compares against their exported files.
 """
+import math
 import subprocess
 import sys
 import tempfile
@@ -417,9 +418,9 @@ def hardware_run(cfg, weights, params, image, n_layers):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
     the weight memory or a buffer, the identity for `eye`, requantization,
-    the shortcut, softmax, and outputs written dst_pstride apart. Independent
-    of nnc's tensor-level model (except for the exp table). Returns the
-    logits."""
+    the shortcut, softmax, layernorm, and outputs written dst_pstride apart.
+    Independent of nnc's tensor-level model (except for the exp table).
+    Returns the logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
         b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
@@ -443,6 +444,30 @@ def hardware_run(cfg, weights, params, image, n_layers):
                 rr = (127 << 31) // sum(e)
                 y = np.array([(v * rr + (1 << 30)) >> 31 for v in e]).reshape(-1, 8)
                 for i, word in enumerate(y):
+                    dst[(f["dst_base"] + r * f["dst_pstride"] + i) % A] = word
+            continue
+        if f["ln"]:
+            for r in range(f["out_w"] * f["out_h"]):
+                row = src[[(org + r * f["step_x"] + i) % A for i in range(f["rd_words"])]]
+                x = [int(v) for v in row.reshape(-1)]
+                c = len(x)
+                s1, s2 = sum(x), sum(v * v for v in x)
+                d = c * s2 - s1 * s1
+                rr, sh = 0, 22
+                if d:
+                    qq = math.isqrt(d << 16)
+                    n = 24 - qq.bit_length()
+                    rr, sh = ((1 << 38) - 1) // (qq << n), 22 - n
+                y = []
+                for ch, v in enumerate(x):
+                    z = ((c * v - s1) * rr + (1 << (sh - 1))) >> sh
+                    pw = int(params[f["b_base"] + ch])
+                    bias = (pw & 0xFFFFFFFF) - ((pw & 0x80000000) << 1)
+                    m = (pw >> 32) & 0xFFFF                  # G + 2^15
+                    t = (z + (1 << 13)) * m - ((z + (1 << 13)) << 15) + bias
+                    y.append(min(127, max(-128 if f["lin"] else 0,
+                                          t >> ((pw >> 48) & 0x3F))))
+                for i, word in enumerate(np.array(y).reshape(-1, 8)):
                     dst[(f["dst_base"] + r * f["dst_pstride"] + i) % A] = word
             continue
         for oy in range(f["out_h"]):
@@ -608,6 +633,76 @@ def test_softmax_matches_float():
     assert y.min() >= 0 and y.max() <= 127
     assert np.abs(y / 127.0 - ref).max() < 0.02
     assert np.abs(y.sum(-1) - 127).max() <= 8          # rows sum to about one
+
+
+def layernorm_net(seed=6):
+    """Layernorm corner cases: over the input (rows of 33 words, with
+    constant rows, and rows where one value differs by 1: the smallest nonzero
+    variance, and a normalized value of sqrt(263), beyond 13 bits once scaled
+    by 256), over 104 channels of a layer whose outputs saturate, and over
+    rows of one word; outputs that saturate too. The parameter memory (512
+    words) bounds the channel counts."""
+    r = np.random.default_rng(seed)
+    specs = [("layernorm",), ("conv", 1, 1, 104), ("layernorm",), ("conv", 1, 1, 8),
+             ("layernorm",), ("fc", 10)]
+    fparams = [(r.normal(1, 0.5, 264), r.normal(0, 0.5, 264)),
+               (r.normal(0, 1, (104, 264)), r.normal(0, 1, 104)),
+               (r.normal(0, 2, 104), r.normal(0, 1, 104)),
+               (r.normal(0, 0.3, (8, 104)), r.normal(0, 0.1, 8)),
+               (r.normal(1, 1, 8), r.normal(0, 0.5, 8)),
+               (r.normal(0, 0.3, (10, 64)), r.normal(0, 0.1, 10))]
+    return (2, 4, 264), specs, fparams, [1, 3]
+
+
+def layernorm_images(n, seed=8):
+    """Random images; in a quarter of them two rows are constant and one row
+    is constant except for a single value one higher."""
+    r = np.random.default_rng(seed)
+    x = r.integers(0, 128, (n, 2, 4, 264))
+    x[::4, :, ::2, :] = r.integers(0, 127, (len(x[::4]), 2, 2, 1))
+    x[::4, 0, 1, :] = x[::4, 0, 0, :1]
+    x[::4, 0, 1, 5] += 1
+    return x
+
+
+def test_layernorm_net():
+    shape, specs, fparams, linear = layernorm_net()
+    geo = nnc.geometry(shape, specs, linear=linear)
+    q = nnc.quantize(geo, fparams, layernorm_images(300, 9))
+    x = layernorm_images(40)
+    gl, _ = nnc.golden(geo, q, x)
+    t = [x]
+    for li, g in enumerate(geo[:-1]):
+        t.append(nnc.int_layer(t[-1], g, q[li], False))
+    assert (t[1][::4, :, 0] == q[0]["B"] >> q[0]["S"]).all()   # constant rows: y = beta
+    assert (np.abs(nnc.layernorm_z(x[::4, 0, 1])).max(-1) > 4095).all()   # z beyond 13 bits
+    assert (t[2] == 127).any() and (t[2] == -128).any()           # saturating input
+    assert (t[3] == 127).any() and (t[3] == -128).any()           # saturating output
+    weights, params, cfg = nnc.compile_program(geo, q)
+    for i in range(4):
+        image = nnc.pack_words(x[i].reshape(-1, 8))
+        assert hardware_run(cfg, weights, params, image, len(cfg)) == list(gl[i])
+    expect_error("at most", lambda: nnc.geometry((1, 1, 520), [("layernorm",), ("fc", 3)]))
+    expect_error("multiple of 8", lambda: nnc.geometry((1, 1, 12), [("layernorm",), ("fc", 3)]))
+
+
+def test_layernorm_matches_float():
+    """The integer layernorm tracks the real one."""
+    geo = nnc.geometry((4, 4, 16), [("conv", 1, 1, 16), ("layernorm",), ("fc", 3)],
+                       linear=[0])
+    r = np.random.default_rng(5)
+    gamma, beta = r.normal(1, 0.3, 16), r.normal(0, 0.3, 16)
+    fp = [(r.normal(0, 1, (16, 16)), r.normal(0, 0.5, 16)), (gamma, beta),
+          (r.normal(0, 0.1, (3, 256)), np.zeros(3))]
+    x = r.integers(0, 128, (200, 4, 4, 16))
+    q = nnc.quantize(geo, fp, x)
+    t0 = nnc.int_layer(x, geo[0], q[0], False)
+    y = nnc.int_layer(t0, geo[1], q[1], False)
+    z = (t0 - t0.mean(-1, keepdims=True)) / np.sqrt(t0.var(-1, keepdims=True))
+    s_out = gamma[0] / (256 * q[1]["G"][0] / 2.0 ** q[1]["S"][0])
+    ok = np.abs(y) < 127                                 # not clamped
+    assert ok.mean() > 0.99
+    assert np.abs((z * gamma + beta) / s_out - y)[ok].max() < 1
 
 
 def test_s2d_not_applied_when_unsafe():
