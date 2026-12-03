@@ -84,7 +84,7 @@ jobs:
           make cifar10-ci PY=python
           make sim-full PY=python MEM=build/cifar10-ci N_FULL=32
 
-      - name: Residual connections, signed activations and attention, random networks, 200 inputs each (Verilator)
+      - name: Residual connections, signed activations, attention and softmax, random networks, 200 inputs each (Verilator)
         run: |
           make restest PY=python
           make sim-full PY=python MEM=build/restest N_FULL=200
@@ -92,16 +92,19 @@ jobs:
           make sim-full PY=python MEM=build/signtest N_FULL=200
           make attntest PY=python
           make sim-full PY=python MEM=build/attntest N_FULL=200
+          make smtest PY=python
+          make sim-full PY=python MEM=build/smtest N_FULL=200
 
       - name: PyTorch residual CIFAR-10 network from ONNX, 4 images (Verilator)
         run: |
           make resnet-ci PY=python
           make sim-full PY=python MEM=build/resnet-ci N_FULL=4
 
-      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest and stress (Verilator)
+      - name: Weights loaded layer by layer from outside (W_EXT), restest, attntest, smtest and stress (Verilator)
         run: |
           make sim-full PY=python MEM=build/restest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python MEM=build/attntest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
+          make sim-full PY=python MEM=build/smtest N_FULL=200 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python ARCH=stress N_FULL=1000 WEXT=1 VOBJ=build/obj_wext
 
       - name: Synthesize (SKY130)

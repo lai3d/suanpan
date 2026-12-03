@@ -14,6 +14,7 @@ A network is described by
                     ("fc", out)
                     ("matmul", {...})   product of two activations, below
                     ("transpose",)      (H, W, C) -> (1, C, H*W)
+                    ("softmax",)        over the channels of each pixel
     fparams       per layer (W, b) or None for pooling, matmul and transpose,
                   with W shaped (out_ch, kh*kw*C) in (ky, kx, c) order
     links         optional, per layer (src, add). Tensor 0 is the network
@@ -45,6 +46,9 @@ Hardware arithmetic (must match rtl/nn_accel.sv exactly):
             (a linear layer clamps to -128..127 instead)
     matmul: the same with w = the other activation tensor, bias 0
     transpose: a matmul of the identity by the tensor, M = 2^14, S = 14
+    softmax: per pixel, m = max x, t = ((m - x) * K) >> KS,
+            e = EXP2[t % 32] >> (t // 32) (0 once t // 32 >= 16),
+            y = (e * floor(127 * 2^31 / sum e) + 2^30) >> 31, 0..127 (scale 1/127)
     hidden with a shortcut x (int8 from another layer):
             y = clamp((acc * M + ((x * K) << (S - 14)) + 2^(S-1)) >> S, 0, 127)
     Stored activations are signed int8; after a ReLU they are 0..127.
@@ -66,6 +70,9 @@ P = 8  # MAC lanes == bytes per memory word
 LIMITS = dict(W_AW=14, A_AW=11, B_AW=9, MAX_LAYERS=16, MAX_OUT=16)
 N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
+# softmax: 2^15 * 2^(-f/32), the hardware's table (rtl/nn_accel.sv, sm_exp)
+EXP2 = np.array([round(32768 * 2 ** (-f / 32)) for f in range(32)], np.int64)
+SM_SHIFT = 31      # softmax: R = floor(127 * 2^31 / sum)
 
 
 class CompileError(Exception):
@@ -90,6 +97,20 @@ def geometry(input_shape, specs, links=None, linear=()):
             raise CompileError(f"layer {li}: reads tensor {src}, which does not exist yet")
         h, w, c = shapes[src]
         kind = spec[0]
+        if kind == "softmax":
+            if li == len(specs) - 1 or add is not None:
+                raise CompileError(f"layer {li}: a softmax cannot be the last layer "
+                                   "or have a shortcut")
+            if c % P:
+                raise CompileError(f"layer {li}: softmax over {c} channels; the hardware "
+                                   f"needs a multiple of {P}")
+            if cover[src] is not None:
+                raise CompileError(f"layer {li}: tensor {src} is only partly written")
+            out.append(dict(kind="softmax", kh=1, kw=1, s=1, p=0, oc=c, h=h, w=w, c=c,
+                            oh=h, ow=w, src=src, add=None, relu=False))
+            shapes.append((h, w, c))
+            cover.append(None)
+            continue
         if kind in ("matmul", "transpose"):
             if li == len(specs) - 1:
                 raise CompileError(f"layer {li}: the last layer cannot be a {kind}")
@@ -240,6 +261,10 @@ def float_forward(geo, fparams, a):
         if g["kind"] == "transpose":
             t.append(transpose_op(x))
             continue
+        if g["kind"] == "softmax":
+            e = np.exp(x - x.max(-1, keepdims=True))
+            t.append(e / e.sum(-1, keepdims=True))
+            continue
         z = im2col(x, g) @ fp[0].T + fp[1]
         if g["add"] is not None:
             z = z + t[g["add"]]
@@ -260,6 +285,16 @@ def place(z, g, into):
     out = np.zeros(z.shape[:3] + (g["ctot"],), z.dtype) if into is None else into.copy()
     out[..., g["c0"]:g["c0"] + g["oc"]] = z
     return out
+
+
+def softmax_int(x, q):
+    """The hardware's softmax over the last axis of int8 x."""
+    d = x.max(-1, keepdims=True) - x
+    t = (d * q["smk"]) >> q["smks"]
+    n = t >> 5
+    e = np.where(n >= 16, 0, EXP2[t & 31] >> np.minimum(n, 15))
+    r = (127 << SM_SHIFT) // e.sum(-1, keepdims=True)
+    return (e * r + (1 << (SM_SHIFT - 1))) >> SM_SHIFT
 
 
 def transpose_op(x):
@@ -364,6 +399,13 @@ def pad_conv_channels(input_shape, specs, fparams, links=None):
     for li, spec in enumerate(specs):
         src = links[li][0] if links else li
         c, ex = chans[src], extra[src]
+        if spec[0] == "softmax":
+            if ex:
+                raise CompileError(f"layer {li}: softmax over a tensor whose channel count "
+                                   "is not a multiple of 8")
+            chans.append(c)
+            extra.append(0)
+            continue
         if spec[0] in ("matmul", "transpose"):
             b = spec[1]["b"] if spec[0] == "matmul" else src
             if ex or extra[b]:
@@ -407,6 +449,8 @@ def int_layer(a, g, q, last, skip=None, b=None, into=None):
     other operand and the tensor it writes into."""
     if g["kind"] == "pool":
         return pool_windows(a, g).max(3)
+    if g["kind"] == "softmax":
+        return softmax_int(a, q)
     if g["kind"] == "matmul":
         acc = matmul_op(a, b, g) + q["b"]
     elif g["kind"] == "transpose":
@@ -453,6 +497,20 @@ def quantize(geo, fparams, calib_a):
             qparams.append(None)
             t.append(int_layer(x, g, None, False))
             scale.append(s_in)
+            continue
+        if g["kind"] == "softmax":
+            # (m - x) * s_in * log2(e) powers of two, in 32nds: K / 2^KS
+            f = s_in * np.log2(np.e) * 32
+            ks = 0
+            while ks < 15 and f * (1 << (ks + 1)) < (1 << 16):
+                ks += 1
+            k = int(round(f * (1 << ks)))
+            if not 0 < k < (1 << 16):
+                raise CompileError(f"layer {li}: softmax input scale {s_in:.3g} is out of range")
+            q = dict(smk=k, smks=ks, K=0)
+            t.append(softmax_int(x, q))
+            scale.append(1 / 127.0)
+            qparams.append(q)
             continue
         if g["kind"] in ("matmul", "transpose"):
             oc = g["oc"]
@@ -551,7 +609,7 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("src_buf", 2), ("dst_buf", 2), ("skip_buf", 2), ("skip_en", 1),
               ("skip_mult", 16), ("lin", 1), ("wsrc_en", 1), ("wsrc_buf", 2),
               ("w_cstride", 12), ("eye", 1), ("dst_base", 12), ("dst_pstride", 12),
-              ("skip_base", 12)]
+              ("skip_base", 12), ("smax", 1), ("sm_shift", 4)]
 CFG_BITS = 256
 
 
@@ -633,7 +691,7 @@ def compile_program(geo, qparams):
                       skip_base=loc[g["add"]][1] if has_skip else 0,
                       skip_en=int(has_skip), skip_mult=q["K"] if has_skip else 0,
                       lin=int(g["kind"] != "pool" and not last and not g["relu"]),
-                      wsrc_en=0, wsrc_buf=0, w_cstride=0, eye=0,
+                      wsrc_en=0, wsrc_buf=0, w_cstride=0, eye=0, smax=0, sm_shift=0,
                       dst_base=dbase, dst_pstride=0 if last else cw_of(li + 1))
         if g["kind"] == "pool":
             cfg.append(cfg_word(
@@ -641,6 +699,13 @@ def compile_program(geo, qparams):
                 row_step=(g["w"] - g["kw"] + 1) * cw, org=sbase,
                 in_w=g["w"], in_h=g["h"], pad=0, stride=g["s"],
                 out_ch=cw, pool=1, **common))
+            continue
+        if g["kind"] == "softmax":
+            # rows are contiguous: row r starts at org + r * step_x
+            common.update(smax=1, sm_shift=q["smks"], skip_mult=q["smk"])
+            cfg.append(cfg_word(li, kw=1, kh=1, rd_words=cw, pix_step=1, row_step=1,
+                                org=sbase, in_w=g["w"], in_h=g["h"], pad=0, stride=1,
+                                out_ch=g["c"], pool=0, **common))
             continue
         if g["kind"] in ("matmul", "transpose"):
             if g["kind"] == "matmul":
@@ -854,6 +919,9 @@ def cycles(geo):
             total += outs * cw * g["kh"] * g["kw"]
         elif g["kind"] == "matmul":
             total += outs * g["oc"] * g["n"] // P
+        elif g["kind"] == "softmax":
+            # max: a word a cycle; sum and output: a byte a cycle; divider
+            total += outs * (cw + 2 * g["c"] + 54)
         elif g.get("ovl"):
             total += outs * g["oc"] * g["kh"] * -(-g["kw"] // g["ovl"])
         else:

@@ -368,20 +368,24 @@ def test_linear_layers():
 
 def attention_net(seed=3):
     """Tokens of a 4x4 image, D = 16, two heads of 8: embedding, Q, K, V
-    (linear 1x1 convolutions), V transposed, then per head S = Q.K^T / sqrt(8)
-    and S.V written into its half of one tensor O (no softmax yet), an output
-    projection with the residual, a layer that adds O back (so a shortcut is
-    read from a nonzero address), and a classifier."""
+    (linear 1x1 convolutions), V transposed, then per head
+    A = softmax(Q.K^T / sqrt(8)) and A.V written into its half of one tensor O,
+    an output
+    projection with the residual, a layer that adds head 1's scores S1 (so a
+    shortcut is read from a nonzero address), and a classifier."""
     r = np.random.default_rng(seed)
     specs = [("conv", 1, 1, 16)] * 4 + [("transpose",)]
     a = 1 / np.sqrt(8)
     specs += [("matmul", dict(b=3, n=8, alpha=a)),                   # S0 = Q0.K0^T
-              ("matmul", dict(b=5, b_npix=8, ctot=16)),              # O[:, :8]  = S0.V0
+              ("softmax",),                                          # A0
+              ("matmul", dict(b=5, b_npix=8, ctot=16)),              # O[:, :8]  = A0.V0
               ("matmul", dict(b=3, n=8, a_off=8, b_off=8, alpha=a)),  # S1 = Q1.K1^T
-              ("matmul", dict(b=5, b_pix0=8, b_npix=8, c0=8, into=7)),  # O[:, 8:] = S1.V1
+              ("softmax",),                                          # A1
+              ("matmul", dict(b=5, b_pix0=8, b_npix=8, c0=8, into=8)),  # O[:, 8:] = A1.V1
               ("conv", 1, 1, 16), ("conv", 1, 1, 16), ("fc", 10)]
     links = [(0, None), (1, None), (1, None), (1, None), (4, None),
-             (2, None), (6, None), (2, None), (8, None), (9, 1), (10, 9), (11, None)]
+             (2, None), (6, None), (7, None), (2, None), (9, None), (10, None),
+             (11, 1), (12, 9), (13, None)]
     fparams = []
     for spec in specs:
         if spec[0] == "conv":
@@ -399,19 +403,23 @@ def attention_ref(x, fparams):
     lin = lambda t, li: t @ fparams[li][0].T + fparams[li][1]
     X = lin(x.reshape(n, 16, 8), 0)
     Q, K, V = lin(X, 1), lin(X, 2), lin(X, 3)
-    O = np.concatenate([(Q[..., h:h + 8] @ K[..., h:h + 8].transpose(0, 2, 1) / np.sqrt(8))
-                        @ V[..., h:h + 8] for h in (0, 8)], 2)
-    Y = np.maximum(lin(O, 9) + X, 0)
-    Y = np.maximum(lin(Y, 10) + O, 0)
-    return lin(Y.reshape(n, -1), 11)
+    def softmax(z):
+        e = np.exp(z - z.max(-1, keepdims=True))
+        return e / e.sum(-1, keepdims=True)
+    S = [Q[..., h:h + 8] @ K[..., h:h + 8].transpose(0, 2, 1) / np.sqrt(8) for h in (0, 8)]
+    O = np.concatenate([softmax(S[i]) @ V[..., h:h + 8] for i, h in enumerate((0, 8))], 2)
+    Y = np.maximum(lin(O, 11) + X, 0)
+    Y = np.maximum(lin(Y, 12) + S[1], 0)
+    return lin(Y.reshape(n, -1), 13)
 
 
 def hardware_run(cfg, weights, params, image, n_layers):
     """The whole layer table executed the way the accelerator does, from the
     exported images only: four buffers, the window walk, the w operand from
     the weight memory or a buffer, the identity for `eye`, requantization,
-    the shortcut, and outputs written dst_pstride apart. Independent of
-    nnc's tensor-level model. Returns the logits."""
+    the shortcut, softmax, and outputs written dst_pstride apart. Independent
+    of nnc's tensor-level model (except for the exp table). Returns the
+    logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
         b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
@@ -425,6 +433,18 @@ def hardware_run(cfg, weights, params, image, n_layers):
         wop = bufs[f["wsrc_buf"]] if f["wsrc_en"] else wmem
         out_bytes, dp_pix, words_out = [], f["dst_base"], []
         org = f["org"] - (1 << 16) if f["org"] >= 1 << 15 else f["org"]
+        if f["smax"]:
+            for r in range(f["out_w"] * f["out_h"]):
+                row = src[[(org + r * f["step_x"] + i) % A for i in range(f["rd_words"])]]
+                x = row.reshape(-1)
+                d = [int(x.max()) - int(v) for v in x]
+                t = [(v * f["skip_mult"]) >> f["sm_shift"] for v in d]
+                e = [0 if v >> 5 >= 16 else int(nnc.EXP2[v & 31]) >> (v >> 5) for v in t]
+                rr = (127 << 31) // sum(e)
+                y = np.array([(v * rr + (1 << 30)) >> 31 for v in e]).reshape(-1, 8)
+                for i, word in enumerate(y):
+                    dst[(f["dst_base"] + r * f["dst_pstride"] + i) % A] = word
+            continue
         for oy in range(f["out_h"]):
             for ox in range(f["out_w"]):
                 pix_base = org + oy * f["step_y"] + ox * f["step_x"]
@@ -485,8 +505,7 @@ def test_attention():
     geo = nnc.geometry(shape, specs, links, linear)
     loc = nnc.allocate(geo)
     assert loc[9][1] > 0 and loc[5][1] > 0     # a shortcut and a w operand off address 0
-    assert [g["out_shape"] for g in geo[4:9]] == [(1, 16, 16), (4, 4, 16), (4, 4, 16),
-                                                   (4, 4, 16), (4, 4, 16)]
+    assert [g["out_shape"] for g in geo[4:11]] == [(1, 16, 16)] + [(4, 4, 16)] * 6
     x = rng.integers(0, 128, (200, 4, 4, 8))
     assert np.allclose(nnc.float_forward(geo, fparams, x / 127.0), attention_ref(x / 127.0, fparams))
     q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300, 4, 4, 8)))
@@ -508,16 +527,87 @@ def test_attention():
         assert hardware_run(cfg, weights, params, image, len(cfg)) == list(gl[i])
     # misuse is explained
     expect_error("only partly written", lambda: nnc.geometry(
-        shape, specs[:7] + [("conv", 1, 1, 16), ("fc", 10)],
-        links[:7] + [(7, None), (8, None)], linear))
+        shape, specs[:8] + [("conv", 1, 1, 16), ("fc", 10)],
+        links[:8] + [(8, None), (9, None)], linear))
     expect_error("multiple of 8", lambda: nnc.geometry(
         shape, specs[:5] + [("matmul", dict(b=3, n=4)), ("fc", 10)],
         links[:6] + [(6, None)], linear))
-    # tensor 7 is written into twice; the first write overwrites it
+    # tensor 8 is written into twice; the first write overwrites it
     expect_error("read later", lambda: nnc.geometry(
-        shape, specs[:9] + [specs[8], ("fc", 10)], links[:9] + [(8, None), (10, None)], linear))
+        shape, specs[:11] + [specs[10], ("fc", 10)], links[:11] + [(10, None), (12, None)],
+        linear))
+    expect_error("multiple of 8", lambda: nnc.geometry(
+        (4, 4, 4), [("softmax",), ("fc", 10)]))
     # a matmul cannot be the classifier
     expect_error("last layer", lambda: nnc.geometry(shape, specs[:6], links[:6], linear))
+
+
+def softmax_net(seed=4):
+    """Softmax corner cases: over the input itself (rows of 8 words, and
+    constant rows in the test images, whose sum is a power of two), over
+    scores with a wide range (e underflows to 0), and over rows of one word."""
+    r = np.random.default_rng(seed)
+    specs = [("softmax",), ("conv", 1, 1, 16), ("softmax",), ("conv", 1, 1, 8),
+             ("softmax",), ("fc", 10)]
+    fparams = [None, (r.normal(0, 20, (16, 64)), r.normal(0, 1, 16)), None,
+               (r.normal(0, 10, (8, 16)), r.normal(0, 1, 8)), None,
+               (r.normal(0, 0.3, (10, 64)), r.normal(0, 0.1, 10))]
+    return (2, 4, 64), specs, fparams, [1, 3]
+
+
+def softmax_images(n, seed=8):
+    """Random images, a quarter of them with constant rows."""
+    r = np.random.default_rng(seed)
+    x = r.integers(0, 128, (n, 2, 4, 64))
+    x[::4, :, ::2, :] = r.integers(0, 128, (len(x[::4]), 2, 2, 1))
+    return x
+
+
+def test_softmax_net():
+    shape, specs, fparams, linear = softmax_net()
+    geo = nnc.geometry(shape, specs, linear=linear)
+    q = nnc.quantize(geo, fparams, softmax_images(300, 9))
+    x = softmax_images(40)
+    gl, _ = nnc.golden(geo, q, x)
+    t = [x]
+    for li, g in enumerate(geo[:3]):
+        t.append(nnc.int_layer(t[-1], g, q[li], False))
+    d = t[2].max(-1, keepdims=True) - t[2]
+    assert ((d * q[2]["smk"]) >> q[2]["smks"] >> 5 >= 16).any()     # e underflows
+    assert (t[1][::4, :, ::2].std(-1) == 0).all()                    # constant rows
+    weights, params, cfg = nnc.compile_program(geo, q)
+    for i in range(4):
+        image = nnc.pack_words(x[i].reshape(-1, 8))
+        assert hardware_run(cfg, weights, params, image, len(cfg)) == list(gl[i])
+
+
+def test_softmax_table_matches_rtl():
+    """The exp table is written twice, in nnc.EXP2 and as a case statement in
+    the RTL; a one-unit slip in one entry rarely shows in simulation."""
+    import re
+    rtl = (ROOT / "rtl" / "nn_accel.sv").read_text()
+    table = dict((int(f), int(v)) for f, v in re.findall(r"5'd(\d+): sm_exp = 16'd(\d+);", rtl))
+    assert [table.get(f) for f in range(32)] == list(nnc.EXP2)
+
+
+def test_softmax_matches_float():
+    """The integer softmax tracks the real one: rows of random scores."""
+    geo = nnc.geometry((4, 4, 16), [("conv", 1, 1, 16), ("softmax",), ("fc", 3)],
+                       linear=[0])
+    r = np.random.default_rng(5)
+    fp = [(r.normal(0, 1, (16, 16)), r.normal(0, 0.5, 16)), None,
+          (r.normal(0, 0.1, (3, 256)), np.zeros(3))]
+    x = r.integers(0, 128, (200, 4, 4, 16))
+    q = nnc.quantize(geo, fp, x)
+    t0 = nnc.int_layer(x, geo[0], q[0], False)
+    y = nnc.int_layer(t0, geo[1], q[1], False)
+    # the scale the quantizer gave the scores, recovered from K
+    s_in = q[1]["smk"] / (1 << q[1]["smks"]) / 32 / np.log2(np.e)
+    ref = np.exp((t0 - t0.max(-1, keepdims=True)) * s_in)
+    ref = ref / ref.sum(-1, keepdims=True)
+    assert y.min() >= 0 and y.max() <= 127
+    assert np.abs(y / 127.0 - ref).max() < 0.02
+    assert np.abs(y.sum(-1) - 127).max() <= 8          # rows sum to about one
 
 
 def test_s2d_not_applied_when_unsafe():
