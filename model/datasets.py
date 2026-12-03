@@ -70,6 +70,21 @@ def load_cifar10():
                 test_x=test_x, test_y=test_y)
 
 
+SHAKESPEARE_URL = ("https://raw.githubusercontent.com/karpathy/char-rnn/master/"
+                   "data/tinyshakespeare/input.txt")
+
+
+def load_tinyshakespeare():
+    """The Tiny Shakespeare text (1.1 MB), as a string."""
+    path = DATA / "tinyshakespeare.txt"
+    if not path.exists():
+        DATA.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(".part")
+        urllib.request.urlretrieve(SHAKESPEARE_URL, part)
+        part.rename(path)
+    return path.read_text()
+
+
 LOADERS = {"mnist": load_mnist, "cifar10": load_cifar10}
 
 

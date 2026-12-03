@@ -100,9 +100,33 @@ make sim-full MEM=build/vit N_FULL=200
 
 在这个规模上，transformer 并不比普通 CNN（81.1% / 80.5%）更好，周期数却是它的 2.8 倍；残差网络比两者都高 7 个百分点。量化让它损失 0.5 个百分点：LayerNorm、softmax 和残差流也和其他部分一样用 INT8 计算。
 
+`examples/char_lm.onnx` 是一个在 Tiny Shakespeare 上训练的字符级语言模型（`examples/train_char_lm.py`）。上下文是 64 个字符；每个 token 是字符（65 个）的 one-hot 加上位置（64 个）的 one-hot，所以 token 嵌入和位置嵌入合起来就是一个 1x1 卷积。三个 pre-norm 块，每块是两头因果注意力和隐藏层为 128 的 SiLU MLP，全部用 RMSNorm，D = 64：112,641 个参数，在笔记本上训练 6,000 步不到一分半钟。编译器识别出因果掩码，把它编译成解码器：K 和 V 的投影变成 64 个 token 的 KV 缓存，网络每次推理处理一个字符。
+
+| 来自 PyTorch 的字符级语言模型 | |
+|---|---|
+| 结构 | 45 层：嵌入；3 × （RMSNorm，Q，K → K 缓存，V → Vᵀ 缓存，2 × （Q·Kᵀ、因果 softmax、·V），投影 + 残差，RMSNorm，带 SiLU 的 fc 128，fc 64 + 残差）；RMSNorm，fc 65 |
+| 下一个字符的准确率，浮点 / INT8 | 55.27% / 55.47%（验证文本的 8 段，512 个位置） |
+| INT8 与浮点模型预测出同一个字符 | 94.53% 的位置 |
+| RTL 对比黄金模型，640 个 token | 0 处不一致，其中 128 个是生成的 |
+| 权重 | 108.6 KB |
+| 每个字符的时钟周期数 | 平均 20,457 |
+
+贪心解码的结果，RTL 逐个 logit 地复现了它：
+
+```
+ROMEO:
+What she should be so man a stand of the sea
+That the word
+```
+
+```bash
+make charlm      # 编译它，并附上 "ROMEO:" 和 "JULIET:" 的贪心续写
+make sim-full MEM=build/charlm N_FULL=640
+```
+
 编译器做的事：
 
-- **导入** Conv、BatchNormalization（折叠进卷积）、Relu、MaxPool、Flatten、Gemm（或 MatMul 加 Add），以及作为残差连接的 Add（并入它前面的那层卷积）；对 transformer，还导入 token（`x.flatten(2).transpose(1, 2)`）、加在 token 上的位置编码、作用于 token 的 `nn.Linear`、LayerNormalization、从 Q、K、V 中切出的各个头、Q·Kᵀ 及其缩放、Softmax、A·V，以及用 Concat 拼接的多个头（确切形式见 `model/onnx_io.py`）。
+- **导入** Conv、BatchNormalization（折叠进卷积）、Relu、MaxPool、Flatten、Gemm（或 MatMul 加 Add），以及作为残差连接的 Add（并入它前面的那层卷积）；对 transformer，还导入 token（`x.flatten(2).transpose(1, 2)`）、加在 token 上的位置编码、作用于 token 的 `nn.Linear`、LayerNormalization、从 Q、K、V 中切出的各个头、Q·Kᵀ 及其缩放、Softmax、A·V，以及用 Concat 拼接的多个头；对解码器，还导入展开写出的 RMSNorm（x / sqrt(mean(x²) + ε) · g）、写成 x · sigmoid(x) 的 SiLU、sigmoid、tanh，以及加在注意力分数上的因果掩码，它会把 K 和 V 的投影变成 KV 缓存（确切形式见 `model/onnx_io.py`）。
 - **改写**网络但不改变它的计算结果：卷积的通道数用全零的卷积核补齐到 8 的倍数（LeNet 的 6 变成 8）；以全连接层开头的网络，输入改成紧凑排布；偶数尺寸、步长为 2 的首层卷积，改到 space-to-depth 排布的输入上；输入通道数很少的首层卷积，改为读取重叠打包的输入。
 - **分配**四个激活缓冲区：每个张量分到一个缓冲区和其中的一个地址，保留到最后一个读它的层运行完为止，并且和同一层的其他操作数不在同一个缓冲区。
 - **量化**成 INT8，采用训练后量化，需要一批校准图像。
@@ -122,7 +146,7 @@ make sim-full MEM=build/vit N_FULL=200
 | 标准单元 | 49,419 个组合单元 + 3,207 个触发器 |
 | 逻辑面积 | 335,133 µm²（0.335 mm²），其中 24% 是时序单元 |
 | 最长组合路径 | 2.7 ns，约 375 MHz |
-| 按此主频的单次推理时间 | MNIST CNN 约 23 µs，LeNet-5 约 0.21 ms，CIFAR-10 CNN 约 1.1 ms，残差网络约 5.7 ms，vision transformer 约 3.0 ms |
+| 按此主频的单次推理时间 | MNIST CNN 约 23 µs，LeNet-5 约 0.21 ms，CIFAR-10 CNN 约 1.1 ms，残差网络约 5.7 ms，vision transformer 约 3.0 ms，字符级语言模型每个字符约 55 µs |
 | 当前配置的存储 | 1,826 kbit：权重 1,049 kbit，激活缓冲 4 × 131 kbit，参数 221 kbit，层配置表 16 kbit，激活函数表 16 kbit |
 | 只跑 MNIST CNN 所需的存储 | 107 kbit：权重 66 kbit，激活缓冲 2 × 16 kbit，参数 7 kbit，层配置表 1 kbit |
 
@@ -346,7 +370,7 @@ flowchart LR
 - **RMSNorm**（`("rmsnorm",)`）：去掉均值的 LayerNorm，用的是同一个单元：把一行的和当作 0，于是这一行除以它的均方根。逐通道的 γ 和 β 照样保留。
 - **激活函数表**：隐藏的 conv / fc 层后面可以接 SiLU、GELU、sigmoid 或 tanh（`nnc.geometry` 的 `act`），代替 ReLU。线性结果照常截断到 int8，再查一张 256 项的 int8 表，表由编译器按输入和输出的缩放系数填好。查表发生在截断后的字节被寄存的同一个周期，所以不多花周期。最多 8 张表，和权重一样预先装入（`act.hex`）。门控单元（SwiGLU 的 silu(a) · b）不支持：它需要两个激活值逐元素相乘。
 
-限制：池化只有最大池化；一个网络最多 64 层、4,096 个参数字（每层每个输出通道一个）；四个缓冲区各 2,048 个字；捷径是一个已经存储的张量，在截断之前加进来；softmax 和 LayerNorm 的一行必须是 8 的倍数个通道，LayerNorm 的一行最多 512 个通道；KV 缓存最多 255 个 token（Vᵀ 缓存须是 8 的倍数），写缓存的层读的是一行 1 × T 个 token；最多 8 个层带激活函数表；卷积的输出是按整字写入的，所以通道数是 8 的倍数（由编译器补齐）。
+限制：池化只有最大池化；一个网络最多 64 层、4,096 个参数字（每层每个输出通道一个）；四个缓冲区各 2,048 个字；捷径是一个已经存储的张量，在截断之前加进来；softmax 和 LayerNorm 的一行必须是 8 的倍数个通道，LayerNorm 的一行最多 512 个通道；KV 缓存最多 255 个 token（Vᵀ 缓存须是 8 的倍数），写缓存的层读的是一行 1 × T 个 token；最多 8 个层带激活函数表；最后一层最多 128 个输出；卷积的输出是按整字写入的，所以通道数是 8 的倍数（由编译器补齐）。
 
 ### 文件
 
@@ -356,8 +380,8 @@ flowchart LR
 - `model/nnc.py`：编译器核心，包括改写、量化、逐位一致的整数参考模型和存储镜像导出。
 - `model/onnx_io.py`、`tools/compile.py`：ONNX 前端和命令行。
 - `model/train.py`：用 numpy 训练内置的几个网络。
-- `model/datasets.py`：MNIST 和 CIFAR-10 的加载。
-- `examples/`：用 PyTorch 训练的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络和 vision transformer，以及它们的 ONNX 文件。
+- `model/datasets.py`：MNIST、CIFAR-10 和 Tiny Shakespeare 的加载。
+- `examples/`：用 PyTorch 训练的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络、vision transformer 和字符级语言模型，以及它们的 ONNX 文件。
 - `tests/make_residual_net.py`：生成一个随机的小型残差网络，用于 RTL 回归。
 - `tests/test_compiler.py`：编译器的测试。
 - `tb/tb_nn_accel.sv`：自检测试平台。

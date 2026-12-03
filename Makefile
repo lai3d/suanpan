@@ -13,7 +13,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest charlm lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -122,6 +122,16 @@ cifar10-ci:
 vit-ci:
 	$(PY) tools/compile.py examples/cifar10_vit.onnx --out build/vit-ci \
 	    --calib examples/cifar10_calib.npz --test examples/cifar10_test.npz
+
+# The character-level language model in examples/ (Tiny Shakespeare, trained
+# by examples/train_char_lm.py) -> build/charlm: one character per inference
+# with a KV cache. Test vectors: 8 sequences of the validation text, then
+# the golden model's greedy continuation of each prompt, which the RTL must
+# reproduce logit by logit (640 tokens).
+charlm:
+	$(PY) tools/compile.py examples/char_lm.onnx --out build/charlm \
+	    --calib examples/char_lm_calib.npz --test examples/char_lm_test.npz \
+	    --generate "ROMEO:" --generate "JULIET:"
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
 FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
