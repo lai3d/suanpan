@@ -11,6 +11,8 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --lm     # writes build/lmtest/, build/lmptest/
     python tests/make_residual_net.py --norm   # writes build/normtest/
 
+--lanes 16 (with any of them) compiles for 16 MAC lanes, into build/<name>-p16/.
+
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
 signed values. --attn builds two-head attention without softmax
@@ -40,10 +42,22 @@ sys.path.insert(0, str(ROOT / "tests"))
 import test_compiler as tc  # noqa: E402
 
 
+def lanes():
+    """--lanes N: MAC lanes to compile for (default 8)."""
+    args = sys.argv[1:]
+    return int(args[args.index("--lanes") + 1]) if "--lanes" in args else 8
+
+
+def out_dir(name):
+    """build/<name>, with a suffix -p<N> when compiled for other than 8
+    lanes, so that both builds can coexist."""
+    return ROOT / "build" / (name + ("" if lanes() == 8 else f"-p{lanes()}"))
+
+
 def attn():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
-    out = ROOT / "build" / "attntest"
+    out = out_dir("attntest")
     shape, specs, fparams, links, linear = tc.attention_net()
     geo = nnc.geometry(shape, specs, links, linear)
     rng = np.random.default_rng(7)
@@ -55,7 +69,7 @@ def attn():
 def smax():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
-    out = ROOT / "build" / "smtest"
+    out = out_dir("smtest")
     shape, specs, fparams, linear = tc.softmax_net()
     geo = nnc.geometry(shape, specs, linear=linear)
     q = nnc.quantize(geo, fparams, tc.softmax_images(300, 9))
@@ -66,7 +80,7 @@ def smax():
 def ln():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
-    out = ROOT / "build" / "lntest"
+    out = out_dir("lntest")
     shape, specs, fparams, linear = tc.layernorm_net()
     geo = nnc.geometry(shape, specs, linear=linear)
     q = nnc.quantize(geo, fparams, tc.layernorm_images(300, 9))
@@ -77,8 +91,10 @@ def ln():
 def vit():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
-    out = ROOT / "build" / "vittest"
-    shape, specs, fparams, links, linear, pos = tc.vit_net()
+    out = out_dir("vittest")
+    m = nnc.P // 8                  # channels scale with the word
+    shape, specs, fparams, links, linear, pos = tc.vit_net(shape=(4, 4, 8 * m), d=16 * m,
+                                                           mlp=32 * m)
     geo = nnc.geometry(shape, specs, links, linear, pos)
     rng = np.random.default_rng(12)
     q = nnc.quantize(geo, fparams, rng.integers(0, 128, (300,) + shape))
@@ -90,12 +106,13 @@ def lm():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
     rng = np.random.default_rng(21)
+    m = nnc.P // 8                  # channels, and the V^T cache's tokens per word
     for name, t_in, tmax, n_seq, classes in (("lmtest", 1, 16, 13, 10),
-                                             ("lmptest", 6, 24, 8, 2)):
-        out = ROOT / "build" / name
+                                             ("lmptest", 6, 24 * m, 8, 2)):
+        out = out_dir(name)
         geo_p, geo, q, _ = tc.decoder_build(tmax, t_in, classes)
-        seqs = rng.integers(0, 128, (n_seq, tmax, 8))
-        x = seqs.reshape(-1, 1, t_in, 8)
+        seqs = rng.integers(0, 128, (n_seq, tmax, 8 * m))
+        x = seqs.reshape(-1, 1, t_in, 8 * m)
         tokpos = np.tile(np.arange(0, tmax, t_in), n_seq)
         info = nnc.export(out, geo, q, x, tokpos=tokpos)
         # the same logits as a prefill of each whole sequence
@@ -108,13 +125,16 @@ def lm():
 def norm():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
-    out = ROOT / "build" / "normtest"
+    out = out_dir("normtest")
     geo, q, _ = tc.norm_act_build()
     info = nnc.export(out, geo, q, tc.norm_act_images(200))
     print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
 
 
 def main():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    nnc.P = lanes()
     if "--norm" in sys.argv[1:]:
         return norm()
     if "--lm" in sys.argv[1:]:
@@ -128,7 +148,7 @@ def main():
     if "--smax" in sys.argv[1:]:
         return smax()
     signed = "--signed" in sys.argv[1:]
-    out = ROOT / "build" / ("signtest" if signed else "restest")
+    out = out_dir(("signtest" if signed else "restest"))
     out.mkdir(parents=True, exist_ok=True)
     nodes, weights = tc.signed_graph() if signed else tc.residual_graph()
     shutil.copy(tc.save(nodes, weights, (8, 6, 6)), out / "model.onnx")
@@ -137,7 +157,7 @@ def main():
     np.savez(out / "test.npz", x=rng.integers(0, 256, (200, 8, 6, 6), dtype=np.uint8))
     subprocess.run([sys.executable, str(ROOT / "tools" / "compile.py"), str(out / "model.onnx"),
                     "--out", str(out), "--calib", str(out / "calib.npz"),
-                    "--test", str(out / "test.npz")], check=True)
+                    "--test", str(out / "test.npz"), "--lanes", str(lanes())], check=True)
 
 
 if __name__ == "__main__":

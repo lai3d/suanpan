@@ -22,7 +22,10 @@
 // X, so a word read that was not loaded shows up as a mismatch.
 `timescale 1ns/1ps
 module tb_nn_accel;
-    localparam int P          = 8;
+`ifndef LANES
+`define LANES 8
+`endif
+    localparam int P          = `LANES;     // must match the network (meta.hex)
     localparam int A_AW       = 11;
     localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
@@ -37,7 +40,7 @@ module tb_nn_accel;
     logic [255:0]       cfg_data = 0;
     logic               in_we = 0;
     logic [A_AW-1:0]    in_addr = 0;
-    logic [63:0]        in_data = 0;
+    logic [P*8-1:0]     in_data = 0;
     logic               start = 0;
     logic [11:0]        tok_pos = 0;
     logic [6:0]         num_layers = 0;
@@ -52,7 +55,7 @@ module tb_nn_accel;
     logic [19:0]        wl_base;
     logic               w_we = 0;
     logic [W_AW-1:0]    w_waddr = 0, wl_off = 0;
-    logic [63:0]        w_wdata = 0;
+    logic [P*8-1:0]     w_wdata = 0;
 
     // GATE: a synthesized netlist has no parameters and no named memories;
     // its weight and bias ROMs are baked in at synthesis time.
@@ -73,7 +76,7 @@ module tb_nn_accel;
 
 `ifdef WEXT
     // the host side: all weights, and where each layer's are
-    logic [63:0] wfull [0:(1 << W_AW) - 1];
+    logic [P*8-1:0] wfull [0:(1 << W_AW) - 1];
     logic [39:0] wseg  [0:MAX_LAYERS-1];
     bit          wl_busy = 0;
     int          wl_i, wl_n, wl_delay, wl_bad = 0;
@@ -113,8 +116,8 @@ module tb_nn_accel;
 `endif
 
     logic [255:0] cfg_rom  [0:MAX_LAYERS-1];
-    logic [31:0]  meta     [0:3];            // in_words, n_layers, n_out, constants
-    logic [63:0]  images   [0:MAX_N*MAX_IN-1];
+    logic [31:0]  meta     [0:4];            // in_words, n_layers, n_out, constants, lanes
+    logic [P*8-1:0] images [0:MAX_N*MAX_IN-1];
     logic [7:0]   labels   [0:MAX_N-1];
     logic [11:0]  tokpos   [0:MAX_N-1];
     logic [7:0]   g_class  [0:MAX_N-1];
@@ -165,6 +168,12 @@ module tb_nn_accel;
         in_words = int'(meta[0]);
         n_layers = int'(meta[1]);
         n_out    = int'(meta[2]);
+        if (meta[4] !== 32'(P)) begin
+            $display("%0s was compiled for %0d lanes, the testbench has %0d (LANES=)",
+                     mem, meta[4], P);
+            $display("RESULT: FAIL");
+            $finish;
+        end
 `ifndef GATE
         // constant tensors (per-pixel biases), preloaded like the weights;
         // a bit of meta[3] per buffer that holds any

@@ -145,8 +145,8 @@ def hardware_walk(geo, weights, cfg, stored):
     for name, width in nnc.CFG_FIELDS:
         f[name] = (cfg[0] >> pos) & ((1 << width) - 1)
         pos += width
-    def lanes(word):                      # 8 signed bytes of a 64-bit word
-        b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
+    def lanes(word):                      # the P signed bytes of a word
+        b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(nnc.P)], np.int64)
         return np.where(b > 127, b - 256, b)
     wl = np.array([lanes(w) for w in weights])
     mem = np.array([lanes(w) for w in stored])
@@ -375,27 +375,30 @@ def attention_net(seed=3):
     projection with the residual, a layer that adds head 1's scores S1 (so a
     shortcut is read from a nonzero address), and a classifier."""
     r = np.random.default_rng(seed)
-    specs = [("conv", 1, 1, 16)] * 4 + [("transpose",)]
-    a = 1 / np.sqrt(8)
-    specs += [("matmul", dict(b=3, n=8, alpha=a)),                   # S0 = Q0.K0^T
+    m = nnc.P // 8                    # channels scale with the word (one head a word)
+    h8, d = 8 * m, 16 * m
+    specs = [("conv", 1, 1, d)] * 4 + [("transpose",)]
+    a = 1 / np.sqrt(h8)
+    specs += [("matmul", dict(b=3, n=h8, alpha=a)),                  # S0 = Q0.K0^T
               ("softmax",),                                          # A0
-              ("matmul", dict(b=5, b_npix=8, ctot=16)),              # O[:, :8]  = A0.V0
-              ("matmul", dict(b=3, n=8, a_off=8, b_off=8, alpha=a)),  # S1 = Q1.K1^T
+              ("matmul", dict(b=5, b_npix=h8, ctot=d)),              # O[:, :8]  = A0.V0
+              ("matmul", dict(b=3, n=h8, a_off=h8, b_off=h8, alpha=a)),  # S1 = Q1.K1^T
               ("softmax",),                                          # A1
-              ("matmul", dict(b=5, b_pix0=8, b_npix=8, c0=8, into=8)),  # O[:, 8:] = A1.V1
-              ("conv", 1, 1, 16), ("conv", 1, 1, 16), ("fc", 10)]
+              ("matmul", dict(b=5, b_pix0=h8, b_npix=h8, c0=h8, into=8)),  # O[:, 8:] = A1.V1
+              ("conv", 1, 1, d), ("conv", 1, 1, 16), ("fc", 10)]    # + S1: 16 tokens
     links = [(0, None), (1, None), (1, None), (1, None), (4, None),
              (2, None), (6, None), (7, None), (2, None), (9, None), (10, None),
              (11, 1), (12, 9), (13, None)]
     fparams = []
     for spec in specs:
         if spec[0] == "conv":
-            fparams.append((r.normal(0, 0.4, (16, 16 if fparams else 8)), r.normal(0, 0.1, 16)))
+            oc = spec[3]
+            fparams.append((r.normal(0, 0.4, (oc, d if fparams else h8)), r.normal(0, 0.1, oc)))
         elif spec[0] == "fc":
             fparams.append((r.normal(0, 0.1, (10, 256)), r.normal(0, 0.1, 10)))
         else:
             fparams.append(None)
-    return (4, 4, 8), specs, fparams, links, [0, 1, 2, 3]
+    return (4, 4, h8), specs, fparams, links, [0, 1, 2, 3]
 
 
 def attention_ref(x, fparams):
@@ -583,10 +586,10 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
     Returns the logits."""
     A = 1 << nnc.LIMITS["A_AW"]
     def lanes(word):
-        b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(8)], np.int64)
+        b = np.array([(int(word) >> (8 * k)) & 0xFF for k in range(nnc.P)], np.int64)
         return np.where(b > 127, b - 256, b)
     if bufs is None:
-        bufs = [np.zeros((A, 8), np.int64) for _ in range(nnc.N_BUF)]
+        bufs = [np.zeros((A, nnc.P), np.int64) for _ in range(nnc.N_BUF)]
         for k, parts in enumerate(consts or []):
             for base, words in parts:
                 bufs[k][base:base + len(words)] = [lanes(w) for w in words]
@@ -609,7 +612,7 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                 e = [0 if v >> 5 >= 16 or not ok else int(nnc.EXP2[v & 31]) >> (v >> 5)
                      for v, ok in zip(t, live)]
                 rr = (127 << 31) // sum(e)
-                y = np.array([(v * rr + (1 << 30)) >> 31 for v in e]).reshape(-1, 8)
+                y = np.array([(v * rr + (1 << 30)) >> 31 for v in e]).reshape(-1, nnc.P)
                 for i, word in enumerate(y):
                     dst[(f["dst_base"] + r * f["dst_pstride"] + i) % A] = word
             continue
@@ -634,7 +637,7 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                     t = (z + (1 << 13)) * m - ((z + (1 << 13)) << 15) + bias
                     y.append(min(127, max(-128 if f["lin"] else 0,
                                           t >> ((pw >> 48) & 0x3F))))
-                for i, word in enumerate(np.array(y).reshape(-1, 8)):
+                for i, word in enumerate(np.array(y).reshape(-1, nnc.P)):
                     dst[(f["dst_base"] + r * f["dst_pstride"] + i) % A] = word
             continue
         for oy in range(f["out_h"]):
@@ -650,13 +653,13 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                             for kcw in range(f["rd_words"]):
                                 ix, iy = ix0 + kx, iy0 + kr
                                 if f["eye"]:
-                                    x = np.zeros(8, np.int64)
-                                    if kcw == ox // 8:
-                                        x[ox % 8] = 1
+                                    x = np.zeros(nnc.P, np.int64)
+                                    if kcw == ox // nnc.P:
+                                        x[ox % nnc.P] = 1
                                 elif 0 <= ix < f["in_w"] and 0 <= iy < f["in_h"]:
                                     x = src[a_ptr % A]
                                 else:
-                                    x = np.zeros(8, np.int64)
+                                    x = np.zeros(nnc.P, np.int64)
                                 if f["pool"]:
                                     best = x if best is None else np.maximum(best, x)
                                 else:
@@ -678,7 +681,7 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                     v = acc * M
                     if f["skip_en"]:
                         h = len(out_bytes)
-                        v += (int(bufs[f["skip_buf"]][(f["skip_base"] + h // 8) % A][h % 8])
+                        v += (int(bufs[f["skip_buf"]][(f["skip_base"] + h // nnc.P) % A][h % nnc.P])
                               * f["skip_mult"]) << (S - nnc.SKIP_SHIFT)
                     y = min(127, max(-128 if f["lin"] else 0, (v + (1 << (S - 1))) >> S))
                     if f["act"]:
@@ -690,14 +693,14 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
         if f["kvt"]:
             for i, y in enumerate(out_bytes):
                 p, j = divmod(i, f["out_ch"])
-                dst[(f["dst_base"] + j * f["dst_pstride"] + (tpos + p) // 8) % A][(tpos + p) % 8] = y
+                dst[(f["dst_base"] + j * f["dst_pstride"] + (tpos + p) // nnc.P) % A][(tpos + p) % nnc.P] = y
             continue
         if f["kv"]:
             f["dst_base"] += tpos * f["dst_pstride"]
         if not f["pool"]:
-            ob = np.array(out_bytes + [0] * (-len(out_bytes) % 8)).reshape(-1, 8)
+            ob = np.array(out_bytes + [0] * (-len(out_bytes) % nnc.P)).reshape(-1, nnc.P)
             words_out = list(ob)
-        per_pix = f["out_ch"] if f["pool"] else -(-f["out_ch"] // 8)
+        per_pix = f["out_ch"] if f["pool"] else -(-f["out_ch"] // nnc.P)
         for i, word in enumerate(words_out):
             dst[(f["dst_base"] + (i // per_pix) * f["dst_pstride"] + i % per_pix) % A] = word
 
@@ -846,26 +849,28 @@ def decoder_net(t_in=1, tmax=16, classes=10, seed=5):
     convolution). With t_in = tmax and tok_pos = 0 it is the prefill of the
     whole sequence; with t_in = 1 it decodes one token at tok_pos."""
     r = np.random.default_rng(seed)
-    a = 1 / np.sqrt(8)
-    specs = [("conv", 1, 1, 16)] * 4 + [
-        ("matmul", dict(b=3, n=8, alpha=a)),                        # S0 = Q0.K0^T
+    m = nnc.P // 8                    # channels scale with the word (one head a word)
+    h8, d = 8 * m, 16 * m
+    a = 1 / np.sqrt(h8)
+    specs = [("conv", 1, 1, d)] * 4 + [
+        ("matmul", dict(b=3, n=h8, alpha=a)),                       # S0 = Q0.K0^T
         ("softmax",),                                               # A0
-        ("matmul", dict(b=4, b_npix=8, ctot=16)),                   # O[:, :8] = A0.V0
-        ("matmul", dict(b=3, n=8, a_off=8, b_off=8, alpha=a)),       # S1 = Q1.K1^T
+        ("matmul", dict(b=4, b_npix=h8, ctot=d)),                   # O[:, :8] = A0.V0
+        ("matmul", dict(b=3, n=h8, a_off=h8, b_off=h8, alpha=a)),   # S1 = Q1.K1^T
         ("softmax",),                                               # A1
-        ("matmul", dict(b=4, b_pix0=8, b_npix=8, c0=8, into=7)),    # O[:, 8:] = A1.V1
-        ("conv", 1, 1, 16), ("conv", 1, 1, classes)]
+        ("matmul", dict(b=4, b_pix0=h8, b_npix=h8, c0=h8, into=7)),  # O[:, 8:] = A1.V1
+        ("conv", 1, 1, d), ("conv", 1, 1, classes)]
     links = [(0, None), (1, None), (1, None), (1, None), (2, None), (5, None), (6, None),
              (2, None), (8, None), (9, None), (10, 1), (11, None)]
     fparams = []
     for spec in specs:
         if spec[0] == "conv":
             oc = spec[3]
-            fparams.append((r.normal(0, 0.4, (oc, 16 if fparams else 8)), r.normal(0, 0.1, oc)))
+            fparams.append((r.normal(0, 0.4, (oc, d if fparams else h8)), r.normal(0, 0.1, oc)))
         else:
             fparams.append(None)
     cache = {2: ("k", tmax), 3: ("vt", tmax)}
-    return (1, t_in, 8), specs, fparams, links, [0, 1, 2, 3], [5, 8], cache
+    return (1, t_in, h8), specs, fparams, links, [0, 1, 2, 3], [5, 8], cache
 
 
 def decoder_build(tmax=16, t_in=1, classes=10, seed=5):
@@ -1198,18 +1203,19 @@ def softmax_net(seed=4):
     constant rows in the test images, whose sum is a power of two), over
     scores with a wide range (e underflows to 0), and over rows of one word."""
     r = np.random.default_rng(seed)
-    specs = [("softmax",), ("conv", 1, 1, 16), ("softmax",), ("conv", 1, 1, 8),
+    m = nnc.P // 8                    # channels scale with the word
+    specs = [("softmax",), ("conv", 1, 1, 16 * m), ("softmax",), ("conv", 1, 1, 8 * m),
              ("softmax",), ("fc", 10)]
-    fparams = [None, (r.normal(0, 20, (16, 64)), r.normal(0, 1, 16)), None,
-               (r.normal(0, 10, (8, 16)), r.normal(0, 1, 8)), None,
-               (r.normal(0, 0.3, (10, 64)), r.normal(0, 0.1, 10))]
-    return (2, 4, 64), specs, fparams, [1, 3]
+    fparams = [None, (r.normal(0, 20, (16 * m, 64 * m)), r.normal(0, 1, 16 * m)), None,
+               (r.normal(0, 10, (8 * m, 16 * m)), r.normal(0, 1, 8 * m)), None,
+               (r.normal(0, 0.3, (10, 64 * m)), r.normal(0, 0.1, 10))]
+    return (2, 4, 64 * m), specs, fparams, [1, 3]
 
 
 def softmax_images(n, seed=8):
     """Random images, a quarter of them with constant rows."""
     r = np.random.default_rng(seed)
-    x = r.integers(0, 128, (n, 2, 4, 64))
+    x = r.integers(0, 128, (n, 2, 4, 64 * (nnc.P // 8)))
     x[::4, :, ::2, :] = r.integers(0, 128, (len(x[::4]), 2, 2, 1))
     return x
 
@@ -1269,22 +1275,30 @@ def layernorm_net(seed=6):
     rows of one word; outputs that saturate too. Its channel counts were
     chosen to fit a parameter memory of 512 words."""
     r = np.random.default_rng(seed)
-    specs = [("layernorm",), ("conv", 1, 1, 104), ("layernorm",), ("conv", 1, 1, 8),
+    m, c0 = nnc.P // 8, ln_width()    # channels scale with the word
+    mid, w = 104 * m, 8 * m
+    specs = [("layernorm",), ("conv", 1, 1, mid), ("layernorm",), ("conv", 1, 1, w),
              ("layernorm",), ("fc", 10)]
-    fparams = [(r.normal(1, 0.5, 264), r.normal(0, 0.5, 264)),
-               (r.normal(0, 1, (104, 264)), r.normal(0, 1, 104)),
-               (r.normal(0, 2, 104), r.normal(0, 1, 104)),
-               (r.normal(0, 0.3, (8, 104)), r.normal(0, 0.1, 8)),
-               (r.normal(1, 1, 8), r.normal(0, 0.5, 8)),
-               (r.normal(0, 0.3, (10, 64)), r.normal(0, 0.1, 10))]
-    return (2, 4, 264), specs, fparams, [1, 3]
+    fparams = [(r.normal(1, 0.5, c0), r.normal(0, 0.5, c0)),
+               (r.normal(0, 1, (mid, c0)), r.normal(0, 1, mid)),
+               (r.normal(0, 2, mid), r.normal(0, 1, mid)),
+               (r.normal(0, 0.3, (w, mid)), r.normal(0, 0.1, w)),
+               (r.normal(1, 1, w), r.normal(0, 0.5, w)),
+               (r.normal(0, 0.3, (10, 8 * w)), r.normal(0, 0.1, 10))]
+    return (2, 4, c0), specs, fparams, [1, 3]
+
+
+def ln_width():
+    """layernorm_net's input row: 33 words of 8 channels, or for wider words
+    an odd number of them within LN_MAX_C (31 words of 16 channels)."""
+    return 264 if nnc.P == 8 else (nnc.LN_MAX_C // nnc.P - 1) * nnc.P
 
 
 def layernorm_images(n, seed=8):
     """Random images; in a quarter of them two rows are constant and one row
     is constant except for a single value one higher."""
     r = np.random.default_rng(seed)
-    x = r.integers(0, 128, (n, 2, 4, 264))
+    x = r.integers(0, 128, (n, 2, 4, ln_width()))
     x[::4, :, ::2, :] = r.integers(0, 127, (len(x[::4]), 2, 2, 1))
     x[::4, 0, 1, :] = x[::4, 0, 0, :1]
     x[::4, 0, 1, 5] += 1

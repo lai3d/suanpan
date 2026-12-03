@@ -108,6 +108,10 @@ module top #(
     inout  wire  [31:0] IO_sdram_dq
 );
     `include "net_params.vh"
+    // UART frames, the SDRAM layout and the demo ROM are 8-byte words
+    generate if (NET_LANES != 8) begin : g_lanes
+        $error("the network was compiled for other than 8 lanes; the FPGA wrapper has 8");
+    end endgenerate
     localparam int N_LAYERS = NET_LAYERS;
     localparam int IN_WORDS = NET_IN_WORDS;
     localparam int N_OUT    = NET_N_OUT;

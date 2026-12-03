@@ -204,3 +204,32 @@ jobs:
         run: |
           make charlm PY=python
           make fpga PY=python NET=build/charlm SDRAM=1
+
+      # here rather than in verify, which is closer to its time limit
+      - name: 16 MAC lanes (LANES=16), every network that fits them (Verilator), and synthesis
+        run: |
+          make lint LANES=16
+          make model PY=python ARCH=cnn LANES=16
+          make sim-full PY=python ARCH=cnn LANES=16 N_FULL=2000 VOBJ=build/obj16
+          make model PY=python ARCH=mlp LANES=16
+          make sim-full PY=python ARCH=mlp LANES=16 N_FULL=2000 VOBJ=build/obj16
+          make model PY=python ARCH=stress LANES=16
+          make sim-full PY=python ARCH=stress LANES=16 N_FULL=1000 VOBJ=build/obj16
+          for t in restest signtest attntest smtest lntest vittest normtest; do
+            make $t PY=python LANES=16
+            make sim-full PY=python MEM=build/$t-p16 LANES=16 N_FULL=200 VOBJ=build/obj16
+          done
+          make lmtest PY=python LANES=16
+          make sim-full PY=python MEM=build/lmtest-p16 LANES=16 N_FULL=208 VOBJ=build/obj16
+          make sim-full PY=python MEM=build/lmptest-p16 LANES=16 N_FULL=64 VOBJ=build/obj16
+          make lenet5 PY=python LANES=16
+          make sim-full PY=python MEM=build/lenet5-p16 LANES=16 N_FULL=300 VOBJ=build/obj16
+          make cifar10-ci PY=python LANES=16
+          make sim-full PY=python MEM=build/cifar10-ci-p16 LANES=16 N_FULL=32 VOBJ=build/obj16
+          make charlm PY=python LANES=16
+          make sim-full PY=python MEM=build/charlm-p16 LANES=16 N_FULL=640 VOBJ=build/obj16
+          make resnet-ci PY=python LANES=16
+          make sim-full PY=python MEM=build/resnet-ci-p16 LANES=16 N_FULL=4 VOBJ=build/obj16
+          make sim-full PY=python MEM=build/restest-p16 LANES=16 N_FULL=200 WEXT=1 VOBJ=build/obj16w
+          make sim-full PY=python MEM=build/charlm-p16 LANES=16 N_FULL=640 WEXT=1 VOBJ=build/obj16w
+          make synth LANES=16

@@ -524,9 +524,21 @@ module nn_accel #(
     logic [23:0]       sm_r;                // R
     logic [5:0]        sm_dcnt;
     logic [P*8-1:0]    m0_w;
-    logic signed [7:0] m1 [0:3];
+    logic signed [7:0] m1 [0:3];           // maxima of the word's four quarters
+    logic signed [7:0] m1_n [0:3];         // ... of m0_w, P/4 bytes each
     logic signed [7:0] m2 [0:1];
     logic signed [7:0] m3;
+    // pairwise maxima of m0_w's bytes, then (P = 16) of those pairs: a tree,
+    // not a chain, which would set the clock
+    logic signed [7:0] mp [0:P/2-1];
+    always_comb begin
+        for (int k = 0; k < P/2; k++)
+            mp[k] = ($signed(m0_w[16*k +: 8]) > $signed(m0_w[16*k+8 +: 8]))
+                    ? m0_w[16*k +: 8] : m0_w[16*k+8 +: 8];
+        for (int k = 0; k < 4; k++)
+            if (P == 8) m1_n[k] = mp[k];
+            else        m1_n[k] = (mp[2*k] > mp[2*k+1]) ? mp[2*k] : mp[2*k+1];
+    end
     logic [9:0]        bv;                  // byte pass stage valid
     logic signed [7:0] b0_x;
     logic [8:0]        b1_d;
@@ -874,9 +886,7 @@ module nn_accel #(
                     m0_w[k*8 +: 8] <= (c_causal && 16'({m_idx, LP'(k)}) > sm_lim)
                                       ? 8'h80 : a_q[k*8 +: 8];
             if (mv[1])
-                for (int k = 0; k < 4; k++)
-                    m1[k] <= ($signed(m0_w[16*k +: 8]) > $signed(m0_w[16*k+8 +: 8]))
-                             ? m0_w[16*k +: 8] : m0_w[16*k+8 +: 8];
+                for (int k = 0; k < 4; k++) m1[k] <= m1_n[k];
             if (mv[2])
                 for (int k = 0; k < 2; k++)
                     m2[k] <= (m1[2*k] > m1[2*k+1]) ? m1[2*k] : m1[2*k+1];

@@ -259,9 +259,12 @@ def main():
                     help="keep one word per input pixel in the first convolution")
     ap.add_argument("--generate", action="append", metavar="PROMPT",
                     help="decoder: also continue PROMPT greedily (repeatable)")
+    ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
+                    help="MAC lanes, bytes per memory word (the hardware's P)")
     ap.add_argument("--n-calib", type=int, default=10000)
     ap.add_argument("--n-test", type=int, default=10000)
     args = ap.parse_args()
+    nnc.P = args.lanes
     try:
         compile_onnx(args)
     except nnc.CompileError as e:
