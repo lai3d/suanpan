@@ -269,9 +269,9 @@ Synthesized for 16 lanes: 53,264 combinational cells + 3,853 flip-flops,
 376,960 µm² of logic (+12%), longest path 3.2 ns (roughly 313 MHz). ABC
 names one of the 8×8 multipliers as the end of that path, which does not
 depend on P; what really sets it is not known yet. The memories hold the same
-bytes in words twice as wide. The FPGA wrapper is still built for 8 lanes and
-refuses a network compiled for 16: its UART frames, SDRAM layout and demo ROM
-are 8-byte words, and on the Tang Nano 20K block RAM is the limit.
+bytes in words twice as wide. The Tang Nano 20K runs 16-lane networks too,
+bit-exact on their full test sets (see 16 MAC lanes on the board, under FPGA);
+there the 2× pays off for the CIFAR-10 CNN only.
 
 ### History
 
@@ -639,6 +639,47 @@ input is stored with its padding (34×34 instead of 32×32 words for CIFAR-10),
 which pushes one buffer and the demo ROM past 1,024 words, so the two larger
 networks now use most of the board (35 → 42 and 41 → 44 block RAMs).
 `tools/compile.py --no-overlap` trades the cycles back for memory.
+
+**16 MAC lanes on the board.** The wrapper takes a network compiled for 8
+or 16 lanes (`make fpga NET=build/cifar10-p16 SDRAM=1`): a word is
+`NET_LANES` bytes in the UART frames, the flash image (whose header now
+records the lanes; 0, as in images written before, means 8) and the demo
+ROM, and 4 32-bit SDRAM words instead of 2. `host.py` reads the word size
+from `meta.hex`. Block RAM is the limit, and it is the width more than the
+bytes: a 128-bit word takes 8 blocks side by side (18 bits each, the 36-bit
+mode being excluded), so even a buffer of a few hundred words costs 8. The
+16-lane build therefore stores a buffer as two 64-bit halves in one
+dual-port block RAM, the high halves `DEPTH` words after the low ones, both
+accessed in the same cycle (`SPLIT` in `rtl/sram_sp.sv`), where that takes
+fewer blocks: 4 instead of 8 below 512 words, 12 instead of 16 at 1,156.
+Yosys then maps it to 18-bit ports. One build that split a 1,024-word buffer
+(no saving; Yosys chose 9-bit ports) gave wrong logits on the board, every
+image, while RTL and gate-level simulation matched; at 18 bits the same
+buffer was correct, and `build.sh` now stops if a split buffer gets 9-bit
+ports. What the silicon does differently is not known. On the board:
+
+| 16 lanes | MNIST CNN | CIFAR-10 CNN, weights in SDRAM | LeNet-5, weights in SDRAM | Character LM, weights in SDRAM |
+|---|---|---|---|---|
+| Block RAM (of 46) | 23 | 35 | 39 | 42 |
+| LUT4 (of 20,736) | 10,614 | 12,025 | 12,677 | 13,251 |
+| Timing (54 MHz required) | 71 MHz | 67 MHz | 66 MHz | 68 MHz |
+| Routed netlist in gate-level simulation | pass | not simulated (`make fpga-sim` passes) | not simulated | not simulated (`make fpga-sim` passes) |
+| On the board: test vectors, mismatches with the golden model | 10,000, 0 | 10,000, 0 | 10,000, 0 | 640 tokens (128 generated), 0 |
+| On the board: accuracy | 98.61% | 80.54% | 98.87% | |
+| Cycles per inference, read from the board | 10,995 | 199,140 (14 waiting for weights) | 111,200 (3,771 waiting) | 26,143 (14,159 waiting) |
+| The same at 8 lanes, on the board | 8,651 | 398,166 (weights on chip) | 79,807 (weights on chip) | 26,502 (6,042 waiting) |
+| Inference time at 54 MHz | 0.20 ms | 3.69 ms | 2.06 ms | 0.48 ms per character |
+
+Only the CIFAR-10 CNN is faster on the board: 3.69 ms instead of 7.37 ms. Its
+weights no longer fit next to 16-byte-wide buffers, but the SDRAM keeps up
+(14 cycles of waiting). The MNIST CNN and LeNet-5 are slower already in
+simulation (their first layer's outputs are padded to 16), and LeNet-5 also
+waits for its weights now. The language model computes 1.71 times faster,
+but every character still streams all 111 KB of weights from SDRAM, so it
+takes about as long as at 8 lanes: the SDRAM, not the MACs, sets its speed.
+The residual network does not fit: its largest layer (2,304 words, 24
+blocks) and three buffers need 51 blocks. The MNIST CNN at 16 lanes was
+retrained with padded output channels, so its accuracy differs slightly.
 
 What has and has not been checked:
 

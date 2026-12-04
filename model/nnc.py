@@ -1285,15 +1285,26 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS, tokpos=None):
     cmask = 0
     for k, parts in enumerate(const_images(geo, qparams)):
         path = out / f"buf{'abcd'[k]}.hex"
+        # the same in half words for a buffer the FPGA build stores that way
+        # (sram_sp's SPLIT): the low halves, then from its depth on the high
+        # ones
+        split = out / f"buf{'abcd'[k]}.hex.split"
+        depth = req[f"buf{'abcd'[k]}_words"]
         if not parts:
             path.unlink(missing_ok=True)
+            split.unlink(missing_ok=True)
             continue
         cmask |= 1 << k
-        lines = []
+        lines, halves = [], []
         for base, words in parts:
             lines.append(f"@{base:x}")
             lines += [f"{int(w):0{2 * P}x}" for w in words]
+            halves.append(f"@{base:x}")
+            halves += [f"{int(w) & ((1 << 4 * P) - 1):0{P}x}" for w in words]
+            halves.append(f"@{depth + base:x}")
+            halves += [f"{int(w) >> 4 * P:0{P}x}" for w in words]
         path.write_text("\n".join(lines) + "\n")
+        split.write_text("\n".join(halves) + "\n")
     write_hex(out / "meta.hex", [req["in_words"], len(cfg), logits.shape[1], cmask, P], 8)
     write_hex(out / "images.hex", pack_words(images), 2 * P)
     write_hex(out / "labels.hex", labels if labels is not None else pred, 2)

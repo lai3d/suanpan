@@ -233,3 +233,10 @@ jobs:
           make sim-full PY=python MEM=build/restest-p16 LANES=16 N_FULL=200 WEXT=1 VOBJ=build/obj16w
           make sim-full PY=python MEM=build/charlm-p16 LANES=16 N_FULL=640 WEXT=1 VOBJ=build/obj16w
           make synth LANES=16
+
+      - name: FPGA wrapper at 16 lanes (RTL simulation), and the language model placed and routed
+        run: |
+          make fpga-sim PY=python NET=build/cnn-p16
+          make fpga-sim PY=python NET=build/restest-p16 SDRAM=1 W_RING=1
+          make fpga-sim PY=python NET=build/vittest-p16
+          make fpga PY=python NET=build/charlm-p16 SDRAM=1

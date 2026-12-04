@@ -18,9 +18,10 @@
 // matching header nothing changes. The UART works in both cases; replies to
 // played commands go out on it too.
 //   flash layout, little-endian:
-//     +0  "SPNF"   +4 weight words (64-bit)   +8 input words (16-bit)
-//     +10 number of images (16-bit)   +12 reserved
-//     +16 the weights, 8 bytes per word, then the images, 8 bytes per word
+//     +0  "SPNF"   +4 weight words (32-bit)   +8 input words (16-bit)
+//     +10 number of images (16-bit)   +12 MAC lanes, i.e. bytes per word
+//     (32-bit; 0, as written before there was a choice, means 8)
+//     +16 the weights, then the images, a word's bytes in order
 //
 // LEDs are active low:
 //   led[3:0]  predicted class, binary
@@ -30,8 +31,8 @@
 // UART (8N1, through the board's USB bridge). Commands are accepted only
 // while idle, one at a time:
 //   'P'                         -> 'K'                       (ping)
-//   'I' + NET_IN_WORDS*8 bytes  -> class (1 byte) + NET_N_OUT logits
-//         input words, each 8 bytes little-endian;   logits are int32,
+//   'I' + NET_IN_WORDS*WB bytes -> class (1 byte) + NET_N_OUT logits
+//         input words, each WB bytes little-endian;  logits are int32,
 //         i.e. the image in buffer A's layout        little-endian
 //   'C'                         -> uint32, little-endian: clock cycles the
 //                                  accelerator was busy in the latest run
@@ -42,8 +43,10 @@
 //   'T' + 2 bytes               -> 'K'   tok_pos for the following runs
 //         (little-endian; 0 after reset and for the demo image): the
 //         position of the token in a decoder with a KV cache
-//   'W' + NET_W_WORDS*8 bytes   -> 'K'                       (SDRAM = 1 only)
-//         the weights, in weights.hex order, 8 bytes little-endian each
+//   'W' + NET_W_WORDS*WB bytes  -> 'K'                       (SDRAM = 1 only)
+//         the weights, in weights.hex order, WB bytes little-endian each
+// WB, the bytes in a memory word, is the number of MAC lanes the network was
+// compiled for (NET_LANES, 8 or 16).
 // The class byte is the argmax of up to 256 outputs; the LEDs show its low
 // four bits.
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
@@ -57,8 +60,8 @@
 // while a layer runs, so loading overlaps computing. The SDRAM is
 // empty at power-up, so the host sends the weights with 'W' first; until
 // then there is no demo run, and the button does nothing. 'W' is ignored
-// until the SDRAM has finished its power-up sequence (about 0.6 ms). Each 64-bit
-// weight word occupies two 32-bit SDRAM words, low half first.
+// until the SDRAM has finished its power-up sequence (about 0.6 ms). Each
+// weight word occupies WB/4 consecutive 32-bit SDRAM words, low part first.
 //
 // Build with the network's output directory on the include path, e.g.
 // -Ibuild/cnn; the memory images named in net_params.vh are read at synthesis
@@ -108,9 +111,12 @@ module top #(
     inout  wire  [31:0] IO_sdram_dq
 );
     `include "net_params.vh"
-    // UART frames, the SDRAM layout and the demo ROM are 8-byte words
-    generate if (NET_LANES != 8) begin : g_lanes
-        $error("the network was compiled for other than 8 lanes; the FPGA wrapper has 8");
+    localparam int WB    = NET_LANES;       // bytes in a memory word
+    localparam int WBITS = 8 * WB;
+    localparam int PARTS = WB / 4;          // 32-bit SDRAM words in one
+    localparam int PB    = $clog2(PARTS);
+    generate if (WB != 8 && WB != 16) begin : g_lanes
+        $error("the FPGA wrapper takes networks compiled for 8 or 16 lanes");
     end endgenerate
     localparam int N_LAYERS = NET_LAYERS;
     localparam int IN_WORDS = NET_IN_WORDS;
@@ -188,7 +194,7 @@ module top #(
     // With the weights in SDRAM there is no demo, so no demo image either.
     localparam int IMG_DEPTH = SDRAM ? 1 : IN_WORDS;
     logic [255:0] cfg_rom  [0:N_LAYERS-1];
-    logic [63:0]  img_rom  [0:IMG_DEPTH-1];
+    logic [WBITS-1:0] img_rom [0:IMG_DEPTH-1];
     logic [39:0]  wseg_rom [0:N_LAYERS-1]; // {first word, word count} per layer
     initial begin
         $readmemh(NET_CFG_FILE, cfg_rom);
@@ -202,7 +208,7 @@ module top #(
     logic [5:0]   cfg_addr;
     logic [255:0] cfg_data;
     logic [A_AW-1:0] in_addr;
-    logic [63:0]  in_data;
+    logic [WBITS-1:0] in_data;
     logic [7:0]   class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
@@ -217,17 +223,28 @@ module top #(
     localparam int WM_AW    = SDRAM ? RING_AW    : NET_W_AW;
     localparam int WM_WORDS = SDRAM ? RING_WORDS : NET_W_WORDS;
 
+    // A buffer is split into half words (sram_sp's SPLIT, 2 x 8 bytes in a
+    // dual-port block RAM, build.sh maps it to 1,024 x 18 bits) when that
+    // takes fewer blocks: a buffer of n 16-byte words takes 8 * ceil(n / 1024)
+    // blocks, split 4 * ceil(2n / 1024): fewer below 512 words, and for some
+    // deeper ones (1,156: 12 instead of 16).
+    function automatic bit split(input int n);
+        split = WB == 16 && 4 * ((2 * n + 1023) / 1024) < 8 * ((n + 1023) / 1024);
+    endfunction
+
     logic            wl_wait, wl_ready, w_we;
     logic [6:0]      wl_layer;
     logic [19:0]     wl_base;
     logic [WM_AW-1:0] w_waddr, wl_off;
-    logic [63:0]     w_wdata;
+    logic [WBITS-1:0] w_wdata;
 
     nn_accel #(
-        .W_AW(WM_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
+        .P(WB), .W_AW(WM_AW), .A_AW(A_AW), .B_AW(NET_P_AW),
         .W_DEPTH(WM_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
         .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS), .L_DEPTH(N_LAYERS),
         .W_EXT(SDRAM),
+        .BUF_SPLIT({split(NET_D_WORDS), split(NET_C_WORDS), split(NET_B_WORDS),
+                    split(NET_A_WORDS)}),
         .W_FILE(SDRAM ? "" : NET_WEIGHTS_FILE),
         .B_FILE(NET_PARAMS_FILE),
         .BUFA_FILE(NET_BUFA_FILE), .BUFB_FILE(NET_BUFB_FILE),
@@ -260,25 +277,27 @@ module top #(
     // layer's words are in, at once if they already are. The fetcher and the
     // accelerator both start at layer 0, after reset and after a 'W' upload,
     // and both go through every layer of every run in order, so they agree
-    // on which layer comes next. Counts are in 64-bit words; the counters
+    // on which layer comes next. Counts are in memory words; the counters
     // only ever differ by at most the ring's size, so they may wrap.
     localparam int CW = 24;
     logic [6:0]  pf_layer;          // layer whose segment is being fetched
     logic [19:0] pf_k;              // its next word
-    logic        pf_hi;             // that word's high half is next
-    logic [CW-1:0] pf_cnt;          // words requested (both halves)
+    logic [PB-1:0] pf_part;         // that word's next 32-bit part
+    logic        pf_hi;             // ... is its last
+    logic [CW-1:0] pf_cnt;          // words requested (all parts)
     logic [CW-1:0] wr_cnt;          // words written into the ring
     logic [CW-1:0] cons_cnt;        // first word of the next layer to hand over
     logic [CW-1:0] free_cnt;        // first word of the layer running now
     logic [WM_AW-1:0] wr_ra, cons_ra;   // the same two as ring addresses
     logic [WM_AW:0]   wr_next, cons_sum;
-    logic        rd_hi;
-    logic [31:0] rd_lo;
+    logic [PB-1:0] rd_part;         // part of the word arriving next
+    logic [WBITS-33:0] rd_lo;       // its parts so far
     logic [39:0] pf_seg, cons_seg;  // {first word, word count}
     logic        pf_word, pf_room, pf_valid;
     assign pf_seg   = wseg_rom[pf_layer[5:0]];
     assign cons_seg = wseg_rom[wl_layer[5:0]];
     assign pf_word  = pf_k != pf_seg[19:0];
+    assign pf_hi    = &pf_part;
     assign pf_room  = pf_hi || (pf_cnt - free_cnt) < CW'(WM_WORDS);
     assign pf_valid = SDRAM && sd_init_done && !up_mode && pf_word && pf_room;
     assign wr_next  = (WM_AW+1)'(wr_ra) + 1'b1;
@@ -286,7 +305,7 @@ module top #(
 
     assign sd_req_valid = up_mode ? up_pend : pf_valid;
     assign sd_req_we    = up_mode;
-    assign sd_req_addr  = up_mode ? up_addr : {20'(pf_seg[39:20] + pf_k), pf_hi};
+    assign sd_req_addr  = up_mode ? up_addr : 21'({pf_seg[39:20] + pf_k, pf_part});
     assign sd_req_wdata = up_data;
 
     generate if (SDRAM) begin : g_sdram
@@ -315,9 +334,9 @@ module top #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            pf_layer <= '0;  pf_k   <= '0;  pf_hi    <= 1'b0;  pf_cnt   <= '0;
+            pf_layer <= '0;  pf_k   <= '0;  pf_part  <= '0;    pf_cnt   <= '0;
             wr_cnt   <= '0;  wr_ra  <= '0;  cons_cnt <= '0;    cons_ra  <= '0;
-            free_cnt <= '0;  rd_hi  <= 1'b0; rd_lo   <= '0;
+            free_cnt <= '0;  rd_part <= '0; rd_lo   <= '0;
             wl_ready <= 1'b0;
             wl_off   <= '0;
             w_we     <= 1'b0;
@@ -326,20 +345,20 @@ module top #(
         end else if (up_mode) begin
             // new weights: start again from layer 0 (no read is in flight,
             // and the accelerator is idle)
-            pf_layer <= '0;  pf_k   <= '0;  pf_hi    <= 1'b0;  pf_cnt   <= '0;
+            pf_layer <= '0;  pf_k   <= '0;  pf_part  <= '0;    pf_cnt   <= '0;
             wr_cnt   <= '0;  wr_ra  <= '0;  cons_cnt <= '0;    cons_ra  <= '0;
-            free_cnt <= '0;  rd_hi  <= 1'b0;
+            free_cnt <= '0;  rd_part <= '0;
             wl_ready <= 1'b0;
             w_we     <= 1'b0;
         end else begin
             wl_ready <= 1'b0;
             w_we     <= 1'b0;
-            // request: two 32-bit reads per word, low half first
+            // request: PARTS 32-bit reads per word, low part first
             if (SDRAM && !pf_word) begin
                 pf_layer <= (pf_layer == 7'(N_LAYERS - 1)) ? '0 : pf_layer + 1'b1;
                 pf_k     <= '0;
             end else if (pf_valid && sd_req_ready) begin
-                pf_hi <= !pf_hi;
+                pf_part <= pf_part + 1'b1;
                 if (pf_hi) begin
                     pf_k   <= pf_k + 1'b1;
                     pf_cnt <= pf_cnt + 1'b1;
@@ -347,9 +366,9 @@ module top #(
             end
             // data, in the order requested
             if (sd_rd_valid) begin
-                rd_hi <= !rd_hi;
-                if (!rd_hi) begin
-                    rd_lo <= sd_rd_data;
+                rd_part <= rd_part + 1'b1;
+                if (!(&rd_part)) begin
+                    rd_lo <= (WBITS-32)'({sd_rd_data, rd_lo} >> 32);
                 end else begin
                     w_we    <= 1'b1;
                     w_waddr <= wr_ra;
@@ -402,7 +421,7 @@ module top #(
     } tstate_t;
     tstate_t     tstate;
     logic [11:0] cnt;          // layer index, then input word index
-    logic [63:0] pixel;        // synchronous ROM read
+    logic [WBITS-1:0] pixel;   // synchronous ROM read
     logic        pixel_v;
     logic [A_AW-1:0] pixel_addr;
     logic [7:0]  result;
@@ -410,15 +429,15 @@ module top #(
     logic        from_uart;    // the run in progress was requested over UART
 
     // UART image reception: bytes are shifted into a word, LSB first
-    logic [63:0]     wsh;
-    logic [2:0]      bcnt;
+    logic [WBITS-1:0] wsh;
+    logic [3:0]      bcnt;
     logic            uw_we;
     logic [A_AW-1:0] uw_addr;
-    logic [63:0]     uw_data;
+    logic [WBITS-1:0] uw_data;
     logic [$clog2(RX_TIMEOUT+1)-1:0] tcnt;
 
     // weight upload: bytes shifted into a 32-bit word, LSB first
-    localparam int UP_WORDS = 2 * NET_W_WORDS;     // 32-bit SDRAM words
+    localparam int UP_WORDS = PARTS * NET_W_WORDS; // 32-bit SDRAM words
     logic [1:0]  ubcnt;
     logic [20:0] up_next;                          // next word to assemble
     assign up_mode = (tstate == T_WRX) || (tstate == T_WACK);
@@ -442,7 +461,8 @@ module top #(
         if (rcnt == '0) rbyte = result;
     end
 
-    always_ff @(posedge clk) pixel <= img_rom[cnt[$clog2(IN_WORDS)-1:0]];
+    localparam int IMG_AW = IN_WORDS > 1 ? $clog2(IN_WORDS) : 1;
+    always_ff @(posedge clk) pixel <= img_rom[IMG_DEPTH > 1 ? cnt[IMG_AW-1:0] : '0];
 
     assign cfg_data = cfg_rom[cnt[5:0]];
     assign cfg_addr = cnt[5:0];
@@ -568,12 +588,13 @@ module top #(
                     tcnt <= tcnt + 1'b1;
                     if (rx_valid) begin
                         tcnt <= '0;
-                        wsh  <= {rx_data, wsh[63:8]};
-                        bcnt <= bcnt + 3'd1;
-                        if (bcnt == 3'd7) begin
+                        wsh  <= {rx_data, wsh[WBITS-1:8]};
+                        bcnt <= bcnt + 4'd1;
+                        if (bcnt == 4'(WB - 1)) begin
+                            bcnt    <= '0;
                             uw_we   <= 1'b1;
                             uw_addr <= cnt[A_AW-1:0];
-                            uw_data <= {rx_data, wsh[63:8]};
+                            uw_data <= {rx_data, wsh[WBITS-1:8]};
                             cnt     <= cnt + 1'b1;
                             if (cnt == 12'(IN_WORDS - 1)) tstate <= T_START;
                         end
@@ -587,8 +608,8 @@ module top #(
                     tcnt <= tcnt + 1'b1;
                     if (rx_valid) begin
                         tcnt <= '0;
-                        bcnt <= bcnt + 3'd1;
-                        if (bcnt == 3'd0) begin
+                        bcnt <= bcnt + 4'd1;
+                        if (bcnt == 4'd0) begin
                             wsh[7:0] <= rx_data;
                         end else begin
                             tpos   <= {rx_data[3:0], wsh[7:0]};
@@ -670,9 +691,10 @@ module top #(
     logic        fr_weights;       // the frame is the weights
     logic        next_req;         // a press is waiting
 
-    localparam int IMG_BYTES = 8 * IN_WORDS;
-    localparam int W_BYTES   = 8 * NET_W_WORDS;
-    assign {h_nimg, h_inwords, h_wwords} = hdr[95:32];
+    localparam int IMG_BYTES = WB * IN_WORDS;
+    localparam int W_BYTES   = WB * NET_W_WORDS;
+    logic [31:0] h_lanes;
+    assign {h_lanes, h_nimg, h_inwords, h_wwords} = hdr[127:32];
     assign playing = lstate == L_CMD || lstate == L_DATA || pl_valid;
 
     generate if (FLASH) begin : g_flash
@@ -734,9 +756,10 @@ module top #(
                     end
                 end
                 L_CHECK: begin
-                    img_base <= 24'(FLASH_BASE + 16) + 24'(h_wwords * 8);
+                    img_base <= 24'(FLASH_BASE + 16) + 24'(W_BYTES);
                     if (hdr[31:0] == "FNPS" && h_wwords == 32'(NET_W_WORDS)
-                        && h_inwords == 16'(IN_WORDS) && h_nimg != '0) begin
+                        && h_inwords == 16'(IN_WORDS) && h_nimg != '0
+                        && (h_lanes == 32'(WB) || (h_lanes == '0 && WB == 8))) begin
                         flash_ok <= 1'b1;
                         if (SDRAM) begin
                             fr_cmd     <= "W";
@@ -745,7 +768,7 @@ module top #(
                             fr_weights <= 1'b1;
                         end else begin
                             fr_cmd     <= "I";
-                            fr_addr    <= 24'(FLASH_BASE + 16) + 24'(h_wwords * 8);
+                            fr_addr    <= 24'(FLASH_BASE + 16) + 24'(W_BYTES);
                             fr_left    <= 24'(IMG_BYTES);
                             fr_weights <= 1'b0;
                         end

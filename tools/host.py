@@ -37,7 +37,8 @@ Protocol (see fpga/tangnano20k/top.sv):
     'N'                      -> as 'I' (standalone mode only: plays the next
                                        image from the flash, like a press of S1)
 
-n_out is the network's output count, read from meta.hex.
+n_out is the network's output count, read from meta.hex. A word is as many
+bytes as the network has MAC lanes (8 or 16, meta.hex's fifth word).
 
 Standalone mode (bitstreams built with FLASH=1, the default): `flashimg`
 writes the network's weights and its first n test images into flash.bin, in
@@ -66,6 +67,17 @@ def read_hex(path, limit=None):
     return out
 
 
+def word_bytes(mem):
+    """Bytes in a memory word: the MAC lanes the network was compiled for
+    (meta.hex's fifth word; networks compiled before it existed have 8)."""
+    meta = read_hex(mem / "meta.hex")
+    return meta[4] if len(meta) > 4 else 8
+
+
+def pack_words(words, wb):
+    return b"".join(w.to_bytes(wb, "little") for w in words)
+
+
 def tok_frame(pos):
     return b"T" + struct.pack("<H", pos)
 
@@ -75,12 +87,13 @@ def load_vectors(mem, n, tokpos=False):
     tokpos: each frame starts with 'T' and the image's tok_pos (the board
     answers 'K' before the class)."""
     in_words, _, n_out = read_hex(mem / "meta.hex")[:3]
+    wb = word_bytes(mem)
     words = read_hex(mem / "images.hex", n * in_words)
     classes = read_hex(mem / "golden_class.hex", n)
     logits = read_hex(mem / "golden_logits.hex", n * n_out)
     pos = read_hex(mem / "tokpos.hex", n) if (mem / "tokpos.hex").exists() else [0] * n
     frames = [(tok_frame(pos[i]) if tokpos else b"") + b"I"
-              + b"".join(struct.pack("<Q", w) for w in words[i * in_words:(i + 1) * in_words])
+              + pack_words(words[i * in_words:(i + 1) * in_words], wb)
               for i in range(n)]
     signed = [v - (1 << 32) if v >> 31 else v for v in logits]
     return frames, classes, [signed[i * n_out:(i + 1) * n_out] for i in range(n)]
@@ -127,7 +140,7 @@ def cmd_cycles(args):
 
 def cmd_weights(args):
     words = read_hex(args.mem / "weights.hex")
-    data = b"W" + b"".join(struct.pack("<Q", w) for w in words)
+    data = b"W" + pack_words(words, word_bytes(args.mem))
     with open_port(args) as port:
         port.reset_input_buffer()
         start = time.time()
@@ -192,8 +205,9 @@ def flash_image(mem, n):
     images = read_hex(mem / "images.hex", n * in_words)
     if len(images) != n * in_words:
         raise SystemExit(f"{mem}/images.hex holds fewer than {n} images")
-    head = FLASH_MAGIC + struct.pack("<IHHI", len(weights), in_words, n, 0)
-    return head + b"".join(struct.pack("<Q", w) for w in weights + images)
+    wb = word_bytes(mem)
+    head = FLASH_MAGIC + struct.pack("<IHHI", len(weights), in_words, n, wb)
+    return head + pack_words(weights + images, wb)
 
 
 def cmd_flashimg(args):
@@ -256,10 +270,10 @@ def cmd_play(args):
     return 0 if bad == 0 else 1
 
 
-def lm_input(vocab, ch, pos, in_words):
+def lm_input(vocab, ch, pos, in_words, wb):
     """The input words of character ch at position pos: one-hot of the
     character, then of the position (examples/train_char_lm.py)."""
-    x = bytearray(8 * in_words)
+    x = bytearray(wb * in_words)
     x[vocab.index(ch)] = x[len(vocab) + pos] = 127
     return b"I" + bytes(x)
 
@@ -269,6 +283,7 @@ def cmd_generate(args):
     meta = json.loads((args.mem / "vocab.json").read_text())
     vocab, ctx = meta["vocab"], meta["context"]
     in_words, _, n_out = read_hex(args.mem / "meta.hex")[:3]
+    wb = word_bytes(args.mem)
     if n_out != len(vocab) or not args.prompt or set(args.prompt) - set(vocab):
         raise SystemExit("the prompt must be characters of the model's vocabulary")
     text = args.prompt
@@ -284,7 +299,7 @@ def cmd_generate(args):
             if len(fed) == ctx:                # context full: keep its last half
                 fed = []
                 i = len(text) - ctx // 2
-            port.write(tok_frame(len(fed)) + lm_input(vocab, text[i], len(fed), in_words))
+            port.write(tok_frame(len(fed)) + lm_input(vocab, text[i], len(fed), in_words, wb))
             reply = port.read(reply_len)
             if len(reply) != reply_len or reply[:1] != b"K":
                 print(f"\nno reply at character {len(text)} ({len(reply)} bytes)")
