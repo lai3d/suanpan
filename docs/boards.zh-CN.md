@@ -30,12 +30,12 @@
 | Lattice CertusPro-NX 评估板 | LFCPNX | DDR4 / LPDDR4 | — | prjoxide：只有早期研究。不支持 | — | — |
 | AMD Alveo U50 | 带 HBM2 的 Virtex UltraScale+ | 8 GB HBM2 | 约 316 | 只能用 Vivado | PCIe Gen3 x16 | 二手约 3–6 千元† |
 
-按这些带宽估算每秒 token 数（上限）：10 亿参数的 INT4 模型每个 token 约读 0.5 GB，所以 1.6 GB/s 约 3 token/s，5.3 GB/s 约 10，316 GB/s 在算力跟得上时可到几百。1 亿参数的 INT8 模型在 1.6 GB/s 下约 16 token/s。
+按这些带宽估算每秒 token 数（上限）：10 亿参数的 INT4 模型每个 token 约读 0.5 GB，所以 1.6 GB/s 约 3 token/s，3.2 GB/s 约 6，5.3 GB/s 约 10，316 GB/s 在算力跟得上时可到几百。1 亿参数的 INT8 模型在 1.6 GB/s 下约 16 token/s。
 
 ## 结论
 
 - **不用厂商工具**，目前最好是 1.6–3.2 GB/s，而且依赖实验性质的开源 DDR 支持（Kintex-7 板子上的 openXC7 + LiteDRAM）。这是 Tang Nano 20K 的 8–16 倍，但远低于 Mac 自身的内存带宽。
-- **在项目负责人的 Linux 电脑上用厂商工具：选 Tang Mega 138K Pro。** DDR3 5.3 GB/s，PCIe 3.0 x4，和现在的板子同一家厂商，便宜，国内好买。LiteX 已经支持它的 DDR3 和 PCIe（用高云工具链）。要买 Pro 版：更便宜的 Dock 版有没有 DDR3 没有核实。
+- **在项目负责人的 Linux 电脑上用厂商工具：选 Tang Mega 138K Pro。** 用高云的 DDR3 IP 时 DDR3 为 3.2 GB/s（颗粒的 1333 MT/s 对应 5.3 GB/s，但 IP 最高 800 MT/s，见下文），PCIe 3.0 x4，和现在的板子同一家厂商，便宜，国内好买。LiteX 已经支持它的 DDR3 和 PCIe（用高云工具链）。要买 Pro 版：更便宜的 Dock 版有没有 DDR3 没有核实。
 - **以后想要接近显卡的带宽：Alveo U50**（HBM2，在 Linux 上用 Vivado）。
 
 许可证：Sipeed 文档里这块板子的页面（2026-11-09 的版本）写明，高云 EDA 免费的教育版不支持它，需要 V1.9.9 或更新的商业版，并要有许可证。同一页列出了 Sipeed 的浮动许可证服务器。
@@ -47,7 +47,15 @@
 - 一个驱动单个输出的计数器，器件选 `GW5AST-LV138FPG676AC1/I0`、器件版本 C，用 95 秒走完综合、布局布线和比特流生成（`gw_sh` 加 Tcl 脚本）。把许可证指向一个没有服务的地址，同样的运行停在 "License verification failed"，所以构建确实依赖这台服务器。
 - 没有显示器时 `gw_sh` 需要 `QT_QPA_PLATFORM=offscreen`；在 Ubuntu 24.04 上还需要 `LD_PRELOAD=/lib/x86_64-linux-gnu/libfreetype.so.6`，因为工具自带的 libfreetype 对系统的 fontconfig 来说太旧。
 
-没有检查：生成 DDR3 和 PCIe 的 IP（安装包里有 `DDR3`、`DDR3_PHY` 和 `PCIe_SGDMA`），它们可能需要单独的许可证特性。Sipeed 的两个页面对器件版本说法不一：IDE 页面说 2025 年 7 月起的板子用 GW5AST-138C，板子的页面仍写选 B；以芯片上的丝印为准。每次构建都要用到许可证服务器，而它是 Sipeed 运营的服务。
+高云的 DDR3 IP，同一天用同一个许可证做了检查（没有要求别的许可证特性）：
+
+- IP（`ddr3`，"DDR3 Memory Interface"）可以用 Tcl 脚本生成：`create_ipc`、`set_property -dict {CONFIG.Dq_Width {32} ...}`、`generate_target`。32 位数据、两颗 16 位颗粒、存储器时钟 400 MHz、时钟比 1:4 时，约占 2,950 个 LUT、5,750 个寄存器和 16 块块 RAM。
+- **在这颗器件上，它的存储器时钟限制在 100–400 MHz**（533 和 666 被拒绝："Valid value is (100,400)"），即 800 MT/s：**3.2 GB/s，而不是颗粒 1333 MT/s 对应的 5.3 GB/s。** Sipeed 仓库里这块板子的所有 DDR3 示例都跑在 400 MHz。用户一侧是 100 MHz 时钟，每个周期 256 位数据（`rd_data[255:0]`，29 位地址，`cmd_ready` / `cmd_en`）。
+- Sipeed 为这块板子写的 DDR3 测试（`pro_ddr_test`，带板子的引脚约束），改成器件版本 C 并重新生成 IP 后，用 6 分钟走完综合、布局布线和比特流生成：3,619 个 LUT 和 ALU（3%），5,892 个寄存器，没有建立或保持时间违例，100 MHz 的用户时钟达到 124.6 MHz。
+- 没有引脚约束时布局布线失败（PR1085：DQ 引脚无法和它们的 DQS 放在一起）。
+- 没有显示器时 `read_ipc` 会崩溃，读工具自己写出的 `.ipc` 也一样；用 `set_property` 设置选项可行。`create_project` 会把工作目录切换到工程目录。
+
+没有检查：任何需要板子的事（校准、读回写入的数据）；PCIe 的 IP（安装包里有 `PCIe_SGDMA`）；重新生成 PLL，上面的构建用的是 Sipeed 为器件版本 B 生成的文件；`DDR3_PHY` IP 配上我们自己的控制器能否超过 400 MHz。Sipeed 的两个页面对器件版本说法不一：IDE 页面说 2025 年 7 月起的板子用 GW5AST-138C，板子的页面仍写选 B；以芯片上的丝印为准。每次构建都要用到许可证服务器，而它是 Sipeed 运营的服务。
 
 无论用哪块板子，加速器本身都需要：算力随带宽一起扩大（25 GB/s 的 INT4 权重在 200 MHz 下约需每周期 256 次乘加，现在是 8 或 16 次）、DDR 控制器、KV 缓存放进 DRAM、流式加载的层表和更宽的地址字段、INT4 权重，以及 USB 或 PCIe 主机接口。
 
@@ -72,6 +80,7 @@
 - KC705 64 位与 16 位内存测试：https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
 - prjoxide：https://github.com/gatecat/prjoxide
 - 高云 EDA Linux 版的下载地址和校验值：https://aur.archlinux.org/packages/gowin-eda
+- Sipeed 为这块板子提供的示例（DDR3 测试、引脚约束）：https://github.com/sipeed/TangMega-138KPro-example
 - Sipeed 文档：https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html、https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html、https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
 - Tang Mega 138K 价格：https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc、https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
 - ButterStick：https://github.com/gregdavill/ButterStick
