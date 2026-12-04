@@ -17,7 +17,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest charlm dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -95,6 +95,11 @@ lmtest:
 normtest:
 	$(PY) tests/make_residual_net.py --norm --lanes $(LANES)
 
+# 4-bit weights mixed with 8-bit -> build/w4test. RTL regression for the
+# half-word weight pointer and the nibble unpacking.
+w4test:
+	$(PY) tests/make_residual_net.py --w4 --lanes $(LANES)
+
 # Compile the PyTorch residual CIFAR-10 network in examples/ -> build/resnet
 resnet:
 	$(PY) tools/compile.py examples/cifar10_resnet.onnx --out build/resnet$(LSUF) --lanes $(LANES) --data cifar10
@@ -135,6 +140,13 @@ vit-ci:
 charlm:
 	$(PY) tools/compile.py examples/char_lm.onnx --out build/charlm$(LSUF) --lanes $(LANES) \
 	    --calib examples/char_lm_calib.npz --test examples/char_lm_test.npz \
+	    --generate "ROMEO:" --generate "JULIET:"
+
+# The same model trained with 4-bit weights (train_char_lm.py --w4): every
+# hidden layer's weights two to a byte -> build/charlm4
+charlm4:
+	$(PY) tools/compile.py examples/char_lm_w4.onnx --out build/charlm4$(LSUF) --lanes $(LANES) \
+	    --calib examples/char_lm_calib.npz --test examples/char_lm_test.npz --w4 \
 	    --generate "ROMEO:" --generate "JULIET:"
 
 # a diffusion transformer that draws MNIST digits (examples/mnist_dit.onnx, by

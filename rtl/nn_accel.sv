@@ -78,7 +78,7 @@
 //
 // The network is a small table of layer descriptors (the "program") in a
 // memory the host writes through the cfg_* port while the core is idle.
-// Each 256-bit entry is, LSB first (keep in sync with model/nnc.py):
+// Each 320-bit entry is, LSB first (keep in sync with model/nnc.py):
 //     [3:0]     kw         kernel width in pixels
 //     [7:4]     kh         kernel rows
 //     [19:8]    rd_words   words read per window pixel
@@ -121,6 +121,11 @@
 //     [250]     smax       softmax over each output pixel's channels
 //     [254:251] sm_shift   KS (K is skip_mult)
 //     [255]     ln         layernorm over each output pixel's channels
+//     [256]     w4         4-bit weights, two to a byte: the w pointer counts
+//                          half words (the low nibbles of word j, then its
+//                          high nibbles), so w_base is word * 2 and w_cstride
+//                          is in half words; each nibble is sign-extended
+//     [319:257]            reserved, 0
 //
 // Parameter word, one per output channel: [31:0] bias, [47:32] M, [53:48] S.
 //
@@ -181,7 +186,7 @@ module nn_accel #(
     // host: program the layer table (only while idle)
     input  logic                cfg_we,
     input  logic [$clog2(MAX_LAYERS)-1:0] cfg_addr,
-    input  logic [255:0]        cfg_data,
+    input  logic [319:0]        cfg_data,
 
     // host: load input activations into buffer A (only while idle)
     input  logic                in_we,
@@ -220,8 +225,9 @@ module nn_accel #(
     localparam int BUF2_WORDS = (BUFC_DEPTH != 0) ? BUFC_DEPTH : (1 << A_AW);
     localparam int BUF3_WORDS = (BUFD_DEPTH != 0) ? BUFD_DEPTH : (1 << A_AW);
     localparam int NB = 4;                   // activation buffers
-    // the w pointer addresses either the weight memory or a buffer
-    localparam int WP = (W_AW > A_AW) ? W_AW : A_AW;
+    // the w pointer addresses either the weight memory (in half words when
+    // the weights are 4-bit) or a buffer
+    localparam int WP = (W_AW + 1 > A_AW) ? W_AW + 1 : A_AW;
     localparam int B_WORDS = (B_DEPTH != 0) ? B_DEPTH    : (1 << B_AW);
 
     // front end: walks layers, output pixels and kernel windows
@@ -234,9 +240,9 @@ module nn_accel #(
 
     // ---------------------------------------------------------------- config
     logic [LW:0]  layer;
-    logic [255:0] cfg;
+    logic [319:0] cfg;
 
-    sram_sp #(.DW(256), .AW(LW), .DEPTH(L_DEPTH != 0 ? L_DEPTH : MAX_LAYERS)) u_cfg (
+    sram_sp #(.DW(320), .AW(LW), .DEPTH(L_DEPTH != 0 ? L_DEPTH : MAX_LAYERS)) u_cfg (
         .clk, .we(cfg_we), .be(1'b1), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
         .wdata(cfg_data), .rdata(cfg));
 
@@ -255,6 +261,7 @@ module nn_accel #(
     logic        c_smax;                // softmax layer
     logic [3:0]  c_smks;                // softmax: KS
     logic        c_ln;                  // layernorm layer
+    logic        c_w4;                  // 4-bit weights, w_ptr counts half words
     logic        c_causal, c_kv, c_kvt;  // causal softmax, KV cache writes
     logic        c_rms, c_act;          // RMSNorm, activation table
     logic [2:0]  c_asel;                // which activation table
@@ -330,13 +337,22 @@ module nn_accel #(
     logic [WP-1:0]   w_origin;   // w address of the layer's first word
     logic            w_ring;
     logic [WP-1:0]   w_inc, w_knext;
-    logic [WP:0]     w_ksum;
+    logic [WP:0]     w_ksum, w_end;  // w_end: the ring's length in pointer units
+    logic [W_AW-1:0] w_maddr;        // weight memory address
+    logic            w_hd;           // the word read is used by its high nibbles
+    logic [P*8-1:0]  w_n4;           // w_q's nibbles, sign-extended
     assign w_ring   = W_EXT && !c_wsen;
-    assign w_origin = w_ring ? WP'(c_w_off) : WP'(c_w_base);
-    assign w_inc    = (w_ring && w_ptr == WP'(W_WORDS - 1)) ? '0 : w_ptr + 1'b1;
+    assign w_end    = c_w4 ? (WP+1)'(2 * W_WORDS) : (WP+1)'(W_WORDS);
+    assign w_origin = c_w4 ? (w_ring ? WP'({c_w_off, 1'b0}) : WP'({c_w_base, 1'b0}))
+                           : (w_ring ? WP'(c_w_off)         : WP'(c_w_base));
+    assign w_inc    = (w_ring && {1'b0, w_ptr} == w_end - 1'b1) ? '0 : w_ptr + 1'b1;
     assign w_ksum   = {1'b0, w_chan} + (WP+1)'(c_wcs);
-    assign w_knext  = (w_ring && w_ksum >= (WP+1)'(W_WORDS)) ? WP'(w_ksum - (WP+1)'(W_WORDS))
-                                                            : WP'(w_ksum);
+    assign w_knext  = (w_ring && w_ksum >= w_end) ? WP'(w_ksum - w_end) : WP'(w_ksum);
+    assign w_maddr  = c_w4 ? w_ptr[W_AW:1] : w_ptr[W_AW-1:0];
+    for (genvar k = 0; k < P; k++) begin : g_n4
+        assign w_n4[k*8 +: 8] = w_hd ? {{4{w_q[k*8+7]}}, w_q[k*8+4 +: 4]}
+                                     : {{4{w_q[k*8+3]}}, w_q[k*8 +: 4]};
+    end
     assign wl_wait  = (state == S_WWAIT);
     assign wl_layer = layer;
     assign wl_base  = c_w_base;
@@ -344,10 +360,10 @@ module nn_accel #(
     generate if (W_EXT) begin : g_wm
         sram_sdp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS)) u_wmem (
             .clk, .we(w_we), .waddr(w_waddr), .wdata(w_wdata),
-            .raddr(w_ptr[W_AW-1:0]), .rdata(w_q));
+            .raddr(w_maddr), .rdata(w_q));
     end else begin : g_wm
         sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
-            .clk, .we(1'b0), .be(1'b1), .addr(w_ptr[W_AW-1:0]), .wdata('0), .rdata(w_q));
+            .clk, .we(1'b0), .be(1'b1), .addr(w_maddr), .wdata('0), .rdata(w_q));
     end endgenerate
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
@@ -392,7 +408,7 @@ module nn_accel #(
 
     assign a_q  = buf_q[c_src];
     assign sk_q = buf_q[c_skb];
-    assign w_op = c_wsen ? buf_q[c_wsb] : w_q;
+    assign w_op = c_wsen ? buf_q[c_wsb] : c_w4 ? w_n4 : w_q;
 
     // ------------------------------------------------------------- MAC pipe
     //   cycle n   : address issued (state == S_MAC)
@@ -734,6 +750,7 @@ module nn_accel #(
             c_smax      <= 1'b0;
             c_smks      <= '0;
             c_ln        <= 1'b0;
+            c_w4        <= 1'b0;
             c_causal    <= 1'b0;
             c_rms       <= 1'b0;
             c_act       <= 1'b0;
@@ -814,6 +831,7 @@ module nn_accel #(
             sm_wdata    <= '0;
             sm_we       <= 1'b0;
             v0          <= 1'b0;
+            w_hd        <= 1'b0;
             v1          <= 1'b0;
             v2          <= 1'b0;
             v3          <= 1'b0;
@@ -964,6 +982,7 @@ module nn_accel #(
 
             // ------------------------------------------------ MAC pipeline
             v0 <= (state == S_MAC);
+            w_hd <= w_ptr[0];        // with the address: w_q arrives next cycle
             f0 <= (state == S_MAC) && mac_first;
             l0 <= (state == S_MAC) && mac_last;
             e0 <= (state == S_MAC) && mac_last && layer_end;
@@ -1127,6 +1146,7 @@ module nn_accel #(
                     c_smax     <= cfg[250];
                     c_smks     <= cfg[254:251];
                     c_ln       <= cfg[255];
+                    c_w4       <= cfg[256];
                     ln_c       <= cfg[137:128];
                     // words per output pixel: pooling counts words, else bytes
                     if (cfg[172]) c_dw_last <= cfg[139:128] - 12'd1;

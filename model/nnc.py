@@ -47,6 +47,10 @@ A network is described by
                   1 x out_ch pixels of tmax channels, transposed: the token's
                   result is channel tok_pos + p of every pixel. tok_pos is
                   given per inference (0 by default); the caches start as 0.
+    w4            optional, hidden conv / fc layers whose weights are 4-bit
+                  (-8..7, one scale per output channel), stored two to a
+                  byte; the arithmetic is the 8-bit one. Meant for networks
+                  trained with 4-bit weights (quantization-aware).
 
 Hidden conv / fc layers are followed by ReLU unless they are linear; the last
 layer is not.
@@ -127,11 +131,16 @@ class CompileError(Exception):
 
 # ------------------------------------------------------------------ geometry
 def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache=None,
-             act=None):
+             act=None, w4=()):
     """Resolve every layer to kernel, stride, padding and in/out shapes, and
     to the tensors it reads (see the module docstring for `links`, `linear`,
-    `pos`, `causal`, `cache` and `act`)."""
+    `pos`, `causal`, `cache`, `act` and `w4`)."""
     linear, pos, causal, cache = set(linear), set(pos), set(causal), dict(cache or {})
+    w4 = set(w4)
+    for li in w4:
+        if not 0 <= li < len(specs) - 1 or specs[li][0] not in ("conv", "fc"):
+            raise CompileError(f"layer {li}: only a hidden conv / fc layer can have "
+                               "4-bit weights")
     act = dict(act or {})
     for li, f in act.items():
         if not 0 <= li < len(specs) - 1 or specs[li][0] not in ("conv", "fc"):
@@ -246,6 +255,8 @@ def geometry(input_shape, specs, links=None, linear=(), pos=(), causal=(), cache
                               and li not in act)))
         if li in act:
             out[-1]["act"] = act[li]
+        if li in w4:
+            out[-1]["w4"] = True
         if li in cache:
             kc, tmax = cache[li]
             if oh != 1 or ow > tmax or oc % P:
@@ -733,11 +744,12 @@ def quantize(geo, fparams, calib_a):
             continue
         w, b = fp[:2]
         oc = g["oc"]
+        wmax = 7 if g.get("w4") else 127         # 4-bit weights: -8..7
         if last:
-            s_w = np.full(oc, np.abs(w).max() / 127)
+            s_w = np.full(oc, np.abs(w).max() / wmax)
         else:
-            s_w = np.maximum(np.abs(w).max(1), 1e-12) / 127
-        q = dict(w=np.round(w / s_w[:, None]).astype(np.int64),
+            s_w = np.maximum(np.abs(w).max(1), 1e-12) / wmax
+        q = dict(w=np.clip(np.round(w / s_w[:, None]), -wmax - 1, wmax).astype(np.int64),
                  b=np.round(b / (s_w * s_in)).astype(np.int64),
                  M=np.zeros(oc, np.int64), S=np.ones(oc, np.int64), K=0)
         if last:
@@ -834,6 +846,20 @@ def pack_words(a):
     return out
 
 
+def pack_nibbles(words):
+    """P-byte words of int8 values in -8..7 -> half as many words (rounded
+    up), lane k of word j = word 2j's lane k in the low nibble and word
+    2j + 1's in the high nibble."""
+    words = [int(v) for v in words] + [0] * (len(words) % 2)
+    out = []
+    for lo, hi in zip(words[0::2], words[1::2]):
+        v = 0
+        for k in range(P):
+            v |= ((((lo >> 8 * k) & 0xF) | (((hi >> 8 * k) & 0xF) << 4)) << 8 * k)
+        out.append(v)
+    return np.array(out, np.uint64 if P <= 8 else object)
+
+
 def write_hex(path, values, digits):
     with open(path, "w") as f:
         for v in values:
@@ -852,9 +878,9 @@ CFG_FIELDS = [("kw", 4), ("kh", 4), ("rd_words", 12), ("pix_step", 12),
               ("skip_mult", 16), ("lin", 1), ("wsrc_en", 1), ("wsrc_buf", 2),
               ("w_cstride", 12), ("eye", 1), ("dst_base", 12), ("dst_pstride", 12),
               ("skip_base", 12), ("smax", 1), ("sm_shift", 4),
-              ("ln", 1)]
-CFG_BITS = 256
-OPTIONAL_FIELDS = {"causal", "kv", "kvt", "rms", "act", "act_sel"}     # 0 unless given
+              ("ln", 1), ("w4", 1)]
+CFG_BITS = 320
+OPTIONAL_FIELDS = {"causal", "kv", "kvt", "rms", "act", "act_sel", "w4"}  # 0 unless given
 ORG_MASK = (1 << 12) - 1   # org and step_y: addresses, modulo 2^12 (A_AW <= 12)
 
 
@@ -1011,6 +1037,12 @@ def compile_program(geo, qparams):
                           in_w=g["w"], in_h=g["h"], pad=g["p"], stride=g["s"])
         w_words = pack_words(pad_c(w).reshape(g["oc"], -1))
         common.update(w_cstride=len(w_words) // g["oc"])
+        if g.get("w4"):
+            # two weights a byte: word j holds words 2j (low nibbles) and
+            # 2j + 1 (high nibbles) of the 8-bit layout; the hardware's
+            # pointer counts half words, so w_cstride is unchanged
+            w_words = pack_nibbles(w_words)
+            common.update(w4=1)
         if g.get("cache"):
             common.update(kv=int(g["cache"] == "k"), kvt=int(g["cache"] == "vt"))
         if g.get("act"):

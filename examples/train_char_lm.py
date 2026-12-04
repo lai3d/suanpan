@@ -27,6 +27,12 @@ Writes, in examples/:
                          tests/test_compiler.py compares with the import
 
     --steps 0   export the untrained model (to check the import quickly)
+    --w4        train with 4-bit weights (quantization-aware: every linear
+                layer but the head computes with its weights rounded to
+                -8..7 times a scale per output channel, the gradient passing
+                straight through) and write char_lm_w4.onnx and
+                char_lm_w4_ref.npz instead (the calibration and test windows
+                are the same); compile with tools/compile.py --w4
 """
 import argparse
 import math
@@ -46,6 +52,24 @@ T, D, HEADS, DEPTH, MLP = 64, 64, 2, 3, 128
 BATCH = 64
 
 
+def fake_w4(w):
+    """w rounded to the 4-bit grid tools/compile.py --w4 uses: -8..7 times
+    max|w| / 7 per output channel."""
+    s = w.abs().amax(1, keepdim=True).clamp_min(1e-12) / 7
+    return torch.clamp(torch.round(w / s), -8, 7) * s
+
+
+class W4Linear(nn.Linear):
+    """nn.Linear computing with 4-bit weights; the gradient reaches the float
+    weights unchanged (straight-through)."""
+    def forward(self, x):
+        w = self.weight + (fake_w4(self.weight) - self.weight).detach()
+        return nn.functional.linear(x, w, self.bias)
+
+
+LINEAR = nn.Linear      # what the hidden layers are made of (W4Linear with --w4)
+
+
 class RMSNorm(nn.Module):
     def __init__(self):
         super().__init__()
@@ -58,7 +82,7 @@ class RMSNorm(nn.Module):
 class Attention(nn.Module):
     def __init__(self):
         super().__init__()
-        self.q, self.k, self.v, self.proj = (nn.Linear(D, D) for _ in range(4))
+        self.q, self.k, self.v, self.proj = (LINEAR(D, D) for _ in range(4))
         self.dh = D // HEADS
         self.scale = self.dh ** -0.5
         self.register_buffer("mask", torch.full((T, T), float("-inf")).triu(1))
@@ -77,7 +101,7 @@ class Block(nn.Module):
     def __init__(self):
         super().__init__()
         self.n1, self.attn, self.n2 = RMSNorm(), Attention(), RMSNorm()
-        self.up, self.down = nn.Linear(D, MLP), nn.Linear(MLP, D)
+        self.up, self.down = LINEAR(D, MLP), LINEAR(MLP, D)
 
     def forward(self, x):
         x = x + self.attn(self.n1(x))
@@ -88,7 +112,7 @@ class Block(nn.Module):
 class CharLM(nn.Module):
     def __init__(self, vocab):
         super().__init__()
-        self.emb = nn.Linear(vocab + T, D)
+        self.emb = LINEAR(vocab + T, D)
         self.blocks = nn.Sequential(*(Block() for _ in range(DEPTH)))
         self.norm = RMSNorm()
         self.head = nn.Linear(D, vocab)
@@ -110,7 +134,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--w4", action="store_true", help="4-bit weights, see the docstring")
     args = ap.parse_args()
+    global LINEAR
+    if args.w4:
+        LINEAR = W4Linear
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
 
@@ -155,19 +183,29 @@ def main():
                   f"next-char accuracy {acc:.1f}%  ({time.time() - t0:.0f} s)", flush=True)
 
     model.eval()
+    if args.w4:
+        # export the rounded weights as plain linear layers
+        with torch.no_grad():
+            for m in model.modules():
+                if isinstance(m, W4Linear):
+                    m.weight.copy_(fake_w4(m.weight))
+                    m.__class__ = nn.Linear
     out = ROOT / "examples"
-    torch.onnx.export(model, torch.zeros(1, T, V + T), str(out / "char_lm.onnx"),
+    name = "char_lm_w4" if args.w4 else "char_lm"
+    torch.onnx.export(model, torch.zeros(1, T, V + T), str(out / f"{name}.onnx"),
                       input_names=["x"], output_names=["logits"], opset_version=17,
                       dynamo=False)
     xc, _ = windows(train, 128, np.random.default_rng(2))
-    np.savez_compressed(out / "char_lm_calib.npz", x=(one_hot(xc, V) * 255).astype(np.uint8))
     xt, yt = windows(val, 8, np.random.default_rng(3))
-    np.savez_compressed(out / "char_lm_test.npz", x=(one_hot(xt, V) * 255).astype(np.uint8),
-                        y=yt, vocab=np.array(list(vocab)))
+    if not args.w4:
+        np.savez_compressed(out / "char_lm_calib.npz",
+                            x=(one_hot(xc, V) * 255).astype(np.uint8))
+        np.savez_compressed(out / "char_lm_test.npz", x=(one_hot(xt, V) * 255).astype(np.uint8),
+                            y=yt, vocab=np.array(list(vocab)))
     with torch.no_grad():
         ref = model(torch.tensor(one_hot(xt, V))).numpy()
-    np.savez_compressed(out / "char_lm_ref.npz", logits=ref)
-    print(f"wrote {out / 'char_lm.onnx'} and the .npz files")
+    np.savez_compressed(out / f"{name}_ref.npz", logits=ref)
+    print(f"wrote {out / name}.onnx and the .npz files")
 
 
 if __name__ == "__main__":

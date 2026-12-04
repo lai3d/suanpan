@@ -38,7 +38,7 @@ module tb_nn_accel;
 
     logic               cfg_we = 0;
     logic [5:0]         cfg_addr = 0;
-    logic [255:0]       cfg_data = 0;
+    logic [319:0]       cfg_data = 0;
     logic               in_we = 0;
     logic [A_AW-1:0]    in_addr = 0;
     logic [P*8-1:0]     in_data = 0;
@@ -116,7 +116,7 @@ module tb_nn_accel;
     end
 `endif
 
-    logic [255:0] cfg_rom  [0:MAX_LAYERS-1];
+    logic [319:0] cfg_rom  [0:MAX_LAYERS-1];
     logic [31:0]  meta     [0:4];            // in_words, n_layers, n_out, constants, lanes
     logic [P*8-1:0] images [0:MAX_N*MAX_IN-1];
     logic [7:0]   labels   [0:MAX_N-1];

@@ -193,7 +193,7 @@ module top #(
     // ------------------------------------------------------------ ROMs
     // With the weights in SDRAM there is no demo, so no demo image either.
     localparam int IMG_DEPTH = SDRAM ? 1 : IN_WORDS;
-    logic [255:0] cfg_rom  [0:N_LAYERS-1];
+    logic [319:0] cfg_rom  [0:N_LAYERS-1];
     logic [WBITS-1:0] img_rom [0:IMG_DEPTH-1];
     logic [39:0]  wseg_rom [0:N_LAYERS-1]; // {first word, word count} per layer
     initial begin
@@ -206,7 +206,7 @@ module top #(
     logic         cfg_we, in_we, start, busy, done, logit_valid;
     logic [11:0]  tpos;            // tok_pos, set with 'T'
     logic [5:0]   cfg_addr;
-    logic [255:0] cfg_data;
+    logic [319:0] cfg_data;
     logic [A_AW-1:0] in_addr;
     logic [WBITS-1:0] in_data;
     logic [11:0]  class_idx, logit_idx;

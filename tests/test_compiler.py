@@ -595,10 +595,15 @@ def hardware_run(cfg, weights, params, image, n_layers, consts=None, tpos=0, buf
                 bufs[k][base:base + len(words)] = [lanes(w) for w in words]
     bufs[0][:len(image)] = [lanes(w) for w in image]
     wmem = np.array([lanes(w) for w in weights])
+    # 4-bit weights: half word 2j + h is word j's low (h = 0) or high nibbles
+    u = wmem & 0xFF
+    wmem4 = (np.stack([u & 15, u >> 4], 1).reshape(-1, nnc.P) ^ 8) - 8
     for c in cfg[:n_layers]:
         f = {name: nnc.cfg_field(c, name) for name, _ in nnc.CFG_FIELDS}
         src, dst = bufs[f["src_buf"]], bufs[f["dst_buf"]]
-        wop = bufs[f["wsrc_buf"]] if f["wsrc_en"] else wmem
+        wop = bufs[f["wsrc_buf"]] if f["wsrc_en"] else wmem4 if f["w4"] else wmem
+        if f["w4"]:
+            f["w_base"] *= 2
         out_bytes, dp_pix, words_out = [], f["dst_base"], []
         org = f["org"] - (1 << 14) if f["org"] >= 1 << 13 else f["org"]
         if f["smax"]:
@@ -1098,11 +1103,14 @@ def test_lm_import():
     assert list(pred[1:]) == list(ids[2:])
     expect_error("not in it", lambda: cc.generate(geo, q, vocab, "xy", LM_T, LM_V + LM_T))
 
-    # the Tiny Shakespeare example against PyTorch's own logits
-    ex = ROOT / "examples" / "char_lm.onnx"
-    if ex.exists():
+    # the Tiny Shakespeare examples against PyTorch's own logits; the one
+    # trained with 4-bit weights has every hidden layer's on the 4-bit grid
+    for name in ("char_lm", "char_lm_w4"):
+        ex = ROOT / "examples" / f"{name}.onnx"
+        if not ex.exists():
+            continue
         t = np.load(ROOT / "examples" / "char_lm_test.npz")
-        ref = np.load(ROOT / "examples" / "char_lm_ref.npz")["logits"]
+        ref = np.load(ROOT / "examples" / f"{name}_ref.npz")["logits"]
         imp = onnx_io.from_onnx(ex, full=True)
         geo = nnc.geometry(imp["input_shape"], *(imp[k] for k in ("specs", "links", "linear",
                                                                   "pos")),
@@ -1110,6 +1118,12 @@ def test_lm_import():
         x = (t["x"] >> 1)[:, None] / 127.0
         got = nnc.float_forward(geo, imp["fparams"], x).reshape(ref.shape)
         assert np.allclose(got, ref, atol=1e-3 * np.abs(ref).max()), np.abs(got - ref).max()
+        if name.endswith("w4"):
+            for s, fp in zip(imp["specs"][:-1], imp["fparams"]):
+                if s[0] == "conv":
+                    w = fp[0].reshape(len(fp[0]), -1)
+                    u = w / (np.abs(w).max(1, keepdims=True) / 7)
+                    assert np.abs(u - np.round(u)).max() < 1e-3
 
 
 def test_diffusion():
@@ -1199,6 +1213,67 @@ def norm_act_build():
     shape, specs, fparams, links, linear, act = norm_act_net()
     geo = nnc.geometry(shape, specs, links, linear, act=act)
     return geo, nnc.quantize(geo, fparams, norm_act_images(300, 9)), fparams
+
+
+def w4_net(seed=11):
+    """4-bit weights mixed with 8-bit: a padded 3x3 convolution over a
+    one-word pixel (kernels of 9 half words, so every other output channel
+    starts in the middle of a word, and the walk restarts at its origin for
+    every pixel), an 8-bit strided convolution, a 4-bit 1x1 one, a 4-bit fc layer over 27 words (odd again), and an 8-bit
+    classifier."""
+    r = np.random.default_rng(seed)
+    k = nnc.P // 8
+    specs = [("conv", 3, 1, 16 * k, 1), ("conv", 3, 2, 24 * k, 1),
+             ("conv", 1, 1, 24 * k, 0), ("fc", 40), ("fc", 10)]
+    fparams = [(r.normal(0, 0.3, (16 * k, 9 * 4 * k)), r.normal(0, 0.1, 16 * k)),
+               (r.normal(0, 0.1, (24 * k, 9 * 16 * k)), r.normal(0, 0.1, 24 * k)),
+               (r.normal(0, 0.2, (24 * k, 24 * k)), r.normal(0, 0.1, 24 * k)),
+               (r.normal(0, 0.05, (40, 3 * 3 * 24 * k)), r.normal(0, 0.1, 40)),
+               (r.normal(0, 0.2, (10, 40)), r.normal(0, 0.1, 10))]
+    return (6, 6, 4 * k), specs, fparams, None, [0, 2, 3]
+
+
+def w4_images(n, seed=12):
+    return np.random.default_rng(seed).integers(0, 128, (n,) + w4_net()[0])
+
+
+def w4_build():
+    shape, specs, fparams, links, w4 = w4_net()
+    geo = nnc.geometry(shape, specs, links, w4=w4)
+    return geo, nnc.quantize(geo, fparams, w4_images(300, 13))
+
+
+def test_w4():
+    """4-bit layers: weights in -8..7 on a per-channel grid, two to a byte,
+    and the layer table executed from the packed images gives the golden
+    model's logits."""
+    geo, q = w4_build()
+    assert [bool(g.get("w4")) for g in geo] == [True, False, True, True, False]
+    for g, qq in zip(geo, q):
+        lim = 8 if g.get("w4") else 128
+        assert qq["w"].min() >= -lim and qq["w"].max() < lim
+        if g is not geo[-1]:                     # the last layer has one scale
+            assert (np.abs(qq["w"]).max(1) == lim - 1).all()
+    # an 8-bit build of the same network for the weight layout
+    shape, specs, fparams, links, _ = w4_net()
+    geo8 = nnc.geometry(shape, specs, links)
+    w8, _, _ = nnc.compile_program(geo8, q)
+    weights, params, cfg = nnc.compile_program(geo, q)
+    n8 = [len(pad_words) for pad_words in np.split(
+        w8, np.cumsum([nnc.cfg_field(c, "w_cstride") * g["oc"] for c, g in zip(cfg, geo)])[:-1])]
+    n4 = [(n + 1) // 2 if g.get("w4") else n for n, g in zip(n8, geo)]
+    assert len(weights) == sum(n4)
+    assert [nnc.cfg_field(c, "w_base") for c in cfg] == list(np.cumsum([0] + n4[:-1]))
+    assert nnc.cfg_field(cfg[0], "w_cstride") == 9 and nnc.cfg_field(cfg[3], "w_cstride") % 2
+    x = w4_images(20)
+    gl, _ = nnc.golden(geo, q, x)
+    for i in range(len(x)):
+        image = nnc.pack_words(nnc.pad_c(x[i]).reshape(-1, nnc.P))
+        assert hardware_run(cfg, weights, params, image, len(cfg)) == list(gl[i])
+    # golden of the 4-bit network equals the 8-bit layout's: same arithmetic
+    gl8, _ = nnc.golden(geo8, q, x)
+    assert (gl8 == gl).all()
+    expect_error("4-bit", lambda: nnc.geometry(shape, specs, links, w4=[4]))
 
 
 def test_rmsnorm_and_activation_tables():

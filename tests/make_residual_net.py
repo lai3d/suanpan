@@ -10,6 +10,7 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --vit    # writes build/vittest/
     python tests/make_residual_net.py --lm     # writes build/lmtest/, build/lmptest/
     python tests/make_residual_net.py --norm   # writes build/normtest/
+    python tests/make_residual_net.py --w4     # writes build/w4test/
 
 --lanes 16 (with any of them) compiles for 16 MAC lanes, into build/<name>-p16/.
 
@@ -25,7 +26,8 @@ decodes sequences of 16 tokens one token per inference, tok_pos 0..15 and
 again, build/lmptest prefills sequences of 24 tokens 6 at a time, at tok_pos
 0, 6, 12 and 18 (chunks that cross a word of the V^T cache).
 The caches persist from one inference to the next. --norm builds RMSNorm
-and activation tables (SiLU, GELU, sigmoid, tanh; norm_act_net).
+and activation tables (SiLU, GELU, sigmoid, tanh; norm_act_net). --w4 builds
+4-bit weights mixed with 8-bit (w4_net).
 
 It is not trained: the point is that the RTL matches the golden model on a
 network where a tensor must be kept while two layers run and then added in.
@@ -131,10 +133,21 @@ def norm():
     print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
 
 
+def w4():
+    sys.path.insert(0, str(ROOT / "model"))
+    import nnc
+    out = out_dir("w4test")
+    geo, q = tc.w4_build()
+    info = nnc.export(out, geo, q, tc.w4_images(200))
+    print(f"wrote {out}: {info['mac_cycles']} cycles per inference (estimate)")
+
+
 def main():
     sys.path.insert(0, str(ROOT / "model"))
     import nnc
     nnc.P = lanes()
+    if "--w4" in sys.argv[1:]:
+        return w4()
     if "--norm" in sys.argv[1:]:
         return norm()
     if "--lm" in sys.argv[1:]:
