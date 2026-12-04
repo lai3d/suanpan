@@ -30,7 +30,8 @@ module tb_nn_accel;
     localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
     localparam int MAX_IN     = 1 << A_AW;   // input words per image
-    localparam int MAX_OUT    = 128;
+    localparam int MAX_OUT    = 4096;        // outputs per image
+    localparam int MAX_LOGITS = MAX_N * 128; // golden logits, all images
 
     logic clk = 0, rst_n = 0;
     always #5 clk = ~clk;              // 100 MHz
@@ -45,7 +46,7 @@ module tb_nn_accel;
     logic [11:0]        tok_pos = 0;
     logic [6:0]         num_layers = 0;
     logic               busy, done, logit_valid;
-    logic [7:0]         class_idx, logit_idx;
+    logic [11:0]        class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
     // per-layer weight loading (WEXT only)
@@ -120,8 +121,8 @@ module tb_nn_accel;
     logic [P*8-1:0] images [0:MAX_N*MAX_IN-1];
     logic [7:0]   labels   [0:MAX_N-1];
     logic [11:0]  tokpos   [0:MAX_N-1];
-    logic [7:0]   g_class  [0:MAX_N-1];
-    logic [31:0]  g_logits [0:MAX_N*MAX_OUT-1];
+    logic [11:0]  g_class  [0:MAX_N-1];
+    logic [31:0]  g_logits [0:MAX_LOGITS-1];
 
     string mem;
     int n, img, in_words, n_layers, n_out, errors, correct, logits_seen;
@@ -168,6 +169,12 @@ module tb_nn_accel;
         in_words = int'(meta[0]);
         n_layers = int'(meta[1]);
         n_out    = int'(meta[2]);
+        if (n_out > MAX_OUT || n * n_out > MAX_LOGITS) begin
+            $display("%0d images of %0d outputs: the testbench holds %0d outputs an image, %0d in all",
+                     n, n_out, MAX_OUT, MAX_LOGITS);
+            $display("RESULT: FAIL");
+            $finish;
+        end
         if (meta[4] !== 32'(P)) begin
             $display("%0s was compiled for %0d lanes, the testbench has %0d (LANES=)",
                      mem, meta[4], P);

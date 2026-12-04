@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "model"))
 
 import datasets     # noqa: E402
+import diffusion    # noqa: E402
 import nnc          # noqa: E402
 import onnx_io      # noqa: E402
 
@@ -186,6 +187,39 @@ def compile_decoder(args, imp):
     print(f"wrote {len(tokens)} test tokens ({len(test)} sequences{gen}) -> {args.out}")
 
 
+def diffusion_vectors(args, geo, qparams, geo0, fparams, test, rewritten):
+    """A diffusion model (model/diffusion.py): draw the digits 0..N-1 (mod
+    10) with the golden model as the denoiser and append the input of every
+    step to the test vectors, so the RTL is shown to take the same path.
+    Writes diffusion.json (for tools/host.py diffuse) and drawn.png (INT8 on
+    the top row, the float model below)."""
+    if rewritten or test.shape[1:] != (1, diffusion.TOK, diffusion.CH):
+        raise nnc.CompileError("--diffusion needs a model of the form of "
+                               "examples/train_mnist_dit.py, its input not rewritten")
+    s = qparams[-1]["out_scale"]
+    digits = np.arange(args.diffusion) % 10
+
+    def golden_v(inp):
+        return nnc.golden(geo, qparams, inp[:, None])[0] * s
+
+    def float_v(inp):
+        return nnc.float_forward(geo0, fparams, inp[:, None] / 127.0)
+
+    x, steps = diffusion.sample(golden_v, digits, seed=args.seed)
+    xf, _ = diffusion.sample(float_v, digits, seed=args.seed)
+    vec = np.concatenate([st[:, None] for st in steps])          # step by step
+    args.out.mkdir(parents=True, exist_ok=True)
+    diffusion.write_png(args.out / "drawn.png", diffusion.grid(
+        diffusion.to_pixels(np.concatenate([x, xf])), len(digits)), 3)
+    (args.out / "diffusion.json").write_text(json.dumps(dict(
+        out_scale=s, digits=digits.tolist(), seed=args.seed, steps=diffusion.STEPS,
+        first=len(test))))
+    art = "\n".join("  ".join(r) for r in zip(*(diffusion.ascii_art(im).split("\n")
+                                                for im in x[:5])))
+    return (np.concatenate([test, vec]), None,
+            dict(n=len(digits), diff=float(np.abs(x - xf).mean()), art=art))
+
+
 def compile_onnx(args):
     imp = onnx_io.from_onnx(args.model, full=True)
     if imp["cache"]:
@@ -228,6 +262,10 @@ def compile_onnx(args):
         notes.append(f"first convolution reads overlap-packed input, "
                      f"{geo[0]['ovl']} pixels per word")
     qparams = nnc.quantize(geo, fparams, calib)
+    drawn = None
+    if args.diffusion:
+        test, labels, drawn = diffusion_vectors(args, geo, qparams, geo0, fparams, test,
+                                                input_shape != raw_shape or notes)
     info = nnc.export(args.out, geo, qparams, test, labels)
 
     print(f"model          : {args.model}")
@@ -236,15 +274,21 @@ def compile_onnx(args):
         print(describe(g))
     for note in notes:
         print(f"rewrite        : {note}")
-    agree = (float_pred == info["pred"]).mean() * 100
+    agree = (float_pred == info["pred"][:len(float_pred)]).mean() * 100
     if labels is not None:
         print(f"float accuracy : {(float_pred == labels).mean() * 100:.2f}%")
         print(f"INT8  accuracy : {(info['pred'] == labels).mean() * 100:.2f}%")
-    print(f"INT8 vs float  : same class on {agree:.2f}% of {len(test)} test images")
+    if drawn is None:                          # (a diffusion model has no classes)
+        print(f"INT8 vs float  : same class on {agree:.2f}% of {len(float_pred)} test images")
     print(f"weight words   : {info['weight_words']}  ({info['weight_words'] * 8} bytes)")
     print(f"parameter words: {info['param_words']}")
     print(f"largest map    : {info['act_words']} words")
     print(f"MAC cycles     : {info['mac_cycles']} per inference")
+    if drawn is not None:
+        print(f"diffusion      : {drawn['n']} digits drawn in {diffusion.STEPS} DDIM steps each, "
+              f"INT8 vs float {drawn['diff']:.3f} mean absolute pixel difference "
+              f"(of 2); {args.out / 'drawn.png'}")
+        print(drawn["art"])
     print(f"wrote {len(test)} test vectors -> {args.out}")
 
 
@@ -259,6 +303,10 @@ def main():
                     help="keep one word per input pixel in the first convolution")
     ap.add_argument("--generate", action="append", metavar="PROMPT",
                     help="decoder: also continue PROMPT greedily (repeatable)")
+    ap.add_argument("--diffusion", type=int, metavar="N",
+                    help="diffusion model: also draw the digits 0..N-1 with the golden "
+                         "model and append every denoising step's input")
+    ap.add_argument("--seed", type=int, default=0, help="--diffusion: the noise to start from")
     ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
                     help="MAC lanes, bytes per memory word (the hardware's P)")
     ap.add_argument("--n-calib", type=int, default=10000)

@@ -1112,6 +1112,42 @@ def test_lm_import():
         assert np.allclose(got, ref, atol=1e-3 * np.abs(ref).max()), np.abs(got - ref).max()
 
 
+def test_diffusion():
+    """The sampler of the MNIST diffusion transformer (model/diffusion.py):
+    patches round-trip, the model's input is in 127ths with the noisy image,
+    time features and the digit in place, a perfect v takes DDIM to the clean
+    image in one step and keeps the path on the forward process, and the
+    committed example imports as PyTorch computes it."""
+    import diffusion as df
+    x = rng.uniform(-1, 1, (3, 32, 32))
+    assert np.array_equal(df.unpatch(df.patches(x)), x)
+    assert np.array_equal(df.patches(x)[1, 9], x[1, 4:8, 4:8].reshape(-1))
+    inp = df.model_input(x, np.array([0, 500, 999]), [3, 0, 9])
+    assert inp.shape == (3, df.TOK, df.CH) and inp.min() >= 0 and inp.max() <= 127
+    assert np.array_equal(inp[:, :, df.PIX + df.TFEAT:].argmax(2), np.array([[3], [0], [9]]) * np.ones((1, 64)))
+    assert np.abs(inp[:, :, :df.PIX] / 127 * 2 * df.RANGE - df.RANGE - df.patches(x)).max() <= df.RANGE / 127
+    ab = df.alpha_bar()
+    eps = rng.standard_normal(x.shape)
+    for t, t_prev in [(999, -1), (500, -1), (20, -1), (999, 946), (300, 247)]:
+        xt = np.sqrt(ab[t]) * x + np.sqrt(1 - ab[t]) * eps
+        got = df.ddim_step(xt, df.target(x, eps, np.full(3, t)), t, t_prev)
+        want = x if t_prev < 0 else np.sqrt(ab[t_prev]) * x + np.sqrt(1 - ab[t_prev]) * eps
+        assert np.allclose(got, want), (t, t_prev)
+    ts = df.schedule()
+    assert ts[0] == df.T - 1 and ts[-1] == 0 and len(ts) == df.STEPS and (np.diff(ts) < 0).all()
+
+    ex = ROOT / "examples" / "mnist_dit.onnx"
+    if ex.exists():
+        t = np.load(ROOT / "examples" / "mnist_dit_test.npz")
+        ref = np.load(ROOT / "examples" / "mnist_dit_ref.npz")["v"]
+        imp = onnx_io.from_onnx(ex, full=True)
+        assert not imp["causal"] and imp["input_shape"] == (1, df.TOK, df.CH)
+        geo = nnc.geometry(imp["input_shape"], *(imp[k] for k in ("specs", "links", "linear", "pos")),
+                           act=imp["act"])
+        got = nnc.float_forward(geo, imp["fparams"], (t["x"] >> 1)[:, None] / 127.0).reshape(ref.shape)
+        assert np.allclose(got, ref, atol=1e-3 * np.abs(ref).max()), np.abs(got - ref).max()
+
+
 def test_lm_import_errors():
     p = lm_params()
     imp = lambda **kw: lambda: onnx_io.from_onnx(lm_onnx(p, **kw), full=True)

@@ -124,6 +124,22 @@ make charlm      # 编译它，并附上 "ROMEO:" 和 "JULIET:" 的贪心续写
 make sim-full MEM=build/charlm N_FULL=640
 ```
 
+`examples/mnist_dit.onnx` 是一个画 MNIST 数字的小型 diffusion transformer（`examples/train_mnist_dit.py`），从噪声画出 32×32（四周各补 2）的图。图被切成 4×4 的小块，共 64 个 token。每个 token 的输入是带噪图像里它的 16 个像素、时间步的 16 个正弦特征，以及要画的数字的 one-hot，所以条件信息通过嵌入层（一次矩阵乘法）到达每个 token。DiT 的 adaLN 要按时间步的一个学到的函数去缩放激活值，需要两个激活值逐元素相乘，硬件没有这种运算。三个 pre-norm 块，每块是两头注意力（非因果）和宽 128 的 SiLU MLP，LayerNorm，D = 64：108,432 个参数，在笔记本的 GPU 上训练 100,000 步用 19 分钟。最后一层为每个像素预测 v = √ᾱ·ε − √(1−ᾱ)·x₀，共 1,024 个原始输出。第一版预测的是噪声 ε；在噪声最大的那一步，要除以 √ᾱ = 0.006 才能还原图像，模型的小误差就变成了满图的斑点。采样器（20 步的 DDIM，`model/diffusion.py`）在主机上运行，包在加速器外面，加速器每一步运行一次模型。`compile.py --diffusion N` 用 golden 模型画出数字 0 到 N−1，并把每一步的输入追加到测试向量里，以此证明 RTL 走的是同一条路径。
+
+| 来自 PyTorch 的 diffusion transformer | |
+|---|---|
+| 层 | 48：嵌入 + 位置编码；3 × （LayerNorm，Q，K，V，Vᵀ，2 × （Q·Kᵀ，softmax，·V），投影 + 残差，LayerNorm，带 SiLU 的 fc 128，fc 64 + 残差）；LayerNorm，每个 token 一个 fc 16 |
+| 画出的数字被认成要求的数字，浮点 / INT8 | 100 个中 95% / 96%（每个数字 10 个，由一个在 MNIST 测试集上准确率 97.14% 的小 CNN 来认） |
+| 同样 100 个数字，INT8 与浮点相比 | 平均每像素绝对差 0.035（取值范围宽 2） |
+| RTL 与 golden 模型，208 次推理 | 212,992 个输出中 0 个不一致（8 个随机时间步的输入，然后是数字 0 到 9 各 20 步） |
+| 权重 | 100.0 KB |
+| 每个去噪步的时钟周期 | 1,300,683 |
+
+```bash
+make dit         # 编译它，并用 golden 模型把每个数字画一遍
+make sim-full MEM=build/dit N_FULL=208
+```
+
 编译器做的事：
 
 - **导入** Conv、BatchNormalization（折叠进卷积）、Relu、MaxPool、Flatten、Gemm（或 MatMul 加 Add），以及作为残差连接的 Add（并入它前面的那层卷积）；对 transformer，还导入 token（`x.flatten(2).transpose(1, 2)`）、加在 token 上的位置编码、作用于 token 的 `nn.Linear`、LayerNormalization、从 Q、K、V 中切出的各个头、Q·Kᵀ 及其缩放、Softmax、A·V，以及用 Concat 拼接的多个头；对解码器，还导入展开写出的 RMSNorm（x / sqrt(mean(x²) + ε) · g）、写成 x · sigmoid(x) 的 SiLU、sigmoid、tanh，以及加在注意力分数上的因果掩码，它会把 K 和 V 的投影变成 KV 缓存（确切形式见 `model/onnx_io.py`）。
@@ -167,6 +183,7 @@ make sim-full MEM=build/charlm N_FULL=640
 | MNIST CNN | 8,651 | 10,995 | 0.79× |
 | LeNet-5 | 79,807 | 107,429 | 0.74× |
 | vision transformer | 1,113,600 | 编译不了（头宽 24 个通道） | |
+| diffusion transformer，每个去噪步 | 1,300,683 | 742,091 | 1.75× |
 
 各条通道分担的是一个窗口的输入通道，输出仍然一个一个地算。所以 16 条通道只会让窗口有好几个字长的层减半，别的层不受益。MNIST CNN 和 LeNet-5 反而变慢：它们的第一层只有 4 个和 1 个输入通道（重叠打包已经把字填满了），而 8 个和 6 个输出通道要补齐到 16，占它们大部分周期的这一层输出个数因此翻倍。语言模型的加速不到 2 倍，因为对 64 个 token 缓存的注意力和各个 norm 是每周期处理一个字节。注意力头、softmax 和 LayerNorm 的行必须是 16 个通道的倍数（回归网络在 16 条通道时按 P/8 放大，这样测到的字边界和原来一样）；训练好的 vision transformer 头宽 24，不能按 16 条通道编译。
 
@@ -226,6 +243,7 @@ make sim-full MEM=build/charlm N_FULL=640
 
 - **17**：RMSNorm 只是一位（`rms`），让 LayerNorm 单元的行和保持为 0。激活函数表是一块新的 8 × 256 字节存储器，不算在逻辑里：截断结果用组合逻辑算出，在它被寄存的同一个周期去查表，所以查到的字节和截断后的字节同时就绪，任何网络都不多花一个周期。`org` 和 `step_y` 缩到 12 位，和其他地址字段一样（它们原本比任何地址都宽），给这三个字段腾出位置。逻辑面积增加 0.1%。
 - **18**：宽度 `P` 成为构建选项（16 条通道，见上文）。8 条通道时只有 softmax 求行最大值的写法变了（先两两取最大），逻辑相同。
+- **19**：输出最多 4,096 个，原来是 256 个：输出下标和 argmax 从 8 位加宽到 12 位，供 diffusion transformer 的 1,024 个原始输出使用（见下文）。
 
 第 5 步是拿面积换速度：逻辑多了 31%，时钟周期短了 13%，CNN 的周期数少了 43%。
 
@@ -325,6 +343,26 @@ What well, the shall be so many to the company.
 
 最初顶层在加速器等待时把每一层拷进权重存储器，一个字符的时间是两者之和，49,579 个周期。现在权重存储器是一个有独立写端口的环形缓冲（块 RAM 的半双端口模式），顶层把各层一层接一层地取进来，在网络里循环，只要缓冲还有空间、又不覆盖正在运行的那一层，就一直往前取；某一层的最后一个字一到，这一层就可以开始。加速器从顶层随该层一起交给它的环内偏移开始寻址，到缓冲末尾就绕回，缓冲大小不必是 2 的幂。缓冲大小是最大的一层（1,088 个字）向上取整到整块块 RAM，即 2,048 个字，所以不多占块 RAM。字符之间板子等主机的时候也在继续取，所以一个字符开始时前几层已经在片上了。现在一个字符要 26,502 个周期，减少到 1/1.87；其中加速器仍有 6,042 个周期在等权重。限制它的是缓冲的大小：仿真中 1,088 个字的缓冲要 35,800 个周期，3,072 个字的要 24,400 个，但后者比现有的块 RAM 多需要 4 块。如果字符之间没有停顿、一个接一个地送，一个字符不可能低于把全部权重加载一遍的时间，约 29,100 个周期：每个权重字节只做一次乘法，SDRAM 每周期只够喂 4 次乘加，而阵列每周期能做 8 次。6.0 ms 的往返时间来自 USB 桥的延迟，和 MNIST CNN 一样，不是板子本身。
 
+**图像生成。** diffusion transformer 也这样运行（`make fpga NET=build/dit SDRAM=1`）。`tools/host.py diffuse --digits 0123456789` 在主机上运行 DDIM 采样器，每一步把模型的输入发给板子，板子返回全部 1,024 个输出。如果数字和随机种子与编译器画的相同，它还会把每个输出与 golden 模型比对。顶层存放回复的缓冲以前是组合读出的，Yosys 用 LUT RAM 来实现它；1,024 个 32 位输出放不下了。现在它晚一个周期读出，放在块 RAM 里。输出下标从 8 位加宽到 12 位（4,096 个输出）。
+
+| diffusion transformer，权重在 SDRAM | 8 条通道 | 16 条通道 |
+|---|---|---|
+| 块 RAM（共 46） | 36 | 40 |
+| LUT4（共 20,736） | 10,521 | 12,597 |
+| 时序（要求 54 MHz） | 72 MHz | 65 MHz |
+| 布线后网表的门级仿真 | 未仿真（RTL 上 `make fpga-sim` 通过，权重在 SDRAM） | 未仿真 |
+| 板上：推理次数，与 golden 模型不一致的个数 | 200（数字 0 到 9 各 20 步），0 | 200，0 |
+| 每个去噪步的加速器周期数，从板上读出 | 1,307,590（6,476 个在等权重，占 0.5%） | 742,618（96 个在等） |
+| 54 MHz 下每步时间 | 24.2 ms | 13.8 ms |
+| 54 MHz 下每个数字（20 步）的时间 | 0.48 s | 0.28 s |
+| 经 3 Mbaud 串口每步的往返时间 | 85 ms | 74 ms |
+
+板子画出的数字，16 条通道（`host.py diffuse`，种子 0）：
+
+![Tang Nano 20K 上的 diffusion transformer 画出的数字 0 到 9](docs/dit_board.png)
+
+这和语言模型正好是两种相反的情形。权重大小差不多（100 KB 对 109 KB），也同样从 SDRAM 读来，但每个权重每一步用在 64 个 token 上，而不是 1 个，所以加速器计算 130 万个周期的同时，后面的层就流进来了，等权重的时间只占 0.5%，而语言模型是 23%。通道数加倍时，每步时间几乎减半，而语言模型几乎没变。85 ms 的往返时间里，24 ms 是计算，24 ms 是在 3 Mbaud 下传输 7 KB 的输入和输出，其余是主机和 USB 桥。
+
 SDRAM 的读数据在 54 MHz 下于 READ 命令之后 2.5 个周期（下降沿）采样，在 27 MHz 下于 2 个周期之后采样。板上时钟和数据路径会多出几纳秒，在 54 MHz 下这正好是额外的半个周期：在板上把每个半周期采样点都扫一遍，54 MHz 下只有 2.5 个周期能读对（2.0 个周期什么都读不到，3.0 个周期有四分之一的字读错），27 MHz 下 2.0 和 2.5 个周期都可以。
 
 `tb_nn_accel` 不需要 FPGA 就能检查同一套机制：`make sim WEXT=1` 以 `W_EXT` 构建加速器，由测试平台扮演加载器，按 `wseg.hex` 逐层加载；编译器现在会把这个文件和权重写在一起。`make sdram-test` 构建一个单独的比特流，把整片 SDRAM 写一遍再读回来核对（8 MB 用 0.08 秒）；它在板上通过了。
@@ -354,7 +392,7 @@ SDRAM 的读数据在 54 MHz 下于 READ 命令之后 2.5 个周期（下降沿�
 - 板级顶层通过了 RTL 仿真（`make fpga-sim`）。测试平台扮演主机：发连通性测试，通过串口发送图像并核对分类结果和每一个 logit，还验证了中途停顿的命令会被丢弃。
 - 布局布线后的网表通过了门级仿真（`make fpga-gatesim`），用的是本仓库为高云块 RAM 和乘法器写的行为模型。这些模型遵循 Yosys 自身的映射约定，不是厂商模型。
 - 三个网络布局布线后的网表还都以真实波特率通过串口接收了一张图像，返回的 logit 与 golden 模型一致，报告的周期数与 RTL 相同。
-- **它已经在实体 Tang Nano 20K 上运行过**，用 `make fpga-load` 加载到 SRAM。`tools/host.py run` 通过串口把表中每个网络的整个测试集发给板子，每个分类结果和每个 logit 都与 golden 模型一致。小型随机残差网络 `build/restest` 的全部 200 组测试输入也一样，这在硬件上覆盖了残差通路和第三个缓冲区（板上 7,979 个周期，与仿真相同）；`build/attntest` 的 100 组测试输入也一样，它是带 softmax 的两头注意力（两个激活值相乘、转置、softmax、多个头写进同一个张量；板上 7,973 个周期，与仿真相同）；`build/lntest` 的 100 组输入也一样，它覆盖 LayerNorm 的各种边界情况（约 37,100 个周期；周期数随数据略有变化，因为把 q 移到最高位时，每个前导零要花一个周期）；`build/vittest` 的 100 组输入也一样，它是随机权重、带位置编码的两层 vision transformer，共 33 层（30,402 个周期）。训练好的 vision transformer 也在权重放在 SDRAM 的情况下跑完了整个测试集（见上文）；字符级语言模型在缓冲区里保留 KV 缓存生成了文本，640 个 token 的每个 logit 都一致。
+- **它已经在实体 Tang Nano 20K 上运行过**，用 `make fpga-load` 加载到 SRAM。`tools/host.py run` 通过串口把表中每个网络的整个测试集发给板子，每个分类结果和每个 logit 都与 golden 模型一致。小型随机残差网络 `build/restest` 的全部 200 组测试输入也一样，这在硬件上覆盖了残差通路和第三个缓冲区（板上 7,979 个周期，与仿真相同）；`build/attntest` 的 100 组测试输入也一样，它是带 softmax 的两头注意力（两个激活值相乘、转置、softmax、多个头写进同一个张量；板上 7,973 个周期，与仿真相同）；`build/lntest` 的 100 组输入也一样，它覆盖 LayerNorm 的各种边界情况（约 37,100 个周期；周期数随数据略有变化，因为把 q 移到最高位时，每个前导零要花一个周期）；`build/vittest` 的 100 组输入也一样，它是随机权重、带位置编码的两层 vision transformer，共 33 层（30,402 个周期）。训练好的 vision transformer 也在权重放在 SDRAM 的情况下跑完了整个测试集（见上文）；字符级语言模型在缓冲区里保留 KV 缓存生成了文本，640 个 token 的每个 logit 都一致；diffusion transformer 画出了数字，8 条和 16 条通道下，200 个去噪步的每个输出都一致。
 - LED 和按键在板上都能正常工作。上电后 LED 显示演示图的类别（led[0] 是紧挨着按键 S1 的那个 LED，表示最低位）；通过串口送入另一个类别的图像后，按一下 S1，LED 又回到演示图的结果。按键的电平极性仍然未知，但顶层在按键状态一变化时就重跑，所以这不影响功能。比特流已经写入闪存并从闪存运行（见上文"独立运行"）。
 - 上面表格中的板上结果（准确率、周期数、往返时间）是在加入闪存逻辑之前测的；数据通路没有变化。LUT 和时序数字是当前构建的。
 
@@ -454,7 +492,8 @@ flowchart LR
 - `model/onnx_io.py`、`tools/compile.py`：ONNX 前端和命令行。
 - `model/train.py`：用 numpy 训练内置的几个网络。
 - `model/datasets.py`：MNIST、CIFAR-10 和 Tiny Shakespeare 的加载。
-- `examples/`：用 PyTorch 训练的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络、vision transformer 和字符级语言模型，以及它们的 ONNX 文件。
+- `model/diffusion.py`：扩散采样器（DDIM）和 diffusion transformer 的输入排布，训练、编译器和主机共用。
+- `examples/`：用 PyTorch 训练的 LeNet-5、CIFAR-10 CNN、CIFAR-10 残差网络、vision transformer、字符级语言模型和 diffusion transformer，以及它们的 ONNX 文件。
 - `tests/make_residual_net.py`：生成一个随机的小型残差网络，用于 RTL 回归。
 - `tests/test_compiler.py`：编译器的测试。
 - `tb/tb_nn_accel.sv`：自检测试平台。
