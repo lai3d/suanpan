@@ -175,7 +175,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump both together
+      # the same release as the verify job; bump all three together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -205,7 +205,42 @@ jobs:
           make charlm PY=python
           make fpga PY=python NET=build/charlm SDRAM=1
 
-      # here rather than in verify, which is closer to its time limit
+  # 16 MAC lanes (LANES=16): the networks in simulation, synthesis and the
+  # FPGA wrapper. A job of its own, so that neither of the others nears its
+  # time limit (gatesim took 42 minutes with these steps in it).
+  lanes16:
+    name: 16 MAC lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # the same release as the verify job; bump all three together
+      - uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          version: '2026-12-02'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tool versions
+        run: |
+          iverilog -V | head -1
+          verilator --version
+          yosys -V
+
+      - name: Cache MNIST
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: mnist-v1
+
       - name: 16 MAC lanes (LANES=16), every network that fits them (Verilator), and synthesis
         run: |
           make lint LANES=16
