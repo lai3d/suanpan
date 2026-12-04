@@ -204,11 +204,11 @@ module nn_accel #(
     input  logic [$clog2(MAX_LAYERS):0] num_layers,
     output logic                busy,
     output logic                done,       // 1-cycle pulse
-    output logic [7:0]          class_idx,  // argmax of the final layer
+    output logic [11:0]         class_idx,  // argmax of the final layer
 
     // final-layer logits, streamed as they are produced
     output logic                logit_valid,
-    output logic [7:0]          logit_idx,
+    output logic [11:0]         logit_idx,  // up to 4,096 outputs
     output logic signed [31:0]  logit_data
 );
     localparam int LP = $clog2(P);
@@ -1064,12 +1064,12 @@ module nn_accel #(
             // last layer: the sum itself is the result
             if (pv[0] && c_last) begin
                 logit_valid <= 1'b1;
-                logit_idx   <= o_cnt[7:0];
+                logit_idx   <= o_cnt[11:0];
                 logit_data  <= p0_acc;
                 o_cnt       <= o_cnt + 16'd1;
                 if (o_cnt == '0 || p0_acc > best) begin
                     best      <= p0_acc;
-                    class_idx <= o_cnt[7:0];
+                    class_idx <= o_cnt[11:0];
                 end
             end
 

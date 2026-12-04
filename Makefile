@@ -17,7 +17,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest charlm lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest charlm dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -136,6 +136,14 @@ charlm:
 	$(PY) tools/compile.py examples/char_lm.onnx --out build/charlm$(LSUF) --lanes $(LANES) \
 	    --calib examples/char_lm_calib.npz --test examples/char_lm_test.npz \
 	    --generate "ROMEO:" --generate "JULIET:"
+
+# a diffusion transformer that draws MNIST digits (examples/mnist_dit.onnx, by
+# examples/train_mnist_dit.py) -> build/dit: 8 inputs at random time steps,
+# then the 20 DDIM steps of drawing each digit 0..9 (200 inferences)
+dit:
+	$(PY) tools/compile.py examples/mnist_dit.onnx --out build/dit$(LSUF) --lanes $(LANES) \
+	    --calib examples/mnist_dit_calib.npz --test examples/mnist_dit_test.npz \
+	    --n-test 8 --diffusion 10
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
 FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv

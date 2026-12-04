@@ -10,6 +10,8 @@
     python tools/host.py --port /dev/tty.usbserial-XXXX --n 10 play
     python tools/host.py --port /dev/tty.usbserial-XXXX --mem build/charlm \
         --prompt "ROMEO:" --n 300 generate
+    python tools/host.py --port /dev/tty.usbserial-XXXX --mem build/dit \
+        --digits 0123456789 diffuse
 
 `run` sends MNIST test images to the board and compares the returned class
 and logits with the golden model exported by `make model`, the same check the
@@ -23,6 +25,11 @@ character per inference, then feeds back each predicted character (greedy),
 and prints the text. When the context is full it starts again at position
 0 with the last half of the context. It ends with the cycle count of the
 last character and the share of it spent waiting for weights from SDRAM.
+
+`diffuse` draws digits with a diffusion transformer (`make dit`, SDRAM=1):
+the host runs the DDIM sampler of model/diffusion.py and the board the
+model, once per digit and denoising step, and writes <mem>/board.png. With
+the compiler's digits and seed it also checks every logit.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
@@ -89,7 +96,8 @@ def load_vectors(mem, n, tokpos=False):
     in_words, _, n_out = read_hex(mem / "meta.hex")[:3]
     wb = word_bytes(mem)
     words = read_hex(mem / "images.hex", n * in_words)
-    classes = read_hex(mem / "golden_class.hex", n)
+    # the board sends the low byte of the argmax (a network may have up to 4,096 outputs)
+    classes = [c & 255 for c in read_hex(mem / "golden_class.hex", n)]
     logits = read_hex(mem / "golden_logits.hex", n * n_out)
     pos = read_hex(mem / "tokpos.hex", n) if (mem / "tokpos.hex").exists() else [0] * n
     frames = [(tok_frame(pos[i]) if tokpos else b"") + b"I"
@@ -319,6 +327,69 @@ def cmd_generate(args):
     return 0
 
 
+def cmd_diffuse(args):
+    """Draw digits with a diffusion model (`make dit`, tools/compile.py
+    --diffusion): the host runs the DDIM sampler of model/diffusion.py, the
+    board the model, one 'I' per digit and step. With the digits and seed the
+    compiler drew, every reply is also compared with the golden logits."""
+    import json
+    sys.path.insert(0, str(ROOT / "model"))
+    import numpy as np
+    import diffusion as df
+    meta = json.loads((args.mem / "diffusion.json").read_text())
+    in_words, _, n_out = read_hex(args.mem / "meta.hex")[:3]
+    wb = word_bytes(args.mem)
+    digits = [int(d) for d in args.digits] if args.digits else meta["digits"]
+    seed = meta["seed"] if args.seed is None else args.seed
+    golden = None
+    if digits == meta["digits"] and seed == meta["seed"]:
+        n = len(digits) * meta["steps"]
+        g = read_hex(args.mem / "golden_logits.hex", (meta["first"] + n) * n_out)
+        golden = np.array(g[meta["first"] * n_out:], np.int64).astype(np.uint32).view(np.int32)
+        golden = golden.reshape(n, n_out)
+    reply_len = 1 + 4 * n_out
+    done = bad = 0
+    with open_port(args) as port:
+        port.reset_input_buffer()
+
+        def v_fn(inputs):
+            nonlocal done, bad
+            out = []
+            for x in inputs:                   # (64, CH) integers 0..127
+                x = np.pad(x, ((0, 0), (0, (-x.shape[1]) % wb)))
+                frame = b"I" + x.astype(np.uint8).tobytes()
+                if len(frame) != 1 + in_words * wb:
+                    raise SystemExit(f"{args.mem} does not take this model's input")
+                port.write(frame)
+                reply = port.read(reply_len)
+                if len(reply) != reply_len:
+                    raise SystemExit(f"no reply at inference {done} ({len(reply)} bytes)")
+                got = np.frombuffer(reply[1:], "<i4")
+                if golden is not None and not (got == golden[done]).all():
+                    bad += 1
+                done += 1
+                out.append(got * meta["out_scale"])
+            return np.array(out)
+
+        start = time.time()
+        x, _ = df.sample(v_fn, digits, seed=seed, steps=meta["steps"])
+        took = time.time() - start
+        cycles = read_cycles(port)
+    for i in range(0, len(x), 5):
+        rows = zip(*(df.ascii_art(im).split("\n") for im in x[i:i + 5]))
+        print("\n".join("  ".join(r) for r in rows) + "\n")
+    out = args.mem / "board.png"
+    df.write_png(out, df.grid(df.to_pixels(x), len(x)), 3)
+    print(f"digits            : {''.join(map(str, digits))}, seed {seed} -> {out}")
+    print(f"inferences        : {done} ({meta['steps']} steps of {len(digits)} digits)")
+    if golden is not None:
+        print(f"mismatches        : {bad} (with the golden model's logits)")
+    print(f"time              : {took:.2f} s ({took / done * 1000:.1f} ms per inference, "
+          "with the UART)")
+    print_cycles(cycles, "step")
+    return 1 if bad else 0
+
+
 def cmd_frames(args):
     frames, classes, logits = load_vectors(args.mem, args.n, tokpos=True)
     for i, frame in enumerate(frames):
@@ -330,19 +401,22 @@ def cmd_frames(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("command", choices=["ping", "run", "cycles", "weights", "frames", "flashimg",
-                                        "listen", "play", "generate"])
+                                        "listen", "play", "generate", "diffuse"])
     ap.add_argument("--port", help="serial device of the board's USB bridge")
     ap.add_argument("--baud", type=int, default=3_000_000)
     ap.add_argument("--timeout", type=float, default=2.0)
     ap.add_argument("--n", type=int, default=100, help="number of test images")
     ap.add_argument("--mem", type=Path, default=ROOT / "build" / "cnn")
     ap.add_argument("--prompt", default="ROMEO:", help="generate: the text to continue")
+    ap.add_argument("--digits", help="diffuse: the digits to draw (default: the compiler's)")
+    ap.add_argument("--seed", type=int, help="diffuse: the starting noise (default: the compiler's)")
     args = ap.parse_args()
     if args.command not in ("frames", "flashimg") and not args.port:
         ap.error("--port is required to talk to a board")
     return {"ping": cmd_ping, "run": cmd_run, "cycles": cmd_cycles,
             "weights": cmd_weights, "frames": cmd_frames, "flashimg": cmd_flashimg,
-            "listen": cmd_listen, "play": cmd_play, "generate": cmd_generate}[args.command](args)
+            "listen": cmd_listen, "play": cmd_play, "generate": cmd_generate,
+            "diffuse": cmd_diffuse}[args.command](args)
 
 
 if __name__ == "__main__":

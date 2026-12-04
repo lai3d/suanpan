@@ -114,6 +114,11 @@ jobs:
           make charlm PY=python
           make sim-full PY=python MEM=build/charlm N_FULL=640
 
+      - name: PyTorch diffusion transformer from ONNX drawing MNIST digits, 20 denoising steps of 10 digits (Verilator)
+        run: |
+          make dit PY=python
+          make sim-full PY=python MEM=build/dit N_FULL=208
+
       - name: PyTorch residual CIFAR-10 network from ONNX, 4 images (Verilator)
         run: |
           make resnet-ci PY=python
@@ -205,6 +210,12 @@ jobs:
           make charlm PY=python
           make fpga PY=python NET=build/charlm SDRAM=1
 
+      # 1,024 outputs and 1.3 million cycles an inference: one image
+      - name: FPGA wrapper with the diffusion transformer, weights in SDRAM (RTL simulation)
+        run: |
+          make dit PY=python
+          make fpga-sim PY=python NET=build/dit SDRAM=1 FPGA_N=1
+
   # 16 MAC lanes (LANES=16): the networks in simulation, synthesis and the
   # FPGA wrapper. A job of its own, so that neither of the others nears its
   # time limit (gatesim took 42 minutes with these steps in it).
@@ -263,15 +274,18 @@ jobs:
           make sim-full PY=python MEM=build/cifar10-ci-p16 LANES=16 N_FULL=32 VOBJ=build/obj16
           make charlm PY=python LANES=16
           make sim-full PY=python MEM=build/charlm-p16 LANES=16 N_FULL=640 VOBJ=build/obj16
+          make dit PY=python LANES=16
+          make sim-full PY=python MEM=build/dit-p16 LANES=16 N_FULL=208 VOBJ=build/obj16
           make resnet-ci PY=python LANES=16
           make sim-full PY=python MEM=build/resnet-ci-p16 LANES=16 N_FULL=4 VOBJ=build/obj16
           make sim-full PY=python MEM=build/restest-p16 LANES=16 N_FULL=200 WEXT=1 VOBJ=build/obj16w
           make sim-full PY=python MEM=build/charlm-p16 LANES=16 N_FULL=640 WEXT=1 VOBJ=build/obj16w
           make synth LANES=16
 
-      - name: FPGA wrapper at 16 lanes (RTL simulation), and the language model placed and routed
+      - name: FPGA wrapper at 16 lanes (RTL simulation), and the language model and the diffusion transformer placed and routed
         run: |
           make fpga-sim PY=python NET=build/cnn-p16
           make fpga-sim PY=python NET=build/restest-p16 SDRAM=1 W_RING=1
           make fpga-sim PY=python NET=build/vittest-p16
           make fpga PY=python NET=build/charlm-p16 SDRAM=1
+          make fpga PY=python NET=build/dit-p16 SDRAM=1

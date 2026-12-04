@@ -171,6 +171,39 @@ make charlm      # compiles it, with greedy continuations of "ROMEO:" and "JULIE
 make sim-full MEM=build/charlm N_FULL=640
 ```
 
+`examples/mnist_dit.onnx` is a small diffusion transformer
+(`examples/train_mnist_dit.py`) that draws MNIST digits, 32×32 (padded by
+2), from noise. The image is cut into 4×4 patches, 64 tokens. Each token's
+input is its 16 pixels of the noisy image, 16 sinusoidal features of the
+time step and a one-hot of the digit to draw, so the conditioning reaches
+every token through the embedding, a matrix product. DiT's adaLN, which
+scales the activations by a learned function of the time step, would need an
+elementwise product of two activations, which the hardware does not have.
+Three pre-norm blocks of two-head attention (not causal) and a SiLU MLP of
+128, LayerNorm, D = 64: 108,432 parameters, 100,000 steps in 19 minutes on
+a laptop's GPU. The last layer predicts v = √ᾱ·ε − √(1−ᾱ)·x₀ for every
+pixel, 1,024 raw outputs. The first version predicted the noise ε instead;
+at the noisiest step that recovers the image by dividing by √ᾱ = 0.006, and
+the model's small errors came out as speckle. The host runs the sampler,
+DDIM with 20 steps (`model/diffusion.py`), around the accelerator, which runs
+the model once per step. `compile.py --diffusion N` draws the digits 0 to
+N−1 with the golden model and appends the input of every step to the test
+vectors, so the RTL is shown to take the same path.
+
+| Diffusion transformer from PyTorch | |
+|---|---|
+| Layers | 48: embedding + position; 3 × (LayerNorm, Q, K, V, Vᵀ, 2 × (Q·Kᵀ, softmax, ·V), projection + residual, LayerNorm, fc 128 with SiLU, fc 64 + residual); LayerNorm, fc 16 per token |
+| Drawn digits read as the digit asked for, float / INT8 | 95% / 96% of 100 (10 of each, read by a small CNN that scores 97.14% on the MNIST test set) |
+| INT8 vs float, the same 100 digits | 0.035 mean absolute pixel difference (the range is 2) |
+| RTL vs golden model, 208 inferences | 0 mismatches of 212,992 outputs (8 inputs at random time steps, then 20 steps of each digit 0 to 9) |
+| Weights | 100.0 KB |
+| Clock cycles per denoising step | 1,300,683 |
+
+```bash
+make dit         # compiles it, drawing each digit once with the golden model
+make sim-full MEM=build/dit N_FULL=208
+```
+
 What the compiler does:
 
 - **Imports** Conv, BatchNormalization (folded into the convolution), Relu,
@@ -252,6 +285,7 @@ model bit for bit:
 | MNIST CNN | 8,651 | 10,995 | 0.79× |
 | LeNet-5 | 79,807 | 107,429 | 0.74× |
 | Vision transformer | 1,113,600 | does not compile (heads of 24 channels) | |
+| Diffusion transformer, per denoising step | 1,300,683 | 742,091 | 1.75× |
 
 The lanes split a window's input channels; the outputs are still computed
 one at a time. So 16 lanes halve every layer whose windows are several words
@@ -409,6 +443,9 @@ What each step changed in the RTL:
 - **18**: the width `P` becomes a build option (16 lanes, above). At 8
   lanes only softmax's row maximum changes form (pairwise maxima first),
   which is the same logic.
+- **19**: up to 4,096 outputs instead of 256: the output index and the
+  argmax widen from 8 to 12 bits, for the diffusion transformer's 1,024 raw
+  outputs (below).
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -590,6 +627,41 @@ multiply per weight byte, the SDRAM feeds 4 MACs per cycle to an array that
 does 8. The 6.0 ms round trip is the USB bridge's latency, the same as for
 the MNIST CNN, not the board.
 
+**Image generation.** The diffusion transformer runs the same way
+(`make fpga NET=build/dit SDRAM=1`). `tools/host.py diffuse --digits
+0123456789` runs the DDIM sampler on the host and sends the model's input to
+the board at each step; the board returns all 1,024 outputs. With the
+digits and seed the compiler drew, it also checks every output against the
+golden model. The wrapper's reply buffer used to be read combinationally, so
+Yosys built it from LUT RAM; at 1,024 32-bit outputs that no longer fits.
+It is now read one cycle later, from block RAM. The output index widened
+from 8 to 12 bits (4,096 outputs).
+
+| Diffusion transformer, weights in SDRAM | 8 lanes | 16 lanes |
+|---|---|---|
+| Block RAM (of 46) | 36 | 40 |
+| LUT4 (of 20,736) | 10,521 | 12,597 |
+| Timing (54 MHz required) | 72 MHz | 65 MHz |
+| Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) | not simulated |
+| On the board: inferences, mismatches with the golden model | 200 (20 steps of the digits 0 to 9), 0 | 200, 0 |
+| Accelerator cycles per denoising step, read from the board | 1,307,590 (6,476, 0.5%, waiting for weights) | 742,618 (96 waiting) |
+| Time per step at 54 MHz | 24.2 ms | 13.8 ms |
+| Time per digit (20 steps) at 54 MHz | 0.48 s | 0.28 s |
+| Round trip per step over the 3 Mbaud UART | 85 ms | 74 ms |
+
+Drawn by the board, 16 lanes (`host.py diffuse`, seed 0):
+
+![The digits 0 to 9, drawn by the diffusion transformer on the Tang Nano 20K](docs/dit_board.png)
+
+This is the opposite regime to the language model. The weights are the same
+size (100 KB against 109 KB) and come from SDRAM the same way, but each one
+is used on 64 tokens per step instead of one, so the accelerator computes
+for 1.3 million cycles while the next layers stream in, and waits for
+weights 0.5% of the time instead of 23%. With twice the lanes the time per
+step almost halves, where the language model's hardly moved. Of the 85 ms
+round trip, 24 ms are computing and 24 ms carry the 7 KB of input and
+output at 3 Mbaud; the rest is the host and the USB bridge.
+
 The SDRAM read data is sampled 2.5 cycles after the READ command at 54 MHz
 (on the falling edge) and 2 cycles after it at 27 MHz. The board's clock and
 data paths add several nanoseconds, which is a whole extra half cycle at
@@ -707,8 +779,10 @@ What has and has not been checked:
   leading zero), and 100 of `build/vittest`, a two-block vision transformer
   on random weights with a position embedding, 33 layers (30,402 cycles).
   The trained vision transformer ran its whole test set with its weights in
-  SDRAM (above), and the character-level language model generated text
-  with its KV caches in the buffers, every logit of 640 tokens matching.
+  SDRAM (above), the character-level language model generated text
+  with its KV caches in the buffers, every logit of 640 tokens matching,
+  and the diffusion transformer drew digits, every output of 200 denoising
+  steps matching, at 8 and at 16 lanes.
 - The LEDs and the button work on the board. After power-up the LEDs show
   the demo image's class (led[0], the LED next to button S1, is the least
   significant bit); after an image of another class arrives over the UART,
@@ -893,9 +967,11 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `model/onnx_io.py`, `tools/compile.py` — ONNX front end and command line.
 - `model/train.py` — numpy training of the built-in networks.
 - `model/datasets.py` — MNIST, CIFAR-10 and Tiny Shakespeare loaders.
+- `model/diffusion.py` — the diffusion sampler (DDIM) and the diffusion
+  transformer's input layout, shared by training, the compiler and the host.
 - `examples/` — LeNet-5, a CIFAR-10 CNN, a residual CIFAR-10 network, a
-  vision transformer and a character-level language model trained in
-  PyTorch, with their ONNX files.
+  vision transformer, a character-level language model and a diffusion
+  transformer trained in PyTorch, with their ONNX files.
 - `tests/test_compiler.py` — compiler tests. `tests/make_residual_net.py`
   builds a small random residual network for RTL regression.
 - `tb/tb_nn_accel.sv` — self-checking testbench.

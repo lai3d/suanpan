@@ -47,8 +47,8 @@
 //         the weights, in weights.hex order, WB bytes little-endian each
 // WB, the bytes in a memory word, is the number of MAC lanes the network was
 // compiled for (NET_LANES, 8 or 16).
-// The class byte is the argmax of up to 256 outputs; the LEDs show its low
-// four bits.
+// The class byte is the low byte of the argmax (of up to 4,096 outputs); the
+// LEDs show its low four bits.
 // If an image stalls for RX_TIMEOUT cycles the command is dropped, so a lost
 // byte cannot leave the receiver out of step for good.
 //
@@ -209,7 +209,7 @@ module top #(
     logic [255:0] cfg_data;
     logic [A_AW-1:0] in_addr;
     logic [WBITS-1:0] in_data;
-    logic [7:0]   class_idx, logit_idx;
+    logic [11:0]  class_idx, logit_idx;
     logic signed [31:0] logit_data;
 
     // on-chip weight memory: the whole network, or with SDRAM a ring of at
@@ -450,7 +450,10 @@ module top #(
     logic [31:0] rword;
     logic [7:0]  rbyte;
     assign ridx  = rcnt - 1'b1;
-    assign rword = logit_mem[ridx[LG_AW+1:2]];
+    // read a cycle late, so that the memory can be block RAM (a diffusion
+    // model has 1,024 logits); a byte is sent at least two cycles after rcnt
+    // moves (tx_valid is high in between)
+    always_ff @(posedge clk) rword <= logit_mem[ridx[LG_AW+1:2]];
     always_comb begin
         case (ridx[1:0])
             2'd0:    rbyte = rword[7:0];
@@ -529,7 +532,7 @@ module top #(
                 T_START: tstate <= T_WAIT;
 
                 T_WAIT: if (done) begin
-                    result      <= class_idx;
+                    result      <= class_idx[7:0];
                     have_result <= 1'b1;
                     rcnt        <= '0;
                     if (from_uart) tstate <= T_REPLY;

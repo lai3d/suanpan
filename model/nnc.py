@@ -105,7 +105,7 @@ import numpy as np
 P = 8  # MAC lanes == bytes per memory word
 
 # Capacity of the hardware as configured by default (see rtl/nn_accel.sv).
-LIMITS = dict(W_AW=14, A_AW=11, B_AW=12, MAX_LAYERS=64, MAX_OUT=128)
+LIMITS = dict(W_AW=14, A_AW=11, B_AW=12, MAX_LAYERS=64, MAX_OUT=4096)
 N_BUF = 4          # activation buffers
 SKIP_SHIFT = 14    # the shortcut multiplier K is a fraction of 2^14
 # softmax: 2^15 * 2^(-f/32), the hardware's table (rtl/nn_accel.sv, sm_exp)
@@ -741,6 +741,7 @@ def quantize(geo, fparams, calib_a):
                  b=np.round(b / (s_w * s_in)).astype(np.int64),
                  M=np.zeros(oc, np.int64), S=np.ones(oc, np.int64), K=0)
         if last:
+            q["out_scale"] = float(s_w[0] * s_in)     # real value of one unit of a logit
             qparams.append(q)
             break
         skip = None if g["add"] is None else t[g["add"]]
@@ -1313,7 +1314,7 @@ def export(out, geo, qparams, test_a, labels=None, limits=LIMITS, tokpos=None):
     write_hex(out / "act.hex", tables if len(tables) else np.zeros(256, np.int64), 2)
     write_hex(out / "tokpos.hex", np.zeros(len(test_a), np.int64) if tokpos is None
               else np.asarray(tokpos), 3)
-    write_hex(out / "golden_class.hex", pred, 2)
+    write_hex(out / "golden_class.hex", pred, 3)
     write_hex(out / "golden_logits.hex", logits.reshape(-1), 8)
     # test image 0 as input words, for the FPGA demo ROM
     write_hex(out / "demo_image.hex", pack_words(images[:1]), 2 * P)

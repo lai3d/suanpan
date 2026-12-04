@@ -114,7 +114,7 @@ module tb_fpga_top;
     logic [8*WB-1:0] weights [0:NET_W_WORDS-1];
 
     logic [8*WB-1:0] images [0:MAX_N*IN_WORDS-1];
-    logic [7:0]  g_class  [0:MAX_N-1];
+    logic [11:0] g_class  [0:MAX_N-1];
     logic [31:0] g_logits [0:MAX_N*N_OUT-1];
     logic [11:0] tokpos   [0:MAX_N-1];
     int cpb, n, errors = 0;
@@ -201,7 +201,7 @@ module tb_fpga_top;
             end
             if (lg !== g_logits[idx*N_OUT + o]) bad++;
         end
-        if (cls !== g_class[idx] || bad != 0 || ~led[3:0] !== g_class[idx][3:0]) begin
+        if (cls !== g_class[idx][7:0] || bad != 0 || ~led[3:0] !== g_class[idx][3:0]) begin
             $display("FAIL: image %0d: class %0d (golden %0d), %0d bad logit bytes/values, LEDs %0d",
                      idx, cls, g_class[idx], bad, ~led[3:0]);
             errors++;
