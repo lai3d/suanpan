@@ -56,8 +56,12 @@ is about 0.5 GB per token, so 1.6 GB/s gives about 3 tokens/s, 5.3 GB/s about
   toolchain. Buy the Pro: the cheaper Dock was not checked for DDR3.
 - **Later, for bandwidth near a GPU's: Alveo U50** (HBM2, Vivado on Linux).
 
-To check before buying: whether Gowin's free (education) licence covers the
-GW5AST-138, or a licence has to be requested from Gowin. This was not verified.
+Licence: Sipeed's wiki page for the board (version of 2026-11-09) says the
+education (free) edition of Gowin EDA does not support it; it needs the
+commercial edition, V1.9.9 or newer, with a licence. The same page lists
+Sipeed's floating licence servers. Before buying, install the commercial
+edition on the Linux machine and check that it gets a licence from one of
+them; that was not tried yet.
 
 What the accelerator needs regardless of the board: compute that grows with the
 bandwidth (25 GB/s of INT4 weights is about 256 MACs a cycle at 200 MHz; it has
