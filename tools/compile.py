@@ -99,6 +99,8 @@ def describe(g):
             what += f" {g['act']}"
         if g.get("cache"):
             what += f", {g['cache'].upper()} cache"
+    if g.get("w4"):
+        what += ", w4"
     extra = (f"  + tensor {g['add']}" if g["add"] is not None
              else "  + per-pixel bias" if g.get("pos") else "")
     shape = "x".join(str(d) for d in g["out_shape"])
@@ -128,6 +130,13 @@ def generate(geo, qparams, vocab, prompt, t, c):
     return np.concatenate(xs), np.array(ids)
 
 
+def w4_layers(args, specs):
+    """--w4: every hidden conv / fc layer (the last keeps 8-bit weights)."""
+    if not args.w4:
+        return ()
+    return [li for li, s in enumerate(specs[:-1]) if s[0] in ("conv", "fc")]
+
+
 def compile_decoder(args, imp):
     """A causal model: calibrate on whole sequences, run one token at a time."""
     h, t, c = imp["input_shape"]
@@ -137,7 +146,8 @@ def compile_decoder(args, imp):
                                f"{calib.shape[1:]} / {test.shape[1:]}")
     keys = ("specs", "links", "linear", "pos")
     spec = {k: imp[k] for k in keys}
-    extra = dict(causal=imp["causal"], cache=imp["cache"], act=imp["act"])
+    extra = dict(causal=imp["causal"], cache=imp["cache"], act=imp["act"],
+                 w4=w4_layers(args, imp["specs"]))
     geo_p = nnc.geometry(imp["input_shape"], *spec.values(), **extra)
     v = geo_p[-1]["oc"]
     float_logits = nnc.float_forward(geo_p, imp["fparams"], test / 127.0).reshape(len(test), t, v)
@@ -165,6 +175,7 @@ def compile_decoder(args, imp):
         (args.out / "vocab.json").write_text(json.dumps(
             dict(vocab="".join(vocab), context=t, channels=c)))
 
+    qname = "W4A8" if args.w4 else "INT8"
     print(f"model          : {args.model}")
     print(f"input          : {t} tokens of {c} channels; decoder, one token per inference")
     for g in geo:
@@ -175,8 +186,8 @@ def compile_decoder(args, imp):
     if labels is not None:
         y = labels[:n]
         print(f"float next-token accuracy: {(fp == y).mean() * 100:.2f}%")
-        print(f"INT8  next-token accuracy: {(info['pred'][:n] == y).mean() * 100:.2f}%")
-    print(f"INT8 vs float  : same token at {agree:.2f}% of {n} positions")
+        print(f"{qname}  next-token accuracy: {(info['pred'][:n] == y).mean() * 100:.2f}%")
+    print(f"{qname} vs float  : same token at {agree:.2f}% of {n} positions")
     for prompt, text in texts:
         print(f"generated      : {text!r}  (prompt {prompt!r}, greedy)")
     print(f"weight words   : {info['weight_words']}  ({info['weight_words'] * 8} bytes)")
@@ -257,7 +268,8 @@ def compile_onnx(args):
         calib, test = nnc.s2d_input(calib, s2d), nnc.s2d_input(test, s2d)
         notes.append("first convolution rewritten onto a space-to-depth input")
 
-    geo = nnc.geometry(input_shape, specs, links, linear, pos, act=act)
+    geo = nnc.geometry(input_shape, specs, links, linear, pos, act=act,
+                       w4=w4_layers(args, specs))
     if not args.no_overlap and nnc.apply_overlap(geo):
         notes.append(f"first convolution reads overlap-packed input, "
                      f"{geo[0]['ovl']} pixels per word")
@@ -309,6 +321,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0, help="--diffusion: the noise to start from")
     ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
                     help="MAC lanes, bytes per memory word (the hardware's P)")
+    ap.add_argument("--w4", action="store_true",
+                    help="4-bit weights in every hidden conv / fc layer (for a model "
+                         "trained with them)")
     ap.add_argument("--n-calib", type=int, default=10000)
     ap.add_argument("--n-test", type=int, default=10000)
     args = ap.parse_args()

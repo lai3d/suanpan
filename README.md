@@ -171,6 +171,35 @@ make charlm      # compiles it, with greedy continuations of "ROMEO:" and "JULIE
 make sim-full MEM=build/charlm N_FULL=640
 ```
 
+**4-bit weights.** Decoding reads every weight once per token, so a language
+model's speed is set by how many bytes its weights take. A layer can have
+4-bit weights (`w4`): -8..7 times one scale per output channel, stored two
+to a byte. The arithmetic is the 8-bit one; only the weight memory's
+contents and the order the hardware reads them in change (below, under
+Architecture). Rounding a trained model's weights to 4 bits costs too much:
+on 4,096 positions of the validation text, the language model's next-character
+accuracy falls from 53.7% to 47.2%; with one scale per group of 16 weights
+and the clipping searched, to 51.6%. Training with the rounding in the
+forward pass (quantization-aware, `train_char_lm.py --w4`) keeps one scale
+per output channel, which the hardware has already, and loses 1.4 points
+there. Every hidden layer then has 4-bit weights; the last keeps 8, because
+its single scale is shared by all outputs.
+
+| Character-level language model | 8-bit weights | 4-bit weights |
+|---|---|---|
+| Model | `examples/char_lm.onnx` | `examples/char_lm_w4.onnx` (`train_char_lm.py --w4`) |
+| Next-character accuracy, float / quantized (512 positions) | 55.27% / 55.47% | 52.93% / 52.34% |
+| Weights | 108.6 KB | 56.3 KB |
+| RTL vs golden model, 640 tokens | 0 mismatches | 0 mismatches |
+| Clock cycles per character, weights on chip | 20,457 | 20,457 |
+| On the board, weights in SDRAM, 8 lanes | 26,502 (22.8% waiting for weights) | 20,644 (0.9%) |
+| On the board, weights in SDRAM, 16 lanes | 26,153 (54.2%) | 12,187 (1.7%) |
+
+```bash
+make charlm4     # compiles examples/char_lm_w4.onnx with --w4
+make sim-full MEM=build/charlm4 N_FULL=640
+```
+
 `examples/mnist_dit.onnx` is a small diffusion transformer
 (`examples/train_mnist_dit.py`) that draws MNIST digits, 32×32 (padded by
 2), from noise. The image is cut into 4×4 patches, 64 tokens. Each token's
@@ -250,11 +279,11 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 
 | Metric | Value |
 |---|---|
-| Standard cells | 49,436 combinational + 3,207 flip-flops |
-| Logic area | 335,099 µm² (0.335 mm²), 24% of it sequential |
+| Standard cells | 49,787 combinational + 3,219 flip-flops |
+| Logic area | 336,498 µm² (0.336 mm²), 24% of it sequential |
 | Longest combinational path | 2.7 ns → roughly 375 MHz |
 | Time per inference at that clock | MNIST CNN ≈ 23 µs, LeNet-5 ≈ 0.21 ms, CIFAR-10 CNN ≈ 1.1 ms, residual network ≈ 5.7 ms, vision transformer ≈ 3.0 ms, character LM ≈ 55 µs per character |
-| Memory as configured | 1,826 kbit: weights 1,049 kbit, 4 × 131 kbit activations, 221 kbit parameters, 16 kbit layer table, 16 kbit activation tables |
+| Memory as configured | 1,830 kbit: weights 1,049 kbit (2,097,152 weights at 4 bits), 4 × 131 kbit activations, 221 kbit parameters, 20 kbit layer table, 16 kbit activation tables |
 | Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
 These are logic-synthesis estimates, not sign-off numbers: there is no
@@ -331,7 +360,9 @@ comparable.
 | 15. 4,096 parameter words | 2.7 ns | 324,216 µm² | 6,379 | 8,651 |
 | 16. Causal softmax, KV cache writes | 2.7 ns | 334,776 µm² | 6,379 | 8,651 |
 | 17. RMSNorm, activation tables | 2.7 ns | 335,133 µm² | 6,379 | 8,651 |
-| 18. Current: datapath width a parameter (shown: 8 lanes) | 2.7 ns | 335,099 µm² | 6,379 | 8,651 |
+| 18. Datapath width a parameter (shown: 8 lanes) | 2.7 ns | 335,099 µm² | 6,379 | 8,651 |
+| 19. Up to 4,096 outputs | 2.7 ns | 335,402 µm² | 6,379 | 8,651 |
+| 20. Current: 4-bit weights, 320-bit layer descriptor | 2.7 ns | 336,498 µm² | 6,379 | 8,651 |
 
 What each step changed in the RTL:
 
@@ -446,6 +477,12 @@ What each step changed in the RTL:
 - **19**: up to 4,096 outputs instead of 256: the output index and the
   argmax widen from 8 to 12 bits, for the diffusion transformer's 1,024 raw
   outputs (below).
+- **20**: 4-bit weights (`w4`, under Bring your own model). The weight
+  pointer gains a bit and counts half words in a 4-bit layer; the memory
+  address is the pointer shifted right, and a registered copy of its low bit
+  selects the nibbles, sign-extended, in front of the same multipliers. The
+  descriptor widens from 256 to 320 bits for the one new bit, leaving 63
+  spare. Logic grows by 0.3%.
 
 Step 5 trades area for speed: 31% more logic for a 13% shorter clock period
 and, on the CNN, 43% fewer cycles.
@@ -626,6 +663,25 @@ go below the time to load all the weights, about 29,100 cycles: at one
 multiply per weight byte, the SDRAM feeds 4 MACs per cycle to an array that
 does 8. The 6.0 ms round trip is the USB bridge's latency, the same as for
 the MNIST CNN, not the board.
+
+**4-bit weights on the board.** The model trained with 4-bit weights
+(`make charlm4`, `make fpga NET=build/charlm4 SDRAM=1`) streams 57,664 bytes
+per character instead of 111,168, and the SDRAM keeps up with the MACs
+again. At 16 lanes, where the 8-bit model waited for weights more than half
+the time, a character takes 2.15 times fewer cycles: 12,187 instead of
+26,153. The ring holds the largest layer in half the words, which saves four
+block RAMs at 8 lanes.
+
+| Character LM, 4-bit weights in SDRAM | 8 lanes | 16 lanes |
+|---|---|---|
+| Block RAM (of 46) | 38 | 42 |
+| LUT4 (of 20,736) | 11,233 | 13,451 |
+| Timing (54 MHz required) | 68 MHz | 66 MHz |
+| Routed netlist in gate-level simulation | not simulated (`make fpga-sim` passes on the RTL, weights in SDRAM) | not simulated |
+| On the board: tokens, mismatches with the golden model | 640 (128 generated), 0 | 640, 0 |
+| Accelerator cycles per character, read from the board | 20,644 (183, 0.9%, waiting for weights) | 12,187 (202, 1.7%) |
+| The same with 8-bit weights | 26,502 (22.8%) | 26,153 (54.2%) |
+| Time per character at 54 MHz | 0.38 ms | 0.23 ms (about 4,400 characters per second) |
 
 **Image generation.** The diffusion transformer runs the same way
 (`make fpga NET=build/dit SDRAM=1`). `tools/host.py diffuse --digits
@@ -941,6 +997,17 @@ expressed.
   no cycles. Up to 8 tables, preloaded like the weights (`act.hex`). A gated
   unit (SwiGLU's silu(a) · b) is not supported: it would need a product of
   two activations element by element.
+- **4-bit weights**: a hidden conv / fc layer can have weights in -8..7
+  (`w4` in `nnc.geometry`, `--w4` in `compile.py`), one scale per output
+  channel, two to a byte: word j of the layer holds what would be words 2j
+  (low nibbles) and 2j + 1 (high nibbles). The descriptor's `w4` bit makes
+  the weight pointer count half words. The memory is addressed with the
+  pointer shifted right by one, and its low bit, a cycle later when the word
+  arrives, picks the nibbles, which are sign-extended to bytes for the
+  same 8-bit multipliers. Kernels therefore start in the middle of a word
+  when they are an odd number of words long; layers start on whole words.
+  Group scales (one per 16 or 32 weights), which models trained without the
+  rounding need, are not implemented.
 
 Limits: pooling is max only; a network has at most 64 layers and 4,096
 parameter words (one per output channel of each layer); the four
@@ -949,7 +1016,7 @@ the clamp; softmax and LayerNorm rows are a multiple of 8 channels long,
 and a LayerNorm row is at most 512 channels; a KV cache holds at most 255
 tokens (a Vᵀ cache a multiple of 8), and its layer reads a 1 × T row of
 tokens; at most 8 layers have an activation table; the last layer has at
-most 128 outputs; convolution
+most 4,096 outputs; convolution
 outputs are written a word at a time, so their channel count is a multiple of
 8 (the compiler pads it).
 
@@ -970,8 +1037,9 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `model/diffusion.py` — the diffusion sampler (DDIM) and the diffusion
   transformer's input layout, shared by training, the compiler and the host.
 - `examples/` — LeNet-5, a CIFAR-10 CNN, a residual CIFAR-10 network, a
-  vision transformer, a character-level language model and a diffusion
-  transformer trained in PyTorch, with their ONNX files.
+  vision transformer, a character-level language model (with 8-bit and with
+  4-bit weights) and a diffusion transformer trained in PyTorch, with their
+  ONNX files.
 - `tests/test_compiler.py` — compiler tests. `tests/make_residual_net.py`
   builds a small random residual network for RTL regression.
 - `tb/tb_nn_accel.sv` — self-checking testbench.
