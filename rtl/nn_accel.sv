@@ -162,6 +162,9 @@ module nn_accel #(
     parameter int L_DEPTH    = 0,    // layer table entries (0 = MAX_LAYERS)
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
     parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
+    parameter bit [3:0] BUF_SPLIT = 4'b0, // buffers (bit 0: A) stored as
+                                     // half-width dual-port memories (FPGA
+                                     // block RAM, see sram_sp)
     // optional $readmemh images for the weight and parameter memories (ROM
     // use), and for the buffers: constant tensors the compiler placed there
     parameter     W_FILE     = "",
@@ -373,14 +376,18 @@ module nn_accel #(
         end
     end
 
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .NBE(P), .FILE(BUFA_FILE)) u_bufa (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .NBE(P), .FILE(BUFA_FILE),
+            .SPLIT(BUF_SPLIT[0])) u_bufa (
         .clk, .we(buf_we[0]), .be(buf_be[0]), .addr(buf_addr[0]),
         .wdata(in_we ? in_data : dst_data), .rdata(buf_q[0]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .NBE(P), .FILE(BUFB_FILE)) u_bufb (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .NBE(P), .FILE(BUFB_FILE),
+            .SPLIT(BUF_SPLIT[1])) u_bufb (
         .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .NBE(P), .FILE(BUFC_FILE)) u_bufc (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .NBE(P), .FILE(BUFC_FILE),
+            .SPLIT(BUF_SPLIT[2])) u_bufc (
         .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
-    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .NBE(P), .FILE(BUFD_FILE)) u_bufd (
+    sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .NBE(P), .FILE(BUFD_FILE),
+            .SPLIT(BUF_SPLIT[3])) u_bufd (
         .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
 
     assign a_q  = buf_q[c_src];

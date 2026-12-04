@@ -63,6 +63,16 @@ yosys -q -l $OUT/synth.log -p "
     write_verilog -noattr $OUT/top_synth.v
 "
 
+# Buffers split into half words (sram_sp's SPLIT, 16-lane networks) write
+# through both ports of a dual-port block RAM. With 9-bit ports that gave
+# wrong results on the board (a 1,024-word buffer, correct in simulation; the
+# weight ring, which writes through one port only, is fine at 9 bits), with
+# 18-bit ports it is correct. top.sv splits a buffer only where that saves
+# blocks, and Yosys then always picks 18 bits; stop if it ever does not.
+if awk '/DPX9B #\(/ {f = 1; w = ""} f && /BIT_WIDTH_0\(32.d9\)/ {w = 1} f && /^ *\) / {if (w && $2 ~ /g_split/) bad = 1; f = 0} END {exit !bad}' $OUT/top_synth.v; then
+    echo "a split buffer was mapped to 9-bit dual-port block RAM (see build.sh)" >&2; exit 1
+fi
+
 nextpnr-himbaechel --json $OUT/top.json --write $OUT/top_pnr.json \
     --device $DEVICE --vopt family=$FAMILY \
     --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq $FREQ > $OUT/pnr.log 2>&1 \

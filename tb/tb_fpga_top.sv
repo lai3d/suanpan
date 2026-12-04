@@ -48,6 +48,7 @@ module tb_fpga_top;
     `include "net_params.vh"
     localparam int IN_WORDS = NET_IN_WORDS;
     localparam int N_OUT    = NET_N_OUT;
+    localparam int WB       = NET_LANES;  // bytes in a memory word
     localparam int MAX_N    = 1024;
 
 `ifndef CLK_MHZ
@@ -110,9 +111,9 @@ module tb_fpga_top;
     sdram_model #(.MEM_AW(16)) u_mem (
         .clk(s_clk), .cke(s_cke), .cs_n(s_cs_n), .ras_n(s_ras_n), .cas_n(s_cas_n),
         .we_n(s_we_n), .addr(s_addr), .ba(s_ba), .dqm(s_dqm), .dq(s_dq));
-    logic [63:0] weights [0:NET_W_WORDS-1];
+    logic [8*WB-1:0] weights [0:NET_W_WORDS-1];
 
-    logic [63:0] images   [0:MAX_N*IN_WORDS-1];
+    logic [8*WB-1:0] images [0:MAX_N*IN_WORDS-1];
     logic [7:0]  g_class  [0:MAX_N-1];
     logic [31:0] g_logits [0:MAX_N*N_OUT-1];
     logic [11:0] tokpos   [0:MAX_N-1];
@@ -181,7 +182,7 @@ module tb_fpga_top;
         set_tokpos(idx);
         send_byte("I");
         for (int w = 0; w < IN_WORDS; w++)
-            for (int k = 0; k < 8; k++) send_byte(images[idx*IN_WORDS + w][k*8 +: 8]);
+            for (int k = 0; k < WB; k++) send_byte(images[idx*IN_WORDS + w][k*8 +: 8]);
         check_reply(idx, "over UART");
     endtask
 
@@ -261,7 +262,7 @@ module tb_fpga_top;
         logic [7:0] b; logic ok;
         send_byte("W");
         for (int w = 0; w < NET_W_WORDS; w++)
-            for (int k = 0; k < 8; k++) send_byte(weights[w][k*8 +: 8]);
+            for (int k = 0; k < WB; k++) send_byte(weights[w][k*8 +: 8]);
         recv_byte(b, ok, 40 * cpb + 2000);
         if (!ok || b !== "K") begin
             $display("FAIL: weight upload answered %0h ok=%0d", b, ok); errors++;
@@ -304,11 +305,11 @@ module tb_fpga_top;
             for (int k = 0; k < 4; k++) begin u_flash.mem[a] = 8'(NET_W_WORDS >> (8*k)); a++; end
             for (int k = 0; k < 2; k++) begin u_flash.mem[a] = 8'(IN_WORDS >> (8*k)); a++; end
             for (int k = 0; k < 2; k++) begin u_flash.mem[a] = 8'(FLASH_N >> (8*k)); a++; end
-            repeat (4) begin u_flash.mem[a] = 8'h00; a++; end
+            for (int k = 0; k < 4; k++) begin u_flash.mem[a] = 8'(WB >> (8*k)); a++; end
             for (int w = 0; w < NET_W_WORDS; w++)
-                for (int k = 0; k < 8; k++) begin u_flash.mem[a] = weights[w][k*8 +: 8]; a++; end
+                for (int k = 0; k < WB; k++) begin u_flash.mem[a] = weights[w][k*8 +: 8]; a++; end
             for (int w = 0; w < FLASH_N * IN_WORDS; w++)
-                for (int k = 0; k < 8; k++) begin u_flash.mem[a] = images[w][k*8 +: 8]; a++; end
+                for (int k = 0; k < WB; k++) begin u_flash.mem[a] = images[w][k*8 +: 8]; a++; end
         end
 
         if (USE_FLASH) begin
