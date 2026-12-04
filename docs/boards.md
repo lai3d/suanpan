@@ -29,7 +29,7 @@ from the sources below.
 
 | Board | FPGA | DRAM | Peak GB/s, on paper → shown in the open flow | Open toolchain and open DDR | Host link | Price |
 |---|---|---|---|---|---|---|
-| Sipeed Tang Mega 138K Pro | Gowin GW5AST-138 (138K LUT4, 298 multipliers, 6.1 Mb BRAM) | DDR3, 32-bit, 1333 MT/s, 1 GB, soldered | 5.3 → none | Apicula: initial support, no HCLK, so no open DDR PHY. LiteX's DDR3 target for it uses the Gowin toolchain | PCIe 3.0 x4, GbE, 2× SFP+ | about US$175–240, easy to buy in China |
+| Sipeed Tang Mega 138K Pro | Gowin GW5AST-138 (138K LUT4, 298 multipliers, 6.1 Mb BRAM) | DDR3, 32-bit, 1 GB, soldered; 800 MT/s by Gowin's data sheet (Sipeed's page says 1333) | 3.2 → none | Apicula: initial support, no HCLK, so no open DDR PHY. LiteX's DDR3 target for it uses the Gowin toolchain | PCIe 3.0 x4, GbE, 2× SFP+ | about US$175–240, easy to buy in China |
 | Sipeed Tang Mega 60K / Tang Console | GW5AT-60 (60K LUT4, 118 multipliers) | DDR3, 1 chip, 1100 MT/s, 512 MB | 2.2 → none | Apicula: very simple designs only; no open DDR | USB 3.0 (CH569 bridge), PCIe x1, GbE | about US$100–150† |
 | Sitlinv STLV7325 | Xilinx XC7K325T | DDR3 SO-DIMM slot, 64-bit, 1 GB stick | 12.8 → 1.6 | openXC7 ships a LiteX DDR demo for this board, cut to 16 bits; a full 64-bit build on a KC705 (same FPGA) failed memtest. Experimental | 2× GbE (RGMII), PCIe x4 (needs GTX, not in the open flow) | about US$250–400† |
 | Sitlinv XC7K420T | Xilinx XC7K420T | DDR3, two 64-bit banks, soldered | 25.6 → 3.2 | The only open DDR build in openXC7's CI (32 bits at 800 MT/s), built but not tested on hardware. Experimental | UART only in the open flow (PCIe, SFP, SATA need GTX) | under US$170 in 2019† ; possibly refurbished chips |
@@ -42,8 +42,8 @@ from the sources below.
 
 Tokens per second at these bandwidths (upper bounds): a 1B-parameter INT4 model
 is about 0.5 GB per token, so 1.6 GB/s gives about 3 tokens/s, 3.2 GB/s about
-6, 5.3 GB/s about 10, 316 GB/s several hundred if compute keeps up. A 100M-parameter INT8 model at
-1.6 GB/s gives about 16.
+6, 316 GB/s several hundred if compute keeps up. A 100M-parameter INT8 model at
+1.6 GB/s gives about 16, at 3.2 GB/s about 32.
 
 ### Measured on a GPU: generation follows bandwidth down to 4 bits
 
@@ -84,8 +84,9 @@ times tokens per second, the weights read once per token.
   open DDR support (openXC7 + LiteDRAM on a Kintex-7 board). That is 8–16 times
   the Tang Nano 20K, far below the Mac's own memory.
 - **With vendor tools on the owner's Linux machine: Tang Mega 138K Pro.** DDR3
-  at 3.2 GB/s with Gowin's DDR3 IP (the chips' 1333 MT/s would be 5.3 GB/s,
-  but the IP stops at 800 MT/s; see below) and PCIe 3.0 x4, the same vendor as the current board, cheap and
+  at 3.2 GB/s (800 MT/s, the rate Gowin's data sheet gives for this FPGA and
+  the most its DDR3 IP accepts; Sipeed's page says 1333 MT/s, which would be
+  5.3 GB/s; see below) and PCIe 3.0 x4, the same vendor as the current board, cheap and
   easy to buy in China. LiteX already supports its DDR3 and PCIe with the Gowin
   toolchain. Buy the Pro: the cheaper Dock was not checked for DDR3.
 - **Later, for bandwidth near a GPU's: Alveo U50** (HBM2, Vivado on Linux).
@@ -124,7 +125,14 @@ licence feature was asked for):
   registers and 16 block RAMs.
 - **Its memory clock is limited to 100–400 MHz on this device** (533 and
   666 are refused: "Valid value is (100,400)"), which is 800 MT/s: **3.2 GB/s,
-  not the 5.3 GB/s of the chips' 1333 MT/s.** Every DDR3 example in Sipeed's
+  not the 5.3 GB/s of the chips' 1333 MT/s.** The limit is the same for
+  every GW5AST-138 and GW5AT-138 part tried (device versions B and C, speed
+  grades C1/I0 and C2/I1), and the clock ratio can only be 1:4. It is the
+  device's specification, not only the IP's: the GW5AST data sheet
+  (DS1239-1.0.3E) lists DDR3 at 800 Mbps; its "SSTL15 1333 Mbps" is the
+  rate of the I/O standard. The GW5AT-60 is faster per pin (1100 Mbps in
+  DS981-1.1.3E, and the IP accepts up to 550 MHz for it), but the Tang Mega
+  60K's single 16-bit chip still gives 2.2 GB/s. Every DDR3 example in Sipeed's
   repository for the board runs at 400 MHz. The user side is a 100 MHz clock
   with 256 data bits a cycle (`rd_data[255:0]`, a 29-bit address,
   `cmd_ready` / `cmd_en`).
@@ -141,9 +149,14 @@ licence feature was asked for):
 
 Not checked: anything on a board (calibration, reading back what was
 written); the PCIe IP (`PCIe_SGDMA` is in the installation); regenerating the
-PLL, which the build above took from Sipeed's files for device version B;
-whether the `DDR3_PHY` IP with a controller of our own may run faster than
-400 MHz. Sipeed's two pages disagree on the device version: the IDE page
+PLL, which the build above took from Sipeed's files for device version B.
+There is no faster vendor path: the `DDR3_PHY` IP in the installation is
+marked deprecated and is offered only for the GW2A family ("No IP matching
+ddr3phy is accessible" for this part). A PHY of our own from the I/O
+primitives (the 1:8 input gearbox is specified to 1500 Mbps) would run
+DDR3 outside the data sheet's 800 Mbps; LiteDRAM has one for this family,
+and LiteX's target for the board defaults to a 50 MHz system clock at 1:2,
+which is 200 MT/s. Sipeed's two pages disagree on the device version: the IDE page
 says boards from July 2025 carry the GW5AST-138C, the board's page still
 says to select B; read it off the chip. Every build needs the licence
 server, which is a service Sipeed runs.
@@ -177,6 +190,8 @@ wider address fields, INT4 weights, and a USB or PCIe host link.
 - KC705 64-bit vs 16-bit memtest: https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
 - prjoxide: https://github.com/gatecat/prjoxide
 - Gowin EDA for Linux, download address and checksum: https://aur.archlinux.org/packages/gowin-eda
+- Gowin data sheets: GW5AST, DS1239-1.0.3E, https://cdn.gowinsemi.com.cn/DS1239E.pdf; GW5AT, DS981-1.1.3E, https://cdn.gowinsemi.com.cn/DS981E.pdf
+- LiteDRAM's PHY for the family: https://github.com/enjoy-digital/litedram/blob/master/litedram/phy/gw5ddrphy.py
 - Sipeed's examples for the board (DDR3 test, pin constraints): https://github.com/sipeed/TangMega-138KPro-example
 - Sipeed wikis: https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html, https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html, https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
 - Tang Mega 138K prices: https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc, https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
