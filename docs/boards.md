@@ -1,0 +1,96 @@
+# Survey: FPGA boards with DDR for running language models
+
+[中文版](boards.zh-CN.md)
+
+Surveyed 2026-12-04. Open-source FPGA support changes quickly, so check the
+sources again before buying.
+
+## Why another board
+
+Decoding a language model token by token reads every weight once per token, so
+tokens per second are at most memory bandwidth divided by model bytes. The
+Tang Nano 20K's SDRAM gives about 0.2 GB/s and 8 MB; the character LM already
+spends half its cycles at 16 lanes waiting for weights. A model of 100M–1B
+parameters needs gigabytes per second and hundreds of megabytes, which means
+DDR3/DDR4 next to a larger FPGA, and a host link faster than the 3 Mbaud UART.
+
+Two facts shape the choice:
+
+- Bandwidth comes from the FPGA's memory interface, not from the board: a
+  board only connects the chip's DDR pins to memory chips or a slot.
+- On macOS only the open-source flow runs (Yosys + nextpnr). Vendor tools
+  (Gowin EDA, Vivado) need a Linux or Windows x86 machine, which the owner has.
+
+## Candidates
+
+"Open DDR" is whether a DDR controller runs on that part with open tools only.
+Prices marked † are estimates that were not verified; the rest of each row is
+from the sources below.
+
+| Board | FPGA | DRAM | Peak GB/s, on paper → shown in the open flow | Open toolchain and open DDR | Host link | Price |
+|---|---|---|---|---|---|---|
+| Sipeed Tang Mega 138K Pro | Gowin GW5AST-138 (138K LUT4, 298 multipliers, 6.1 Mb BRAM) | DDR3, 32-bit, 1333 MT/s, 1 GB, soldered | 5.3 → none | Apicula: initial support, no HCLK, so no open DDR PHY. LiteX's DDR3 target for it uses the Gowin toolchain | PCIe 3.0 x4, GbE, 2× SFP+ | about US$175–240, easy to buy in China |
+| Sipeed Tang Mega 60K / Tang Console | GW5AT-60 (60K LUT4, 118 multipliers) | DDR3, 1 chip, 1100 MT/s, 512 MB | 2.2 → none | Apicula: very simple designs only; no open DDR | USB 3.0 (CH569 bridge), PCIe x1, GbE | about US$100–150† |
+| Sitlinv STLV7325 | Xilinx XC7K325T | DDR3 SO-DIMM slot, 64-bit, 1 GB stick | 12.8 → 1.6 | openXC7 ships a LiteX DDR demo for this board, cut to 16 bits; a full 64-bit build on a KC705 (same FPGA) failed memtest. Experimental | 2× GbE (RGMII), PCIe x4 (needs GTX, not in the open flow) | about US$250–400† |
+| Sitlinv XC7K420T | Xilinx XC7K420T | DDR3, two 64-bit banks, soldered | 25.6 → 3.2 | The only open DDR build in openXC7's CI (32 bits at 800 MT/s), built but not tested on hardware. Experimental | UART only in the open flow (PCIe, SFP, SATA need GTX) | under US$170 in 2019† ; possibly refurbished chips |
+| QMTech XC7K325T core board | XC7K325T | DDR3, 16-bit, 256 MB | 1.6 | openXC7 LiteX DDR demo. Experimental | 100M Ethernet (daughterboard) | about US$150–250† |
+| Digilent Arty A7-100T / Nexys Video | XC7A100T / XC7A200T | DDR3(L), 16-bit, 256 / 512 MB | 1.6 | litex-boards still says to disable DDR3 with yosys+nextpnr on the Arty. Experimental | 100M Ethernet / GbE, USB 2 | about US$300 / 500–600† |
+| ButterStick | Lattice ECP5-85 | DDR3L, 16-bit, up to 1 GB | about 1.6 → about 0.6 (LiteX default clock) | Mature: nextpnr-ecp5 with LiteDRAM's ECP5 PHY is the most proven open DDR flow | USB 2.0 HS, GbE | about US$200†, hard to get in China |
+| OrangeCrab | ECP5-25/85 | DDR3L, 16-bit, 128–512 MB | about 0.6 | Mature | USB full speed only | about US$130† |
+| Lattice CertusPro-NX eval | LFCPNX | DDR4 / LPDDR4 | — | prjoxide: early investigation only. Not supported | — | — |
+| AMD Alveo U50 | Virtex UltraScale+ with HBM2 | 8 GB HBM2 | about 316 | Vivado only | PCIe Gen3 x16 | second-hand about ¥3–6k† |
+
+Tokens per second at these bandwidths (upper bounds): a 1B-parameter INT4 model
+is about 0.5 GB per token, so 1.6 GB/s gives about 3 tokens/s, 5.3 GB/s about
+10, 316 GB/s several hundred if compute keeps up. A 100M-parameter INT8 model at
+1.6 GB/s gives about 16.
+
+## Decision
+
+- **Without vendor tools**, the best is 1.6–3.2 GB/s today, on experimental
+  open DDR support (openXC7 + LiteDRAM on a Kintex-7 board). That is 8–16 times
+  the Tang Nano 20K, far below the Mac's own memory.
+- **With vendor tools on the owner's Linux machine: Tang Mega 138K Pro.** DDR3
+  at 5.3 GB/s and PCIe 3.0 x4, the same vendor as the current board, cheap and
+  easy to buy in China. LiteX already supports its DDR3 and PCIe with the Gowin
+  toolchain. Buy the Pro: the cheaper Dock was not checked for DDR3.
+- **Later, for bandwidth near a GPU's: Alveo U50** (HBM2, Vivado on Linux).
+
+To check before buying: whether Gowin's free (education) licence covers the
+GW5AST-138, or a licence has to be requested from Gowin. This was not verified.
+
+What the accelerator needs regardless of the board: compute that grows with the
+bandwidth (25 GB/s of INT4 weights is about 256 MACs a cycle at 200 MHz; it has
+8 or 16), a DDR controller, the KV cache in DRAM, a streamed layer table with
+wider address fields, INT4 weights, and a USB or PCIe host link.
+
+## Risks
+
+- Open DDR on Xilinx 7-series is experimental: openXC7's CI only proves that a
+  bitstream builds, and its Kintex DDR demos build with `--timing-allow-fail`.
+- nextpnr-xilinx does not support GTX transceivers or the PCIe block, so on
+  Kintex boards PCIe, SFP+ and SATA need Vivado; plan on Ethernet instead.
+- Open support for Gowin GW5A is early; without HCLK there is no open DDR3 PHY.
+- AliExpress Kintex boards have sparse documentation, community pinouts and
+  possibly refurbished chips.
+
+## Sources
+
+- Apicula (Gowin open support): https://github.com/YosysHQ/apicula
+- LiteX boards: https://github.com/litex-hub/litex-boards
+  - Tang Mega 138K Pro target: litex_boards/targets/sipeed_tang_mega_138k_pro.py
+  - Sitlinv XC7K420T target and platform: litex_boards/targets/sitlinv_xc7k420t.py, litex_boards/platforms/sitlinv_xc7k420t.py
+  - STLV7325 platform: litex_boards/platforms/sitlinv_stlv7325_v2.py
+  - Arty target (DDR3 with yosys+nextpnr): litex_boards/targets/digilent_arty.py
+  - ButterStick target and platform: litex_boards/targets/gsd_butterstick.py, litex_boards/platforms/gsd_butterstick.py
+  - CertusPro-NX target: litex_boards/targets/lattice_certuspro_nx_evn.py
+- openXC7: https://github.com/openXC7, toolchain installer https://github.com/openXC7/toolchain-installer, demo projects (CI matrix, `--timing-allow-fail`) https://github.com/openXC7/demo-projects, nextpnr-xilinx https://github.com/openXC7/nextpnr-xilinx
+- KC705 64-bit vs 16-bit memtest: https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
+- prjoxide: https://github.com/gatecat/prjoxide
+- Sipeed wikis: https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html, https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html, https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
+- Tang Mega 138K prices: https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc, https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
+- ButterStick: https://github.com/gregdavill/ButterStick
+- XC7K420T board discussion: https://www.eevblog.com/forum/fpga/a-xilinx-kintex-7-board-on-aliexpress/
+
+The Digilent pages refused automated access; their specifications come from the
+LiteX pin files (16-bit DQ) and from the datasheets.

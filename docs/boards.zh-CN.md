@@ -1,0 +1,70 @@
+# 调研：带 DDR、能跑语言模型的 FPGA 开发板
+
+[English](boards.md)
+
+调研日期 2026-12-04。开源 FPGA 工具链的支持情况变化很快，购买前请重新核对下面的来源。
+
+## 为什么要换板子
+
+语言模型逐个 token 生成时，每个 token 都要把所有权重读一遍，所以每秒 token 数最多是内存带宽除以模型字节数。Tang Nano 20K 的 SDRAM 约 0.2 GB/s、8 MB；字符级语言模型在 16 条通道下已经有一半的周期在等权重。1 亿到 10 亿参数的模型需要每秒几 GB 的带宽和几百 MB 的容量，也就是要在更大的 FPGA 旁边配 DDR3/DDR4，并且要有比 3 Mbaud 串口更快的主机接口。
+
+有两点决定了怎么选：
+
+- 带宽由 FPGA 的内存接口决定，而不是板子：板子只负责把芯片的 DDR 引脚连到内存颗粒或插槽。
+- macOS 上只能用开源流程（Yosys + nextpnr）。厂商工具（高云 Gowin EDA、Vivado）需要一台 x86 的 Linux 或 Windows 电脑，项目负责人有这样的电脑。
+
+## 候选板子
+
+"开源 DDR"指的是只用开源工具时，该芯片上能否跑起 DDR 控制器。标 † 的价格是估计值，未经核实；其余内容均出自下面列出的来源。
+
+| 板子 | FPGA | 内存 | 峰值 GB/s：规格 → 开源流程中已实现 | 开源工具链和开源 DDR | 主机接口 | 价格 |
+|---|---|---|---|---|---|---|
+| Sipeed Tang Mega 138K Pro | 高云 GW5AST-138（138K LUT4，298 个乘法器，6.1 Mb 块 RAM） | DDR3，32 位，1333 MT/s，1 GB，焊在板上 | 5.3 → 无 | Apicula：初步支持，没有 HCLK，因此没有开源 DDR PHY。LiteX 为它做的 DDR3 设计用的是高云工具链 | PCIe 3.0 x4、千兆网、2× SFP+ | 约 175–240 美元，国内好买 |
+| Sipeed Tang Mega 60K / Tang Console | GW5AT-60（60K LUT4，118 个乘法器） | DDR3，1 颗，1100 MT/s，512 MB | 2.2 → 无 | Apicula：只能跑很简单的设计；无开源 DDR | USB 3.0（CH569 桥接）、PCIe x1、千兆网 | 约 100–150 美元† |
+| Sitlinv STLV7325 | Xilinx XC7K325T | DDR3 SO-DIMM 插槽，64 位，配 1 GB 内存条 | 12.8 → 1.6 | openXC7 为这块板子提供了 LiteX DDR 演示，但只用了 16 位；有人在同款芯片的 KC705 上跑全 64 位，内存测试失败。实验性质 | 2× 千兆网（RGMII）、PCIe x4（需要 GTX，开源流程不支持） | 约 250–400 美元† |
+| Sitlinv XC7K420T | Xilinx XC7K420T | DDR3，两组 64 位，焊在板上 | 25.6 → 3.2 | openXC7 CI 中唯一的开源 DDR 构建（32 位，800 MT/s），只验证能构建，没有上板测试。实验性质 | 开源流程下只有串口（PCIe、SFP、SATA 需要 GTX） | 2019 年低于 170 美元†；芯片可能是翻新的 |
+| QMTech XC7K325T 核心板 | XC7K325T | DDR3，16 位，256 MB | 1.6 | openXC7 有 LiteX DDR 演示。实验性质 | 百兆网（在底板上） | 约 150–250 美元† |
+| Digilent Arty A7-100T / Nexys Video | XC7A100T / XC7A200T | DDR3(L)，16 位，256 / 512 MB | 1.6 | litex-boards 仍注明 Arty 用 yosys+nextpnr 时要关闭 DDR3。实验性质 | 百兆网 / 千兆网，USB 2 | 约 300 / 500–600 美元† |
+| ButterStick | Lattice ECP5-85 | DDR3L，16 位，最多 1 GB | 约 1.6 → 约 0.6（LiteX 默认时钟） | 成熟：nextpnr-ecp5 加 LiteDRAM 的 ECP5 PHY，是验证最充分的开源 DDR 流程 | USB 2.0 高速、千兆网 | 约 200 美元†，国内难买 |
+| OrangeCrab | ECP5-25/85 | DDR3L，16 位，128–512 MB | 约 0.6 | 成熟 | 只有 USB 全速 | 约 130 美元† |
+| Lattice CertusPro-NX 评估板 | LFCPNX | DDR4 / LPDDR4 | — | prjoxide：只有早期研究。不支持 | — | — |
+| AMD Alveo U50 | 带 HBM2 的 Virtex UltraScale+ | 8 GB HBM2 | 约 316 | 只能用 Vivado | PCIe Gen3 x16 | 二手约 3–6 千元† |
+
+按这些带宽估算每秒 token 数（上限）：10 亿参数的 INT4 模型每个 token 约读 0.5 GB，所以 1.6 GB/s 约 3 token/s，5.3 GB/s 约 10，316 GB/s 在算力跟得上时可到几百。1 亿参数的 INT8 模型在 1.6 GB/s 下约 16 token/s。
+
+## 结论
+
+- **不用厂商工具**，目前最好是 1.6–3.2 GB/s，而且依赖实验性质的开源 DDR 支持（Kintex-7 板子上的 openXC7 + LiteDRAM）。这是 Tang Nano 20K 的 8–16 倍，但远低于 Mac 自身的内存带宽。
+- **在项目负责人的 Linux 电脑上用厂商工具：选 Tang Mega 138K Pro。** DDR3 5.3 GB/s，PCIe 3.0 x4，和现在的板子同一家厂商，便宜，国内好买。LiteX 已经支持它的 DDR3 和 PCIe（用高云工具链）。要买 Pro 版：更便宜的 Dock 版有没有 DDR3 没有核实。
+- **以后想要接近显卡的带宽：Alveo U50**（HBM2，在 Linux 上用 Vivado）。
+
+购买前要确认：高云免费的教育版许可证是否覆盖 GW5AST-138，还是需要向高云申请许可证。这一点没有核实。
+
+无论用哪块板子，加速器本身都需要：算力随带宽一起扩大（25 GB/s 的 INT4 权重在 200 MHz 下约需每周期 256 次乘加，现在是 8 或 16 次）、DDR 控制器、KV 缓存放进 DRAM、流式加载的层表和更宽的地址字段、INT4 权重，以及 USB 或 PCIe 主机接口。
+
+## 风险
+
+- Xilinx 7 系列上的开源 DDR 属于实验性质：openXC7 的 CI 只证明比特流能构建出来，它的 Kintex DDR 演示都带 `--timing-allow-fail` 构建。
+- nextpnr-xilinx 不支持 GTX 收发器和 PCIe 硬核，所以 Kintex 板子上的 PCIe、SFP+、SATA 都要用 Vivado；主机接口只能考虑以太网。
+- 高云 GW5A 的开源支持还处于早期；没有 HCLK 就没有开源的 DDR3 PHY。
+- 速卖通上的 Kintex 板子文档少，引脚定义来自社区，芯片可能是翻新的。
+
+## 来源
+
+- Apicula（高云开源支持）：https://github.com/YosysHQ/apicula
+- LiteX 板级支持：https://github.com/litex-hub/litex-boards
+  - Tang Mega 138K Pro：litex_boards/targets/sipeed_tang_mega_138k_pro.py
+  - Sitlinv XC7K420T：litex_boards/targets/sitlinv_xc7k420t.py、litex_boards/platforms/sitlinv_xc7k420t.py
+  - STLV7325：litex_boards/platforms/sitlinv_stlv7325_v2.py
+  - Arty（yosys+nextpnr 下的 DDR3）：litex_boards/targets/digilent_arty.py
+  - ButterStick：litex_boards/targets/gsd_butterstick.py、litex_boards/platforms/gsd_butterstick.py
+  - CertusPro-NX：litex_boards/targets/lattice_certuspro_nx_evn.py
+- openXC7：https://github.com/openXC7，工具链安装器 https://github.com/openXC7/toolchain-installer，演示项目（CI 矩阵、`--timing-allow-fail`）https://github.com/openXC7/demo-projects，nextpnr-xilinx https://github.com/openXC7/nextpnr-xilinx
+- KC705 64 位与 16 位内存测试：https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
+- prjoxide：https://github.com/gatecat/prjoxide
+- Sipeed 文档：https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html、https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html、https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
+- Tang Mega 138K 价格：https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc、https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
+- ButterStick：https://github.com/gregdavill/ButterStick
+- XC7K420T 板子讨论：https://www.eevblog.com/forum/fpga/a-xilinx-kintex-7-board-on-aliexpress/
+
+Digilent 的网页拒绝自动访问；它们的规格来自 LiteX 的引脚文件（16 位 DQ）和数据手册。
