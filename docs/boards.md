@@ -45,6 +45,39 @@ is about 0.5 GB per token, so 1.6 GB/s gives about 3 tokens/s, 5.3 GB/s about
 10, 316 GB/s several hundred if compute keeps up. A 100M-parameter INT8 model at
 1.6 GB/s gives about 16.
 
+### Measured on a GPU: generation follows bandwidth down to 4 bits
+
+On 2026-12-05 llama.cpp (commit 7a7142b, Vulkan backend) ran Qwen2.5-3B-Instruct
+(3.4B parameters, Qwen's own GGUF files) on the owner's 2017 MacBook Pro under
+Ubuntu, all layers on its AMD Radeon Pro 560 (4 GB GDDR5, about 80 GB/s on
+paper, no integer dot-product instructions). Speed is `llama-bench`'s 128-token
+generation; perplexity is `llama-perplexity` on wikitext-2's test set, 512-token
+context, the first 64 chunks (lower is better). GB/s read is the file size
+times tokens per second, the weights read once per token.
+
+| Weights | File | Tokens/s | GB/s read | Perplexity | Against 8-bit |
+|---|---|---|---|---|---|
+| 8-bit (Q8_0) | 3.36 GiB | 18.6 | about 67 | 8.68 ± 0.18 | — |
+| 4-bit (Q4_K_M) | 1.95 GiB | 28.7 | about 60 | 8.91 ± 0.18 | +2.7% |
+| 3-bit (Q3_K_M) | 1.60 GiB | 24.7 | about 42 | 9.44 ± 0.20 | +8.8% |
+| 2-bit (Q2_K) | 1.28 GiB | 28.5 | about 39 | 13.05 ± 0.29 | +50% |
+
+- From 8 to 4 bits generation is bound by memory bandwidth: both read near the
+  card's bandwidth, and halving the bytes gave 54% more tokens a second for
+  2.7% higher perplexity. The same holds for this accelerator: `charlm4` is
+  3 points less accurate than 8-bit and waits for weights 1.7% of the time
+  instead of 54%.
+- Below 4 bits the GPU no longer fills its bandwidth: unpacking 2- and 3-bit
+  weights costs more than reading them, so they are no faster, and much less
+  accurate. 4 bits is the best point here.
+- The accelerator does not pay that cost at 4 bits: a nibble is sign-extended
+  into the same 8-bit multipliers. Below 4 bits it would need unpacking logic
+  that keeps up with the bandwidth.
+- The 8-bit file nearly fills the 4 GB card (llama.cpp warned that it could
+  not fit its parameters), so its speed may be slightly low. Perplexity does
+  not depend on that.
+- The same card on the CPU alone (4 threads, 4-bit): 6.8 tokens/s.
+
 ## Decision
 
 - **Without vendor tools**, the best is 1.6–3.2 GB/s today, on experimental
