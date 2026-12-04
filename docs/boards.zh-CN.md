@@ -38,7 +38,16 @@
 - **在项目负责人的 Linux 电脑上用厂商工具：选 Tang Mega 138K Pro。** DDR3 5.3 GB/s，PCIe 3.0 x4，和现在的板子同一家厂商，便宜，国内好买。LiteX 已经支持它的 DDR3 和 PCIe（用高云工具链）。要买 Pro 版：更便宜的 Dock 版有没有 DDR3 没有核实。
 - **以后想要接近显卡的带宽：Alveo U50**（HBM2，在 Linux 上用 Vivado）。
 
-许可证：Sipeed 文档里这块板子的页面（2026-11-09 的版本）写明，高云 EDA 免费的教育版不支持它，需要 V1.9.9 或更新的商业版，并要有许可证。同一页列出了 Sipeed 的浮动许可证服务器。购买前先在 Linux 电脑上装好商业版，确认能从其中一台服务器拿到许可证；这一点还没有试过。
+许可证：Sipeed 文档里这块板子的页面（2026-11-09 的版本）写明，高云 EDA 免费的教育版不支持它，需要 V1.9.9 或更新的商业版，并要有许可证。同一页列出了 Sipeed 的浮动许可证服务器。
+
+2026-12-05 在 Linux 电脑（Ubuntu 24.04）上做了检查，此时还没有买板子：
+
+- Linux 商业版 V1.9.12.04 不用登录就能下载（966 MB；地址和校验值见"来源"里的 Arch 软件包）。
+- 服务器写在 `IDE/bin/gwlicense.ini` 里：`[license]` 和 `lic="gowinlic.sipeed.com:10559"`。这个域名和 106.55.34.119 的 10559 端口能连上；Sipeed 页面上的第一台服务器 45.33.107.56 没有响应。
+- 一个驱动单个输出的计数器，器件选 `GW5AST-LV138FPG676AC1/I0`、器件版本 C，用 95 秒走完综合、布局布线和比特流生成（`gw_sh` 加 Tcl 脚本）。把许可证指向一个没有服务的地址，同样的运行停在 "License verification failed"，所以构建确实依赖这台服务器。
+- 没有显示器时 `gw_sh` 需要 `QT_QPA_PLATFORM=offscreen`；在 Ubuntu 24.04 上还需要 `LD_PRELOAD=/lib/x86_64-linux-gnu/libfreetype.so.6`，因为工具自带的 libfreetype 对系统的 fontconfig 来说太旧。
+
+没有检查：生成 DDR3 和 PCIe 的 IP（安装包里有 `DDR3`、`DDR3_PHY` 和 `PCIe_SGDMA`），它们可能需要单独的许可证特性。Sipeed 的两个页面对器件版本说法不一：IDE 页面说 2025 年 7 月起的板子用 GW5AST-138C，板子的页面仍写选 B；以芯片上的丝印为准。每次构建都要用到许可证服务器，而它是 Sipeed 运营的服务。
 
 无论用哪块板子，加速器本身都需要：算力随带宽一起扩大（25 GB/s 的 INT4 权重在 200 MHz 下约需每周期 256 次乘加，现在是 8 或 16 次）、DDR 控制器、KV 缓存放进 DRAM、流式加载的层表和更宽的地址字段、INT4 权重，以及 USB 或 PCIe 主机接口。
 
@@ -62,6 +71,7 @@
 - openXC7：https://github.com/openXC7，工具链安装器 https://github.com/openXC7/toolchain-installer，演示项目（CI 矩阵、`--timing-allow-fail`）https://github.com/openXC7/demo-projects，nextpnr-xilinx https://github.com/openXC7/nextpnr-xilinx
 - KC705 64 位与 16 位内存测试：https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
 - prjoxide：https://github.com/gatecat/prjoxide
+- 高云 EDA Linux 版的下载地址和校验值：https://aur.archlinux.org/packages/gowin-eda
 - Sipeed 文档：https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html、https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html、https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
 - Tang Mega 138K 价格：https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc、https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
 - ButterStick：https://github.com/gregdavill/ButterStick

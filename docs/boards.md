@@ -59,9 +59,33 @@ is about 0.5 GB per token, so 1.6 GB/s gives about 3 tokens/s, 5.3 GB/s about
 Licence: Sipeed's wiki page for the board (version of 2026-11-09) says the
 education (free) edition of Gowin EDA does not support it; it needs the
 commercial edition, V1.9.9 or newer, with a licence. The same page lists
-Sipeed's floating licence servers. Before buying, install the commercial
-edition on the Linux machine and check that it gets a licence from one of
-them; that was not tried yet.
+Sipeed's floating licence servers.
+
+Checked on 2026-12-05 on the Linux machine (Ubuntu 24.04), before buying:
+
+- The commercial edition V1.9.12.04 for Linux downloads without a login
+  (966 MB; the address and checksum are in the Arch package listed under
+  Sources).
+- `IDE/bin/gwlicense.ini` names the server:
+  `[license]` and `lic="gowinlic.sipeed.com:10559"`. That name and
+  106.55.34.119 accept connections on port 10559; 45.33.107.56, the first
+  server on Sipeed's page, did not answer.
+- A counter driving one output, for `GW5AST-LV138FPG676AC1/I0` with device
+  version C, went through synthesis, place and route and bitstream
+  generation in 95 seconds (`gw_sh` with a Tcl script). With the licence
+  pointed at an address where nothing listens, the same run stops at
+  "License verification failed", so the build does depend on the server.
+- Without a display `gw_sh` needs `QT_QPA_PLATFORM=offscreen`, and on
+  Ubuntu 24.04 `LD_PRELOAD=/lib/x86_64-linux-gnu/libfreetype.so.6`, because
+  the libfreetype shipped with the tool is too old for the system's
+  fontconfig.
+
+Not checked: generating the DDR3 and PCIe IP (`DDR3`, `DDR3_PHY` and
+`PCIe_SGDMA` are in the installation), which may need licence features of
+their own. Sipeed's two pages disagree on the device version: the IDE page
+says boards from July 2025 carry the GW5AST-138C, the board's page still
+says to select B; read it off the chip. Every build needs the licence
+server, which is a service Sipeed runs.
 
 What the accelerator needs regardless of the board: compute that grows with the
 bandwidth (25 GB/s of INT4 weights is about 256 MACs a cycle at 200 MHz; it has
@@ -91,6 +115,7 @@ wider address fields, INT4 weights, and a USB or PCIe host link.
 - openXC7: https://github.com/openXC7, toolchain installer https://github.com/openXC7/toolchain-installer, demo projects (CI matrix, `--timing-allow-fail`) https://github.com/openXC7/demo-projects, nextpnr-xilinx https://github.com/openXC7/nextpnr-xilinx
 - KC705 64-bit vs 16-bit memtest: https://gist.github.com/hansemro/5f48f4098e59f9db2e34ae25cb0b6ecd
 - prjoxide: https://github.com/gatecat/prjoxide
+- Gowin EDA for Linux, download address and checksum: https://aur.archlinux.org/packages/gowin-eda
 - Sipeed wikis: https://wiki.sipeed.com/hardware/en/tang/tang-mega-138k/mega-138k-pro.html, https://wiki.sipeed.com/hardware/en/tang/tang-mega-60k/mega-60k.html, https://wiki.sipeed.com/hardware/en/tang/tang-console/mega-console.html
 - Tang Mega 138K prices: https://cnx-software.com/2023/10/01/sipeed-tang-mega-138k-pro-dock-features-gowin-gw5ast-fpga-risc-v-soc, https://www.cnx-software.com/2024/06/28/sipeed-tang-mega-138k-dock-is-a-lower-cost-gowin-gw5ast-fpga-risc-v-development-board/
 - ButterStick: https://github.com/gregdavill/ButterStick
