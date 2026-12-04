@@ -446,6 +446,27 @@ SDRAM 的读数据在 54 MHz 下于 READ 命令之后 2.5 个周期（下降沿�
 
 构建时把块 RAM 限制在 18 位数据宽度。用 36 位单端口模式时，nextpnr 会对每一块这样的 RAM 报保持时间违例，而且与布局无关；这些违例是真实存在还是时序模型的问题，目前没有定论。
 
+## 在显卡上运行编译好的网络
+
+`gpu/` 用 Vulkan 计算着色器在显卡上运行编译好的网络。它读的就是测试平台和 FPGA 构建所读的那些存储镜像（`cfg.hex`、`weights.hex`、`params.hex`、`act.hex`、`buf<a..d>.hex`、`images.hex`、`tokpos.hex`），并把每一个 logit 和 `golden_logits.hex` 比对。`gpu/layer.comp` 每次 dispatch 执行一条层描述符，做法和 RTL 一样（步骤与 `tests/test_compiler.py` 里的 `hardware_run` 相同）：按描述符的地址字段遍历窗口，8 位和 4 位权重或来自缓冲区的 w 操作数，转置用的单位矩阵，带残差的重量化，激活查找表，softmax、LayerNorm 和 RMSNorm，最大池化，以及按 `dst_pstride` 间隔写进四个缓冲区的输出。和硬件一样，它按顺序运行各个输入，从不清空缓冲区，所以解码器的 KV 缓存会延续下去。需要 Linux、Vulkan 驱动、`glslc`、`g++` 和 `libvulkan-dev`：
+
+```bash
+make gpu-run NET=build/charlm4      # GPU_N=<个数> 只跑前几个输入
+```
+
+2026-12-05 在 AMD Radeon Pro 560（2017 年笔记本的显卡）上，下面每个网络的每一个 logit 都和黄金模型一致，因此也和 RTL 一致：MNIST CNN、MLP 和 `stress`（各 10,000 张图），LeNet-5（10,000 张），CIFAR-10 CNN、残差网络和 vision transformer（各 32 张），`restest`、`signtest`、`attntest`、`smtest`、`lntest`、`vittest`、`normtest`、`w4test`（各 200 个），`lmtest`（208 个 token），`lmptest`，两个字符级语言模型（各 640 个 token），diffusion transformer（208 个去噪步，212,992 个 logit），以及 16 条通道下的 MNIST CNN、`restest`、`vittest`、`w4test` 和 4 位语言模型。其中五个在这台笔记本的 Intel HD Graphics 630 上结果也一样。为了确认比对真能抓住错误，在着色器的副本里故意放了 19 处错误（舍入、残差的移位、半字节顺序、KV 缓存的位置、因果掩码、softmax 和 LayerNorm 的算术、单位矩阵、有符号输出、填充等）；16 处让对应的网络失败。其余三处：一处不可能改变结果（只在乘数为 0 时才用到的移位），两处没有任何网络用到：对填充区域的最大池化，以及一层最后一个通道之后的零字节。
+
+| 网络 | 显卡，每个输入 | 板子，54 MHz，8 条通道 |
+|---|---|---|
+| MNIST CNN | 1.0 ms | 0.16 ms |
+| LeNet-5 | 1.6 ms | 1.5 ms |
+| 字符级语言模型，4 位权重 | 每个字符 4.9 ms | 0.38 ms |
+| Diffusion transformer | 每步 7.0 ms | 24 ms |
+| Vision transformer | 7.1 ms | 21 ms |
+| CIFAR-10 残差网络 | 4.0 ms | 40 ms |
+
+这个执行器是为逐位一致写的，不是为速度：每个输出字节一个线程，整个窗口在循环里算，每层一次 dispatch，每个输入等一次，在这块显卡上每个输入约 0.7 ms，再加每层 0.1 ms。小网络在板子上更快；大网络在显卡上已经快 3 到 10 倍，所以当 RTL 仿真要跑几个小时的时候，它可以很快地对编译好的网络再做一次核对。
+
 ## 架构
 
 ```mermaid
@@ -533,6 +554,7 @@ flowchart LR
 - `tb/tb_nn_accel.sv`：自检测试平台。
 - `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型。
 - `tools/host.py`：串口接口的主机端。
+- `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
 
 ## 运行
 
@@ -555,6 +577,7 @@ make fpga-load     # 把比特流载入 SRAM（断电丢失）
 make fpga-flash    # 把比特流写入板上的闪存
 make fpga-flash-data  # 把权重和 FLASH_IMAGES 张测试图写入闪存 4 MB 处
 make flash-sim     # SPI 闪存读取器配合闪存模型仿真
+make gpu-run NET=build/cnn   # 在显卡上运行编译好的网络（Linux，Vulkan）
 
 python tools/host.py --port <串口设备> ping
 python tools/host.py --port <串口设备> run --n 10000

@@ -871,6 +871,58 @@ The build restricts block RAMs to 18-bit data. In the 36-bit single-port mode
 nextpnr reports hold violations on every such block, for every placement;
 whether those are real or a timing-model artifact is not established.
 
+## Running a compiled network on a GPU
+
+`gpu/` runs a compiled network on a GPU through Vulkan compute, from the same
+memory images the testbench and the FPGA build read (`cfg.hex`, `weights.hex`,
+`params.hex`, `act.hex`, `buf<a..d>.hex`, `images.hex`, `tokpos.hex`), and
+checks every logit against `golden_logits.hex`. `gpu/layer.comp` executes one
+layer descriptor per dispatch the way the RTL does (the same steps as
+`hardware_run` in `tests/test_compiler.py`): the window walk from the
+descriptor's address fields, 8- and 4-bit weights or a w operand from a
+buffer, the identity of a transpose, requantization with the shortcut, the
+activation tables, softmax, LayerNorm and RMSNorm, max pooling, and outputs
+written `dst_pstride` apart into four buffers. Like the hardware it runs the
+inputs in order and never clears the buffers, so a decoder's KV caches carry
+over. It needs Linux with a Vulkan driver, `glslc`, `g++` and `libvulkan-dev`:
+
+```bash
+make gpu-run NET=build/charlm4      # GPU_N=<count> for the first inputs only
+```
+
+On 2026-12-05, on an AMD Radeon Pro 560 (a 2017 laptop GPU), every network
+below gave every logit of the golden model, and so of the RTL: the MNIST CNN,
+MLP and `stress` (10,000 images each), LeNet-5 (10,000), the CIFAR-10 CNN,
+residual network and vision transformer (32 each), `restest`, `signtest`,
+`attntest`, `smtest`, `lntest`, `vittest`, `normtest`, `w4test` (200 each),
+`lmtest` (208 tokens), `lmptest`, both character-level language models (640
+tokens each), the diffusion transformer (208 denoising steps, 212,992
+logits), and at 16 lanes the MNIST CNN, `restest`, `vittest`, `w4test` and
+the 4-bit language model. Five of them gave the same on the laptop's Intel HD
+Graphics 630. To check that the comparison catches errors, 19 deliberate
+mistakes were put into copies of the shader (rounding, the shortcut's shift,
+the nibble order, a KV cache's position, the causal mask, softmax and
+LayerNorm arithmetic, the identity, linear outputs, padding, ...); 16 failed
+their network. Of the other three, one cannot change a result (a shift used
+only when the multiplier is 0), and two are not reached by any network: max
+pooling over padding, and the zero bytes after a layer's last channel.
+
+| Network | GPU, per input | Board at 54 MHz, 8 lanes |
+|---|---|---|
+| MNIST CNN | 1.0 ms | 0.16 ms |
+| LeNet-5 | 1.6 ms | 1.5 ms |
+| Character LM, 4-bit weights | 4.9 ms per character | 0.38 ms |
+| Diffusion transformer | 7.0 ms per step | 24 ms |
+| Vision transformer | 7.1 ms | 21 ms |
+| Residual CIFAR-10 network | 4.0 ms | 40 ms |
+
+The executor is written for exactness, not speed: one thread per output
+byte, the whole window in a loop, one dispatch per layer and a wait for every
+input, about 0.7 ms per input plus 0.1 ms per layer on this GPU. Small
+networks are faster on the board; the large ones are already 3 to 10 times
+faster on the GPU, which makes it a quick second check of a compiled network
+when the RTL simulation would take hours.
+
 ## Architecture
 
 ```mermaid
@@ -1046,6 +1098,9 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `fpga/` — Tang Nano 20K demo, UART, build script and gate-level simulation
   models.
 - `tools/host.py` — host side of the UART interface.
+- `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
+  descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
+  images and compares every logit.
 
 ## Run
 
@@ -1069,6 +1124,7 @@ make fpga-load     # load the bitstream into SRAM (lost at power-off)
 make fpga-flash    # write the bitstream to the board's flash
 make fpga-flash-data  # weights and FLASH_IMAGES test images to the flash, at 4 MB
 make flash-sim     # SPI flash reader with the flash model
+make gpu-run NET=build/cnn   # the compiled network on a GPU (Linux, Vulkan)
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000

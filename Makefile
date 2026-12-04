@@ -17,7 +17,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -156,6 +156,24 @@ dit:
 	$(PY) tools/compile.py examples/mnist_dit.onnx --out build/dit$(LSUF) --lanes $(LANES) \
 	    --calib examples/mnist_dit_calib.npz --test examples/mnist_dit_test.npz \
 	    --n-test 8 --diffusion 10
+
+# --- GPU executor (Linux: Vulkan, glslc, g++, libvulkan-dev) --------------
+# Runs a compiled network's memory images on a GPU, layer descriptor by layer
+# descriptor, and checks every logit against golden_logits.hex, e.g.
+# `make gpu-run NET=build/charlm4` (GPU_N=<count> runs only the first inputs).
+GPU_N ?=
+gpu: build/gpu/suanpan_gpu build/gpu/layer.spv
+
+build/gpu/layer.spv: gpu/layer.comp
+	@mkdir -p build/gpu
+	glslc --target-env=vulkan1.1 -O $< -o $@
+
+build/gpu/suanpan_gpu: gpu/suanpan_gpu.cpp
+	@mkdir -p build/gpu
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -o $@ $< -lvulkan
+
+gpu-run: gpu
+	build/gpu/suanpan_gpu $(NET) $(if $(GPU_N),--n $(GPU_N))
 
 # --- Tang Nano 20K demo (needs the OSS CAD Suite on PATH) -----------------
 FPGA_TOP := fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv

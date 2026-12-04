@@ -1,0 +1,255 @@
+#version 450
+// One layer of the accelerator's layer table, executed on a GPU the way the
+// RTL does it (see hardware_run in tests/test_compiler.py, which this
+// mirrors): the window walk from the descriptor's address fields, the w
+// operand from the weight memory (8- or 4-bit) or a buffer, the identity for
+// `eye`, requantization with the shortcut, the activation tables, softmax,
+// LayerNorm / RMSNorm, max pooling, and outputs written dst_pstride apart,
+// into four activation buffers of A words of P lanes. Every value is an
+// integer; the results must equal nnc.golden bit for bit.
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+// The descriptor's fields, in CFG_FIELDS order (model/nnc.py); suanpan_gpu.cpp
+// writes NF ints per layer.
+#define KW 0
+#define KH 1
+#define RD_WORDS 2
+#define PIX_STEP 3
+#define ROW_STEP 4
+#define STEP_X 5
+#define STEP_Y 6
+#define CAUSAL 7
+#define ORG 8
+#define KV 9
+#define KVT 10
+#define RMS 11
+#define ACT 12
+#define ACT_SEL 13
+#define IN_W 14
+#define IN_H 15
+#define PAD 16
+#define STRIDE 17
+#define OUT_W 18
+#define OUT_H 19
+#define OUT_CH 20
+#define W_BASE 21
+#define B_BASE 22
+#define POOL 23
+#define LAST 24
+#define SRC_BUF 25
+#define DST_BUF 26
+#define SKIP_BUF 27
+#define SKIP_EN 28
+#define SKIP_MULT 29
+#define LIN 30
+#define WSRC_EN 31
+#define WSRC_BUF 32
+#define W_CSTRIDE 33
+#define EYE 34
+#define DST_BASE 35
+#define DST_PSTRIDE 36
+#define SKIP_BASE 37
+#define SMAX 38
+#define SM_SHIFT 39
+#define LN 40
+#define W4 41
+#define NF 48
+
+layout(std430, binding = 0) buffer Bufs { int bufs[]; };        // 4 x A x P bytes
+layout(std430, binding = 1) readonly buffer W { uint wb[]; };    // weight bytes
+layout(std430, binding = 2) readonly buffer Prm { uint64_t prm[]; };
+layout(std430, binding = 3) readonly buffer Lay { int lay[]; };
+layout(std430, binding = 4) readonly buffer Act { int act[]; };  // table bytes
+layout(std430, binding = 5) buffer Logits { int64_t logits[]; };
+// [0] tok_pos, [1] P, [2] A (a power of two), [3] weight words, [16..47] EXP2
+layout(std430, binding = 6) readonly buffer State { int st[]; };
+
+layout(push_constant) uniform PC { int layer; } pc;
+
+int P, A, base;
+
+int F(int i) { return lay[base + i]; }
+
+int bidx(int buf, int addr, int lane) {
+    return (buf * A + (addr & (A - 1))) * P + lane;  // addresses wrap at A
+}
+
+int rd(int buf, int addr, int lane) { return bufs[bidx(buf, addr, lane)]; }
+
+void wr(int buf, int addr, int lane, int v) { bufs[bidx(buf, addr, lane)] = v; }
+
+int sext8(uint b) { return int(b) - (b > 127u ? 256 : 0); }
+
+uint64_t isqrt64(uint64_t n) {
+    uint64_t r = 0ul, bit = 1ul << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0ul) {
+        if (n >= r + bit) { n -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+int bitlen(uint64_t v) {
+    int n = 0;
+    while (v != 0ul) { v >>= 1; n++; }
+    return n;
+}
+
+// d * 2^-x for a row's softmax entry (0 when masked)
+int64_t sm_e(int d, bool live) {
+    int t = (d * F(SKIP_MULT)) >> F(SM_SHIFT);
+    int n = t >> 5;
+    if (!live || n >= 16) return 0l;
+    return int64_t(st[16 + (t & 31)] >> n);
+}
+
+void softmax_row(int r) {
+    int len = F(RD_WORDS) * P, org = F(ORG) + r * F(STEP_X), tpos = st[0];
+    bool causal = F(CAUSAL) != 0;
+    int m = -1000;
+    for (int c = 0; c < len; c++)
+        if (!causal || c <= r + tpos) m = max(m, rd(F(SRC_BUF), org + c / P, c % P));
+    int64_t sum = 0l;
+    for (int c = 0; c < len; c++)
+        sum += sm_e(m - rd(F(SRC_BUF), org + c / P, c % P), !causal || c <= r + tpos);
+    int64_t rr = (int64_t(127) << 31) / sum;
+    for (int c = 0; c < len; c++) {
+        int64_t e = sm_e(m - rd(F(SRC_BUF), org + c / P, c % P), !causal || c <= r + tpos);
+        int y = int((e * rr + (int64_t(1) << 30)) >> 31);
+        wr(F(DST_BUF), F(DST_BASE) + r * F(DST_PSTRIDE) + c / P, c % P, y);
+    }
+}
+
+void layernorm_row(int r) {
+    int c = F(RD_WORDS) * P, org = F(ORG) + r * F(STEP_X);
+    int64_t s1 = 0l, s2 = 0l;
+    for (int i = 0; i < c; i++) {
+        int64_t v = int64_t(rd(F(SRC_BUF), org + i / P, i % P));
+        s1 += v;
+        s2 += v * v;
+    }
+    if (F(RMS) != 0) s1 = 0l;
+    int64_t d = int64_t(c) * s2 - s1 * s1;
+    int64_t rr = 0l;
+    int sh = 22;
+    if (d != 0l) {
+        uint64_t q = isqrt64(uint64_t(d) << 16);
+        int n = 24 - bitlen(q);
+        rr = int64_t(((uint64_t(1) << 38) - 1ul) / (q << n));
+        sh = 22 - n;
+    }
+    for (int i = 0; i < c; i++) {
+        int64_t v = int64_t(rd(F(SRC_BUF), org + i / P, i % P));
+        int64_t z = ((int64_t(c) * v - s1) * rr + (int64_t(1) << (sh - 1))) >> sh;
+        uint64_t pw = prm[F(B_BASE) + i];
+        int64_t bias = int64_t(int(uint(pw & 0xFFFFFFFFul)));
+        int64_t m = int64_t((pw >> 32) & 0xFFFFul);           // G + 2^15
+        int64_t t = (z + 8192l) * m - ((z + 8192l) << 15) + bias;
+        int y = int(clamp(t >> int((pw >> 48) & 0x3Ful), F(LIN) != 0 ? -128l : 0l, 127l));
+        wr(F(DST_BUF), F(DST_BASE) + r * F(DST_PSTRIDE) + i / P, i % P, y);
+    }
+}
+
+void main() {
+    P = st[1];
+    A = st[2];
+    base = pc.layer * NF;
+    int g = int(gl_GlobalInvocationID.x);
+    int out_w = F(OUT_W), out_ch = F(OUT_CH), rows = out_w * F(OUT_H);
+
+    if (F(SMAX) != 0) { if (g < rows) softmax_row(g); return; }
+    if (F(LN) != 0) { if (g < rows) layernorm_row(g); return; }
+
+    // the window walk: word kcw of pixel kx of kernel row kr is at
+    // origin + kr * R + kx * Q + kcw
+    int rdw = F(RD_WORDS), kw = F(KW), kh = F(KH);
+    int Q = rdw - 1 + F(PIX_STEP);
+    int R = (kw - 1) * Q + rdw - 1 + F(ROW_STEP);
+
+    if (F(POOL) != 0) {   // thread = (output word, lane); out_ch counts words
+        if (g >= rows * out_ch * P) return;
+        int lane = g % P, i = g / P, pix = i / out_ch, oc = i % out_ch;
+        int oy = pix / out_w, ox = pix % out_w;
+        int a0 = F(ORG) + oy * F(STEP_Y) + ox * F(STEP_X) + oc;
+        int ix0 = ox * F(STRIDE) - F(PAD), iy0 = oy * F(STRIDE) - F(PAD);
+        int best = -1000;
+        for (int kr = 0; kr < kh; kr++)
+            for (int kx = 0; kx < kw; kx++)
+                for (int kc = 0; kc < rdw; kc++) {
+                    int ix = ix0 + kx, iy = iy0 + kr;
+                    bool inside = ix >= 0 && ix < F(IN_W) && iy >= 0 && iy < F(IN_H);
+                    best = max(best, inside ? rd(F(SRC_BUF), a0 + kr * R + kx * Q + kc, lane) : 0);
+                }
+        wr(F(DST_BUF), F(DST_BASE) + (i / out_ch) * F(DST_PSTRIDE) + i % out_ch, lane, best);
+        return;
+    }
+
+    // thread = output byte h, in the order the hardware produces them
+    int n = rows * out_ch, tpos = st[0];
+    bool last = F(LAST) != 0, kvt = F(KVT) != 0;
+    int per_pix = (out_ch + P - 1) / P;
+    int dbase = F(DST_BASE) + (F(KV) != 0 ? tpos * F(DST_PSTRIDE) : 0);
+    int h = g;
+    if (h >= n) {   // the zero bytes that fill the layer's last word
+        int words = (n + P - 1) / P;
+        if (last || kvt || h >= words * P) return;
+        int i = h / P;
+        wr(F(DST_BUF), dbase + (i / per_pix) * F(DST_PSTRIDE) + i % per_pix, h % P, 0);
+        return;
+    }
+    int pix = h / out_ch, oc = h % out_ch, oy = pix / out_w, ox = pix % out_w;
+    int a0 = F(ORG) + oy * F(STEP_Y) + ox * F(STEP_X);
+    int ix0 = ox * F(STRIDE) - F(PAD), iy0 = oy * F(STRIDE) - F(PAD);
+    bool w4 = F(W4) != 0, wsrc = F(WSRC_EN) != 0, eye = F(EYE) != 0;
+    int nw = st[3];
+    int wp = (w4 ? 2 * F(W_BASE) : F(W_BASE)) + oc * F(W_CSTRIDE);
+    int64_t acc = 0l;
+    for (int kr = 0; kr < kh; kr++)
+        for (int kx = 0; kx < kw; kx++)
+            for (int kc = 0; kc < rdw; kc++, wp++) {
+                int ix = ix0 + kx, iy = iy0 + kr;
+                bool inside = ix >= 0 && ix < F(IN_W) && iy >= 0 && iy < F(IN_H);
+                int a = a0 + kr * R + kx * Q + kc;
+                for (int lane = 0; lane < P; lane++) {
+                    int x;
+                    if (eye) x = (kc == ox / P && lane == ox % P) ? 1 : 0;
+                    else x = inside ? rd(F(SRC_BUF), a, lane) : 0;
+                    if (x == 0) continue;
+                    int w;
+                    if (wsrc) w = rd(F(WSRC_BUF), wp, lane);
+                    else if (w4) {
+                        int j = wp % (2 * nw);
+                        uint b = wb[(j >> 1) * P + lane];
+                        uint nib = (j & 1) != 0 ? (b >> 4) & 15u : b & 15u;
+                        w = int(nib ^ 8u) - 8;
+                    } else w = sext8(wb[(wp % nw) * P + lane]);
+                    acc += int64_t(w * x);
+                }
+            }
+    uint64_t pw = prm[F(B_BASE) + oc];
+    acc += int64_t(int(uint(pw & 0xFFFFFFFFul)));
+    if (last) { logits[h] = acc; return; }
+    int64_t M = int64_t((pw >> 32) & 0xFFFFul);
+    int S = int((pw >> 48) & 0x3Ful);
+    int64_t v = acc * M;
+    if (F(SKIP_EN) != 0) {
+        int s = rd(F(SKIP_BUF), F(SKIP_BASE) + h / P, h % P);
+        v += (int64_t(s) * int64_t(F(SKIP_MULT))) << (S - 14);
+    }
+    int y = int(clamp((v + (int64_t(1) << (S - 1))) >> S, F(LIN) != 0 ? -128l : 0l, 127l));
+    if (F(ACT) != 0) {
+        y = act[F(ACT_SEL) * 256 + (y & 255)];
+        y -= y > 127 ? 256 : 0;
+    }
+    if (kvt) {
+        int p = h / out_ch, j = h % out_ch;
+        wr(F(DST_BUF), F(DST_BASE) + j * F(DST_PSTRIDE) + (tpos + p) / P, (tpos + p) % P, y);
+    } else {
+        int i = h / P;
+        wr(F(DST_BUF), dbase + (i / per_pix) * F(DST_PSTRIDE) + i % per_pix, h % P, y);
+    }
+}
