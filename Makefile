@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -86,6 +86,33 @@ asic-sim: $(MEM)/weights.hex asic-prep
 	    $(ASIC_OUT)/nn_accel_logic.v asic/nn_accel_wrap.sv $(TB)
 	vvp -n $(ASIC_OUT)/tb.vvp +MEM=$(MEM) +N=$(N) | tee $(ASIC_OUT)/sim.log
 	@grep -q "RESULT: PASS" $(ASIC_OUT)/sim.log
+
+# The memories as SRAM macros of the SKY130 PDK (asic/sram_sp_sky130.sv in
+# place of rtl/sram_sp.sv, with the macros' own Verilog models): `sram-sim`
+# runs the testbench on them, `sram-plan` lists the macros and their area
+# (SRAM_NET=build/<network> for memories sized to one network). The models are
+# copied with one line moved: they use `mem` before declaring it, which
+# Icarus refuses.
+SRAM_V   ?= $(firstword $(wildcard $(HOME)/.ciel/ciel/sky130/versions/*/sky130A/libs.ref/sky130_sram_macros/verilog))
+SRAM_LEF  = $(patsubst %/verilog,%/lef,$(SRAM_V))
+SRAM_MACROS := sky130_sram_1kbyte_1rw1r_8x1024_8 sky130_sram_1kbyte_1rw1r_32x256_8 sky130_sram_2kbyte_1rw1r_32x512_8
+SRAM_OUT := build/asic/sram
+SRAM_MODELS := $(SRAM_MACROS:%=$(SRAM_OUT)/%.v)
+$(SRAM_OUT)/%.v:
+	@test -n "$(SRAM_V)" || (echo "no SKY130 SRAM macros: run make asic once, or set SRAM_V"; exit 1)
+	@mkdir -p $(SRAM_OUT)
+	sed -e '/^reg \[DATA_WIDTH-1:0\]  *mem \[0:RAM_DEPTH-1\];/d' \
+	    -e 's/^\(  *\)\(parameter T_HOLD\)/\1reg [DATA_WIDTH-1:0] mem [0:RAM_DEPTH-1]; \2/' $(SRAM_V)/$*.v > $@
+	@test `grep -c 'mem \[0:RAM_DEPTH-1\]' $@` = 1
+
+sram-sim: $(MEM)/weights.hex $(SRAM_MODELS)
+	iverilog -g2012 -DLANES=$(LANES) -o $(SRAM_OUT)/tb$(LSUF).vvp asic/sram_sp_sky130.sv $(SRAM_MODELS) \
+	    rtl/dot_unit.sv rtl/nn_accel.sv $(TB) 2> $(SRAM_OUT)/iverilog.log || (cat $(SRAM_OUT)/iverilog.log; exit 1)
+	vvp -n $(SRAM_OUT)/tb$(LSUF).vvp +MEM=$(MEM) +N=$(N) | tee $(SRAM_OUT)/sim.log
+	@grep -q "RESULT: PASS" $(SRAM_OUT)/sim.log
+
+sram-plan:
+	@$(PY) asic/sram_plan.py --lanes $(LANES) $(if $(SRAM_LEF),--lef $(SRAM_LEF)) $(if $(SRAM_NET),--net $(SRAM_NET))
 
 asic-gatesim: $(MEM)/weights.hex
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)

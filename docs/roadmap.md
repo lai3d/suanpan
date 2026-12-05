@@ -45,6 +45,6 @@ Status: **done** (✅), **in progress**, **next**, **planned**, **optional**,
 | Item | Status |
 |---|---|
 | Full physical design on SKY130 with OpenLane (floorplan, placement, clock tree, routing, sign-off) | in progress: the logic alone, its memories replaced by ports, is placed, routed and checked with LibreLane (OpenLane 2's continuation), `make asic`: 0.870 mm², no design-rule or LVS difference, and the routed netlist runs ten networks bit-exact with the memories attached again; between flip-flops 6.2–6.4 ns at the typical corner (2.7 ns estimated before layout) and 12 ns at the slow one, which misses the 10 ns asked for. Not yet: the memories (next item), pads and a top level, timing met at the slow corner |
-| Real SRAM macros instead of behavioural memories | not started |
+| Real SRAM macros instead of behavioural memories | in progress: `sram_sp` built from the SKY130 PDK's three OpenRAM macros (`asic/sram_sp_sky130.sv`) runs fifteen networks bit-exact on the macros' models (`make sram-sim`), and all eight faults put into it on purpose fail; at the default sizes the memories are 124 macros and 34.18 mm², 39 times the logic (`make sram-plan`), and the MNIST CNN alone needs 20 macros, 4.19 mm². Not yet: which network a chip is sized for (the project owner decides), write ports for the parameters and the activation tables, the macros in a layout, timing with data arriving after the falling edge |
 | Power estimate | not started |
 | Cost and schedule of a shared-wafer (multi-project) run | not started; a decision for the owner |
