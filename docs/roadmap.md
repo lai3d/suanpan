@@ -39,11 +39,11 @@ Status: **done** (✅), **in progress**, **next**, **planned**, **optional**,
 | HDMI output: input image, class, logits | optional |
 | A board with DDR for real language models (100M–1B parameters): gigabytes per second instead of the Tang Nano's 0.2 GB/s, and a faster host link | survey done ([boards.md](boards.md)): open-source DDR reaches 1.6–3.2 GB/s at best and is experimental; with Gowin's tools on a Linux machine the Tang Mega 138K Pro (DDR3, 3.2 GB/s: 800 MT/s by Gowin's data sheet and its DDR3 IP; PCIe 3.0 x4) is the choice; the commercial Gowin EDA got a licence from Sipeed's server there and built a bitstream for the board's FPGA, also of Sipeed's DDR3 test with the DDR3 IP generated again. Not bought yet |
 
-## Stage 3: ASIC (not started)
+## Stage 3: ASIC (started)
 
 | Item | Status |
 |---|---|
-| Full physical design on SKY130 with OpenLane (floorplan, placement, clock tree, routing, sign-off) | not started |
+| Full physical design on SKY130 with OpenLane (floorplan, placement, clock tree, routing, sign-off) | in progress: the logic alone, its memories replaced by ports, is placed, routed and checked with LibreLane (OpenLane 2's continuation), `make asic`: 0.870 mm², no design-rule or LVS difference, and the routed netlist runs ten networks bit-exact with the memories attached again; between flip-flops 6.2–6.4 ns at the typical corner (2.7 ns estimated before layout) and 12 ns at the slow one, which misses the 10 ns asked for. Not yet: the memories (next item), pads and a top level, timing met at the slow corner |
 | Real SRAM macros instead of behavioural memories | not started |
 | Power estimate | not started |
 | Cost and schedule of a shared-wafer (multi-project) run | not started; a decision for the owner |

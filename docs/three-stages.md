@@ -11,7 +11,7 @@ numbers to justify it.
 |---|---|---|---|
 | 1. RTL + simulation | A design in Verilog that runs inference in a simulator | Free, open tools | Done |
 | 2. FPGA | The same design running on real hardware | A development board | Runs on a Tang Nano 20K, bit-exact against the golden model |
-| 3. ASIC tapeout | An actual chip | From thousands of dollars upward | Not started |
+| 3. ASIC tapeout | An actual chip | From thousands of dollars upward | Started: the logic alone is placed and routed on SKY130; no memories, no pads, nothing manufactured |
 
 ## Stage 1: RTL and simulation
 
@@ -92,6 +92,16 @@ shuttle pricing before planning around them.
 Stage 3 is also where the parts this project has postponed become unavoidable:
 real SRAM macros instead of behavioural memories, a pad ring, a clock and
 reset strategy, power analysis, and a test plan for the fabricated part.
+
+Status: the first step is taken. The accelerator's logic, with its memories
+replaced by ports, goes through LibreLane (the continuation of OpenLane 2)
+on SKY130 to a layout of 0.870 mm² that passes the design-rule and
+layout-versus-netlist checks, and the routed netlist still gives the golden
+model's logits in simulation. It also shows what the stage 1 estimate could
+not: with real wires the longest path between flip-flops is 6.2 ns at the
+typical corner, not 2.7 ns, and 12 ns at the slow corner. The memories, the
+pads and everything about manufacturing are not started. See the
+[README](../README.md#physical-design-stage-3-a-first-step).
 
 ## What a useful AI chip needs beyond the datapath
 

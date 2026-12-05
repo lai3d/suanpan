@@ -17,7 +17,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -63,6 +63,36 @@ lint:
 PERIOD ?= 10000
 synth:
 	LANES=$(LANES) syn/synth.sh $(PERIOD)
+
+# Physical design of the logic on SKY130 (asic/): `asic-prep` separates the
+# logic from its memories and maps it to cells (needs yosys), `asic` runs
+# place and route and the sign-off checks in LibreLane's Docker image (about
+# 25 minutes). `asic-sim` runs the testbench on the separated logic with the
+# memories attached again, `asic-gatesim` on a netlist of cells: the mapped
+# one by default, the routed one with
+# ASIC_NL=build/asic/runs/run/final/nl/nn_accel_logic.nl.v
+ASIC_OUT := build/asic$(LSUF)
+ASIC_NL  ?= $(ASIC_OUT)/nn_accel_logic_syn.v
+SKY130_V ?= $(firstword $(wildcard $(HOME)/.ciel/ciel/sky130/versions/*/sky130A/libs.ref/sky130_fd_sc_hd/verilog))
+asic-prep:
+	LANES=$(LANES) asic/prep.sh $(PERIOD)
+
+asic:
+	LANES=$(LANES) PERIOD=$(PERIOD) asic/run.sh
+
+asic-sim: $(MEM)/weights.hex asic-prep
+	iverilog -g2012 -DLANES=$(LANES) -o $(ASIC_OUT)/tb.vvp rtl/sram_sp.sv \
+	    $(ASIC_OUT)/nn_accel_logic.v asic/nn_accel_wrap.sv $(TB)
+	vvp -n $(ASIC_OUT)/tb.vvp +MEM=$(MEM) +N=$(N) | tee $(ASIC_OUT)/sim.log
+	@grep -q "RESULT: PASS" $(ASIC_OUT)/sim.log
+
+asic-gatesim: $(MEM)/weights.hex
+	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
+	iverilog -g2012 -DLANES=$(LANES) -DFUNCTIONAL -DUNIT_DELAY='#1' -o $(ASIC_OUT)/tb_gl.vvp \
+	    rtl/sram_sp.sv $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
+	    $(ASIC_NL) asic/nn_accel_wrap.sv $(TB)
+	vvp -n $(ASIC_OUT)/tb_gl.vvp +MEM=$(MEM) +N=$(N) | tee $(ASIC_OUT)/gatesim.log
+	@grep -q "RESULT: PASS" $(ASIC_OUT)/gatesim.log
 
 # Compiler tests: ONNX import, rewrites, error messages, and a byte-exact
 # round trip through ONNX for cnn, mlp and stress (run `make model` for each

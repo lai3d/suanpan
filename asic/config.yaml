@@ -1,0 +1,14 @@
+# LibreLane (the continuation of OpenLane 2) configuration for the logic of
+# nn_accel on SKY130, high-density cells. asic/run.sh copies this file next
+# to the prepared netlist and runs the flow there.
+DESIGN_NAME: nn_accel_logic
+# Already mapped to cells by asic/prep.sh, the way syn/synth.sh maps it
+# (Kogge-Stone adders, a delay script for ABC); LibreLane's own synthesis
+# is not run. CLOCK_PERIOD (ns) comes from asic/run.sh, the same as the
+# period the netlist was mapped for.
+VERILOG_FILES: dir::nn_accel_logic_syn.v
+SYNTH_ELABORATE_ONLY: true
+CLOCK_PORT: clk
+FP_CORE_UTIL: 40          # percent of the core covered by cells before filling
+# A netlist of cells: nothing for Verilator to lint.
+RUN_LINTER: false
