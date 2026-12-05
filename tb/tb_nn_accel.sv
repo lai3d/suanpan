@@ -20,6 +20,17 @@
 // the last one ended, and the address wraps within layers too once the
 // weights of all inputs run have passed its end. The weight memory starts as
 // X, so a word read that was not loaded shows up as a mismatch.
+//
+// DDR3 (compile with -DDDR3, fpga/ddr3_fetch.sv and tb/ddr3_model.sv): the
+// same accelerator, loaded by ddr3_fetch from a model of the DDR3 IP's user
+// side. The testbench first uploads weights.hex through the fetcher, and
+// uploads it again before the second half of the inputs, one word further
+// on, while the fetcher may have reads in flight: those are for the same
+// words, so only at a new address do they come out wrong if not dropped. The ring has W_RING words (-DW_RING=, default
+// 2^W_AW - 1); the largest layer is the smallest ring that works.
+//   +DDR3_SEED=<n>  the model's random stalls (default 1)
+//   +DDR3_ORG=<n>   DDR3 word address of weight word 0 (default 0); odd
+//                   values put segments mid-beat, which no network does
 `timescale 1ns/1ps
 module tb_nn_accel;
 `ifndef LANES
@@ -51,17 +62,34 @@ module tb_nn_accel;
 
     // per-layer weight loading (WEXT only)
     localparam int W_AW = 14;
+`ifdef DDR3
+    // driven by ddr3_fetch
+    logic               wl_wait, wl_ready;
+    logic [6:0]         wl_layer;
+    logic [19:0]        wl_base;
+    logic               w_we;
+    logic [W_AW-1:0]    w_waddr, wl_off;
+    logic [P*8-1:0]     w_wdata;
+`else
     logic               wl_wait, wl_ready = 0;
     logic [6:0]         wl_layer;
     logic [19:0]        wl_base;
     logic               w_we = 0;
     logic [W_AW-1:0]    w_waddr = 0, wl_off = 0;
     logic [P*8-1:0]     w_wdata = 0;
+`endif
 
     // GATE: a synthesized netlist has no parameters and no named memories;
     // its weight and bias ROMs are baked in at synthesis time.
 `ifdef GATE
     nn_accel dut (
+`elsif DDR3
+`ifndef W_RING
+`define W_RING ((1 << 14) - 1)
+`endif
+    localparam int RING = `W_RING;
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
+               .W_DEPTH(RING)) dut (
 `elsif WEXT
     localparam int RING = (1 << W_AW) - 1;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
@@ -75,6 +103,61 @@ module tb_nn_accel;
         .logit_valid, .logit_idx, .logit_data
     );
 
+`ifdef DDR3
+    logic [P*8-1:0] wfull [0:(1 << 20) - 1];
+    logic [39:0] wseg  [0:MAX_LAYERS-1];
+    logic [6:0]  pf_layer;
+    logic        up_mode = 0, up_valid = 0, up_ready, up_last = 0, up_busy;
+    logic [P*8-1:0] up_data = 0;
+    logic        d_calib, d_cmd_ready, d_cmd_en, d_wr_rdy, d_wr_en, d_wr_end;
+    logic        d_rd_valid, d_rd_end;
+    logic [2:0]  d_cmd;
+    logic [28:0] d_addr;
+    logic [255:0] d_wr_data, d_rd_data;
+    logic [31:0] d_mask;
+    int          d_errors;
+    longint      d_reads, d_writes, wait_cycles = 0;
+    int          w_words = 0;       // weight words in weights.hex
+    logic [19:0] w_org;             // where they go in DDR3
+    int          org0;              // +DDR3_ORG=, default 0
+
+    ddr3_fetch #(.WBITS(P*8), .RING_WORDS(RING), .RING_AW(W_AW)) u_fetch (
+        .clk, .rst_n, .pf_layer, .pf_seg(wseg[pf_layer[5:0]]), .cons_len(wseg[wl_layer[5:0]][19:0]),
+        .n_layers(num_layers), .w_org(w_org), .up_mode, .up_valid, .up_ready, .up_data, .up_last, .up_busy,
+        .wl_wait, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .init_calib_complete(d_calib), .cmd_ready(d_cmd_ready), .cmd(d_cmd), .cmd_en(d_cmd_en),
+        .addr(d_addr), .wr_data_rdy(d_wr_rdy), .wr_data(d_wr_data), .wr_data_en(d_wr_en),
+        .wr_data_end(d_wr_end), .wr_data_mask(d_mask), .rd_data(d_rd_data),
+        .rd_data_valid(d_rd_valid));
+    ddr3_model u_ddr3 (
+        .clk, .rst_n, .init_calib_complete(d_calib), .cmd_ready(d_cmd_ready), .cmd(d_cmd),
+        .cmd_en(d_cmd_en), .addr(d_addr), .wr_data_rdy(d_wr_rdy), .wr_data(d_wr_data),
+        .wr_data_en(d_wr_en), .wr_data_end(d_wr_end), .wr_data_mask(d_mask),
+        .rd_data(d_rd_data), .rd_data_valid(d_rd_valid), .rd_data_end(d_rd_end),
+        .burst(1'b0), .errors(d_errors), .reads(d_reads), .writes(d_writes));
+    always @(posedge clk) if (busy && wl_wait) wait_cycles <= wait_cycles + 1;
+
+    // org: where the weights go; the fetcher reads it while up_mode is low
+    task automatic upload(input int org);
+        w_org <= 20'(org);
+        @(posedge clk);
+        up_mode <= 1;
+        @(posedge clk);
+        for (int i = 0; i < w_words; i++) begin
+            up_valid <= 1;
+            up_data  <= wfull[i];
+            up_last  <= i == w_words - 1;
+            @(posedge clk);
+            while (!up_ready) @(posedge clk);
+        end
+        up_valid <= 0;
+        up_last  <= 0;
+        @(posedge clk);
+        while (up_busy) @(posedge clk);
+        up_mode <= 0;
+        @(posedge clk);
+    endtask
+`endif
 `ifdef WEXT
     // the host side: all weights, and where each layer's are
     logic [P*8-1:0] wfull [0:(1 << W_AW) - 1];
@@ -149,7 +232,17 @@ module tb_nn_accel;
             $dumpvars(0, tb_nn_accel);
         end
         // weight and parameter memories are ROM images on the chip
-`ifdef WEXT
+`ifdef DDR3
+        if (!$value$plusargs("DDR3_ORG=%d", org0)) org0 = 0;
+        w_org = 20'(org0);
+        $readmemh({mem, "/weights.hex"}, wfull);
+        for (int l = 0; l < MAX_LAYERS; l++) wseg[l] = '0;
+        $readmemh({mem, "/wseg.hex"}, wseg);
+        for (int l = 0; l < MAX_LAYERS; l++)
+            if (int'(wseg[l][39:20] + wseg[l][19:0]) > w_words)
+                w_words = int'(wseg[l][39:20] + wseg[l][19:0]);
+        $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
+`elsif WEXT
         $readmemh({mem, "/weights.hex"}, wfull);
         $readmemh({mem, "/wseg.hex"}, wseg);
         $readmemh({mem, "/params.hex"}, dut.u_bmem.mem);
@@ -207,8 +300,15 @@ module tb_nn_accel;
         end
         cfg_we <= 0;
         @(posedge clk);
+`ifdef DDR3
+        while (!d_calib) @(posedge clk);
+        upload(org0);
+`endif
 
         for (img = 0; img < n; img++) begin
+`ifdef DDR3
+            if (img == n / 2 && img > 0) upload(org0 + 1);
+`endif
             for (int i = 0; i < in_words; i++) begin
                 in_we   <= 1;
                 in_addr <= i[A_AW-1:0];
@@ -238,7 +338,14 @@ module tb_nn_accel;
         $display("logits checked    : %0d (expected %0d)", logits_seen, n * n_out);
         $display("mismatches        : %0d", errors);
         $display("accuracy vs label : %0d / %0d", correct, n);
-`ifdef WEXT
+`ifdef DDR3
+        $display("cycles / inference: %0d (including weight loading)", busy_cycles / longint'(n));
+        $display("waiting for weights: %0d cycles per inference (%0d%%)", wait_cycles / longint'(n),
+                 busy_cycles > 0 ? wait_cycles * 100 / busy_cycles : 0);
+        $display("DDR3              : %0d weight words, ring %0d words, %0d beats read, %0d written",
+                 w_words, RING, d_reads, d_writes);
+        errors += d_errors;
+`elsif WEXT
         $display("cycles / inference: %0d (including weight loading)", busy_cycles / longint'(n));
         $display("weight loads      : %0d layers, %0d words per inference",
                  wl_loads / longint'(n), wl_words / longint'(n));

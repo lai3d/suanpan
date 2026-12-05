@@ -400,6 +400,8 @@ SDRAM 的读数据在 54 MHz 下于 READ 命令之后 2.5 个周期（下降沿�
 
 `tb_nn_accel` 不需要 FPGA 就能检查同一套机制：`make sim WEXT=1` 以 `W_EXT` 构建加速器，由测试平台扮演加载器，按 `wseg.hex` 逐层加载；编译器现在会把这个文件和权重写在一起。`make sdram-test` 构建一个单独的比特流，把整片 SDRAM 写一遍再读回来核对（8 MB 用 0.08 秒）；它在板上通过了。
 
+**DDR3，给下一块板子用（目前只在仿真里）。** Tang Mega 138K Pro 的 DDR3 接在高云的 DDR3 IP 后面，这个 IP 的用户侧每个 100 MHz 周期传一个 256 位的突发（3.2 GB/s）。`fpga/ddr3_fetch.sv` 用它填同一个权重环：按层的顺序读突发、拆开，每个周期往环里写一个字。权重字可以从 DDR3 的任意一个字开始（`w_org`），所以一段权重可能从突发中间开始。只有读 FIFO 放得下数据时它才发读命令，因为没法让 IP 等一等。它也负责上传权重：把字拼成突发写进去。`tb/ddr3_model.sv` 是 IP 的替身。它是照着 IP 的端口列表和 Sipeed 给这块板子写的 DDR3 测试写的，没有依据高云的文档。它模拟校准、刷新、换行、随机停顿和按顺序返回的读数据，任何违反协议的地方都记为错误。它的时序是估的，最终要以板子为准。`make sim DDR3=1 W_RING=1` 让一个网络经过这两者运行，用最小的环。测试平台把权重上传两次，第二次往后错一个字，此时可能还有读命令在路上。残差测试网络、4 位测试网络、语言模型和它在 16 通道下的 4 位版本，在 40% 的随机停顿和 1 到 2,000 个周期的读延迟下，每个 logit 都一致。在取权重模块里故意放的 14 处错误全部被抓住。
+
 **独立运行。** 板子可以脱离电脑运行。每个构建（`FLASH=1`，默认）都能读取 FPGA 启动所用的 8 MB SPI 闪存：配置完成后这几个管脚（59-62）成为用户 IO，这由 `gowin_pack --mspi_as_gpio` 实现。`make fpga-flash-data` 把一个文件头、网络的权重和前 `FLASH_IMAGES`（10）张测试图写到闪存 4 MB 处，避开位于 0 的比特流（文件由 `tools/host.py flashimg` 生成）。上电时顶层读取文件头，如果它描述的正是构建时的网络，就把闪存内容送进命令接收器，就像主机发来的一样：先用 `W` 送权重（SDRAM 构建），再用 `I` 送第 0 张图。每按一次 S1 播放下一张图（到头后回到第一张），LED 显示它的类别；串口发 `N` 和按一次键效果相同，板上测试就靠它，不需要有人按键（`tools/host.py play`）。回复照样从串口发出，串口命令也照常可用。文件头不匹配时一切照旧。SPI 时钟是 13.5 MHz，所以残差网络 130.8 KB 的权重读入约需 0.08 秒（计算值）。板上结果：比特流也写入闪存（`make fpga-flash`），并让 FPGA 从闪存重新配置后，MNIST CNN 和残差网络（权重从闪存读入 SDRAM，主机不上传）都用 `N` 依次跑完了闪存里的 10 张图，每个 logit 都与 golden 模型一致；同一个比特流下 MNIST CNN 还通过串口跑通了 200 张图。拔插电源后，残差网络自己跑完了第 0 张图（在电脑发送任何东西之前，第一次查询周期数就返回了一次完整推理的 2,198,725 个周期），权重是从闪存拷进空的 SDRAM 的；之后用 `N` 依次跑完 10 张图，每个 logit 都一致。按一下 S1 正好前进一张图（LED 显示它的类别 8，随后发一次 `N` 播放的是再下一张），松开按键不会触发任何动作。`make flash-test` 构建一个小比特流，通过串口返回闪存的 JEDEC ID 和任意一段内容；它读回了用 openFPGALoader 写入的 4 KB 测试数据。
 
 按实际大小配置是有意义的：存储器如果取 2 的幂，CIFAR-10 网络大约需要 48 块块 RAM，装不下。重叠打包又把省下的吃回去一部分：输入是连同填充一起存的（CIFAR-10 从 32×32 个字变成 34×34 个字），这让一个缓冲和演示用的 ROM 超过了 1,024 字，所以两个较大的网络现在占用了板子的大部分块 RAM（35 → 42 块，41 → 44 块）。用 `tools/compile.py --no-overlap` 可以把周期数换回存储。
@@ -552,7 +554,7 @@ flowchart LR
 - `tests/make_residual_net.py`：生成一个随机的小型残差网络，用于 RTL 回归。
 - `tests/test_compiler.py`：编译器的测试。
 - `tb/tb_nn_accel.sv`：自检测试平台。
-- `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型。
+- `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）。
 - `tools/host.py`：串口接口的主机端。
 - `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
 
@@ -578,6 +580,7 @@ make fpga-flash    # 把比特流写入板上的闪存
 make fpga-flash-data  # 把权重和 FLASH_IMAGES 张测试图写入闪存 4 MB 处
 make flash-sim     # SPI 闪存读取器配合闪存模型仿真
 make gpu-run NET=build/cnn   # 在显卡上运行编译好的网络（Linux，Vulkan）
+make sim DDR3=1 W_RING=1 MEM=build/charlm  # 权重来自 DDR3 模型
 
 python tools/host.py --port <串口设备> ping
 python tools/host.py --port <串口设备> run --n 10000
