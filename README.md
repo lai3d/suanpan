@@ -1055,12 +1055,14 @@ What the memories take, as nn_accel is configured by default
 | Four buffers | 64 × 2,048 each | 32 × 512 | 32 | 9.11 |
 | Total | 1,831 kbit | | 124 | 34.18 |
 
-That is 39 times the 0.870 mm² of the logic, at 19 µm² a bit. Sized to one
-network instead (`make sram-plan SRAM_NET=build/<network>`), the MNIST CNN
-takes 20 macros and 4.19 mm², LeNet-5 52 and 13.67 mm², the language model
-97 and 26.58 mm², or 47 and 12.35 mm² with its weights outside and only the
-ring in SRAM. The layer table is the worst fit: 20 kbit spread over ten
-macros, because no macro is wider than 32 bits.
+That is 39 times the 0.870 mm² of the logic, at 19 µm² a bit. The layer
+table is the worst fit: 20 kbit spread over ten macros, because no macro is
+wider than 32 bits. A memory of at most 16 words is built from flip-flops
+instead (a layer table sized to a small network, a buffer a network does
+not use). Sized to one network (`make sram-plan SRAM_NET=build/<network>`),
+the MNIST CNN takes 10 macros and 2.28 mm², LeNet-5 42 and 11.76 mm², the
+language model 97 and 26.58 mm², or 47 and 12.35 mm² with its weights
+outside and only the ring in SRAM.
 
 What this step shows about a chip:
 
@@ -1070,7 +1072,8 @@ What this step shows about a chip:
   rising edge and gives the data after the falling one (0.4 to 0.5 ns after
   it in the macros' typical-corner timing model, the only corner the PDK has
   for two of the three), so the logic behind a memory has half the period
-  less. The layout above did not count those paths.
+  less. The layout of the logic alone did not count those paths; the one
+  below does.
 - **A cycle that writes reads nothing.** The behavioural memory returns the
   old word; the macro's model returns unknown, and no network needed it.
 - **Nothing is preloaded on a chip.** In simulation the weights, parameters,
@@ -1078,15 +1081,68 @@ What this step shows about a chip:
   before the run. Only the weights (with `W_EXT`) and the layer table have a
   write port today; the parameters and the activation tables need one.
 
-Not done: the macros are not in a layout (placement, power connections,
-their timing in the flow, the checks), and nothing here is in CI, since the
-macros' models come with the PDK.
+Nothing here is in CI, since the macros' models come with the PDK.
 
 ```bash
 make sram-sim MEM=build/<network> N=20   # the testbench on SRAM macros
 make sram-plan                           # macros and area, default sizes
 make sram-plan SRAM_NET=build/charlm     # sized to one network
 python asic/sram_plan.py --net build/charlm --ring   # weights outside
+```
+
+### The logic and its memories in one layout
+
+`asic/nn_chip.sv` is `nn_accel` with its memories sized to one compiled
+network, and `make chip` takes it through LibreLane with the macros placed
+by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
+
+| | |
+|---|---|
+| Die | 2,290 × 1,980 µm = 4.534 mm² |
+| SRAM macros | 10 (weights 4, parameters 2, two buffers 2 each), 2.28 mm², half the die |
+| Cells | 62,788 without well taps and fill, 0.484 mm²: 4,269 flip-flops, 7,482 timing-repair buffers, 763 clock buffers, 512 antenna diodes |
+| Wire | 2.68 m |
+| Longest path, typical corner | 9.11 ns (110 MHz) |
+| Slow / fast corner | 13.55 ns / 7.94 ns |
+| Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR of the two stream-outs 0, antenna 0 |
+
+The layer table (three entries) and the two unused buffers are flip-flops.
+The routed netlist, with the macros' models, gives the golden logits on ten
+images in the RTL's 8,651 cycles (`make chip-gatesim`).
+
+What it shows:
+
+- **The memories now set the clock.** The logic alone reached 6.2 to 6.4 ns
+  at the typical corner; with the macros it is 9.11 ns. The longest path
+  starts at a parameter macro: the falling edge at 5.0 ns, 1.7 ns of clock
+  tree to the macro, 0.54 ns to its data, and the rest of the period for the
+  logic up to the next rising edge. Registering the memories' outputs on the
+  falling edge, or a cycle later, would give the logic its period back; that
+  is a change to the RTL and has not been made.
+- **The slow corner is only half slow.** The PDK has the macros' timing at
+  the typical corner alone, so at the slow corner slow cells meet typical
+  memories. It misses 10 ns anyway, and there are 8,835 slew and 163
+  capacitance violations there, as before.
+- **The checks pass with the macros as given.** Layout versus netlist takes
+  each macro as a box with pins, so it checks the wiring to the macros, not
+  what is inside them. Magic does not know some layers of the SRAM cells
+  when it reads the macros' layouts (its stream-out came back with several
+  top cells, which stopped KLayout), so the layout checked is KLayout's.
+- **Mapping left 365 cells that nothing reads,** buffers whose input had no
+  driver, where the macros' unused port and unconnected data bits were; a
+  cleaning pass in `asic/chip_prep.sh` removes them.
+
+What it is not: a chip. The weights and the parameters have no way in (in
+simulation the testbench puts them into the macros' models), there are no
+pads and no top level, timing is not met at the slow corner, and the
+flow's power figure (120 mW) comes from an assumed activity.
+
+```bash
+make chip-sim N=20   # nn_chip in RTL, on the macros' models
+make chip-prep       # -> build/chip/nn_chip_syn.v, cells and macro instances
+make chip            # place, route, check: about 45 minutes, 6 GB
+asic/report.py build/chip/runs/run
+make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/nn_chip.nl.v N=10
 ```
 
 ## Architecture
@@ -1269,7 +1325,9 @@ outputs are written a word at a time, so their channel count is a multiple of
   the logic from its memories and maps it, `run.sh` and `config.yaml` run
   LibreLane, `nn_accel_wrap.sv` attaches the memories again for simulation,
   `report.py` summarizes a run; `sram_sp_sky130.sv` is the memory built from
-  the PDK's SRAM macros and `sram_plan.py` lists the macros and their area.
+  the PDK's SRAM macros and `sram_plan.py` lists the macros and their area;
+  `nn_chip.sv`, `chip_prep.sh`, `chip.sh` and `chip_cnn.yaml` lay out the
+  logic together with the macros of one network.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
   descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
   images and compares every logit.

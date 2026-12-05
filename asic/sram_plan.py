@@ -9,7 +9,8 @@ Each memory is a grid of one macro of the PDK's sky130_sram_macros, chosen
 the way asic/sram_sp_sky130.sv chooses it (keep the two in step). Sizes are
 the macros' outlines in their LEF files; --lef reads them from a PDK instead
 of the table below. The area is the macros alone: no space between them, no
-routing, no logic.
+routing, no logic. A memory of at most 16 words is flip-flops and is not
+counted.
 
 With --net the memories have the network's depths (net_params.vh, as on the
 FPGA), the weights are the whole network in SRAM unless --ring, which keeps
@@ -38,7 +39,12 @@ def choose(dw, depth):
     return "sky130_sram_2kbyte_1rw1r_32x512_8"
 
 
+FF_DEPTH = 16         # up to this many words: flip-flops, no macro
+
+
 def plan(dw, depth, macros=MACROS):
+    if depth <= FF_DEPTH:
+        return None, 0, 0, 0.0
     name = choose(dw, depth)
     mw, md, w, h = macros[name]
     cols, rows = -(-dw // mw), -(-depth // md)
@@ -67,8 +73,7 @@ def memories(lanes, net=None, ring=False):
             ("weight ring" if ring else "weights", w, p["WC_WORDS"] if ring else p["W_WORDS"]),
             ("parameters", 54, p["P_WORDS"]), ("activation tables", 8, 256 * p.get("ACT_TABLES", 0))]
     mems += [(f"buffer {c}", w, p[f"{c}_WORDS"]) for c in "ABCD"]
-    # an unused buffer is one word on the FPGA; here it is no memory
-    return [m for m in mems if m[2] > 1]
+    return [m for m in mems if m[2] > 0]
 
 
 def main():
@@ -84,11 +89,14 @@ def main():
     print(f"{'memory':18} {'bits x words':>13} {'KB':>7}  {'macro':8} {'grid':>7} {'macros':>6} {'mm2':>7}")
     for name, dw, depth in memories(a.lanes, a.net, a.ring):
         macro, cols, rows, area = plan(dw, depth, macros)
+        if macro is None:
+            print(f"{name:18} {f'{dw} x {depth}':>13} {dw * depth / 8192:7.1f}  flip-flops")
+            continue
         mw, md = macros[macro][:2]
         print(f"{name:18} {f'{dw} x {depth}':>13} {dw * depth / 8192:7.1f}  {f'{mw}x{md}':8} "
               f"{f'{cols} x {rows}':>7} {cols * rows:6d} {area:7.2f}")
         total, bits, count = total + area, bits + dw * depth, count + cols * rows
-    print(f"{'total':18} {'':>13} {bits / 8192:7.1f}  {'':8} {'':>7} {count:6d} {total:7.2f}")
+    print(f"{'total in macros':18} {'':>13} {bits / 8192:7.1f}  {'':8} {'':>7} {count:6d} {total:7.2f}")
     print(f"macros {total:.2f} mm2 ({total * 1e6 / bits:.0f} um2 a bit used), "
           f"{total / LOGIC_MM2:.0f} times the logic's {LOGIC_MM2} mm2 (8 lanes)")
 
