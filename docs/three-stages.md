@@ -99,8 +99,11 @@ on SKY130 to a layout of 0.870 mm² that passes the design-rule and
 layout-versus-netlist checks, and the routed netlist still gives the golden
 model's logits in simulation. It also shows what the stage 1 estimate could
 not: with real wires the longest path between flip-flops is 6.2 ns at the
-typical corner, not 2.7 ns, and 12 ns at the slow corner. The memories, the
-pads and everything about manufacturing are not started. See the
+typical corner, not 2.7 ns, and 12 ns at the slow corner. The memories
+exist as SRAM macros in simulation only, where fifteen networks run on them
+bit-exact: as configured they would take 34 mm², 39 times the logic, so
+which network a chip holds decides its size. The pads and everything about
+manufacturing are not started. See the
 [README](../README.md#physical-design-stage-3-a-first-step).
 
 ## What a useful AI chip needs beyond the datapath
