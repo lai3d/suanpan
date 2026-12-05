@@ -78,6 +78,42 @@ times tokens per second, the weights read once per token.
   not depend on that.
 - The same card on the CPU alone (4 threads, 4-bit): 6.8 tokens/s.
 
+### Measured on a GPU: speculative decoding is slower on this card
+
+The same machine and target (Qwen2.5-3B-Instruct, 4-bit), with Qwen2.5-0.5B-Instruct
+(4-bit, Qwen's GGUF, 0.49 GB) drafting tokens for it to verify: greedy decoding,
+256 tokens, `llama-speculative`, one prompt asking for Python code and one for a
+short story. Accepted is the share of drafted tokens the target kept.
+
+| Setting | Code: tokens/s | Code: accepted | Story: tokens/s | Story: accepted |
+|---|---|---|---|---|
+| No speculation | 28.1 | — | 28.0 | — |
+| Draft on the GPU, up to 2 tokens | 25.2 | 81% | 19.9 | 55% |
+| Up to 4 | 20.4 | 69% | 13.5 | 40% |
+| Up to 8 | 11.2 | 50% | 6.1 | 23% |
+| Up to 16 | 11.1 | 33% | 4.9 | 12% |
+| Draft on the CPU, up to 4 | 15.1 | 69% | 6.6 | 40% |
+
+- Every setting is slower, although the draft guesses well. Speculation
+  assumes that checking several tokens at once costs about as much as one,
+  because the weights are read once either way. Here it does not: the target
+  takes 35 ms for 1 token, 57 ms for 3, 103 ms for 5 and 299 ms for 9. With no
+  matrix units or integer dot products, more than one token at a time makes the
+  card compute-bound, the same reason 2-bit weights were no faster above.
+- The draft is not cheap enough either: 15 ms a token (67 tokens/s), 42% of
+  the target's time.
+- Speculation without a draft model helps where the output repeats its input:
+  `llama-cli --spec-type ngram-simple`, which guesses from n-grams already in
+  the context, went from 27.6 to 34.0 tokens/s (+23%) when asked to return a
+  given function with a docstring added, and gained nothing writing code from
+  scratch (27.8 and 27.7).
+- For this accelerator: speculation pays only when verification is
+  bandwidth-bound with compute to spare. `charlm4` at 16 lanes waits for
+  weights 1.7% of the time, so it would not gain either. A large model streaming
+  its weights from DDR3 would be bandwidth-bound, and could gain if the
+  hardware applied each weight word to several tokens, which it does not do
+  now.
+
 ## Decision
 
 - **Without vendor tools**, the best is 1.6–3.2 GB/s today, on experimental
