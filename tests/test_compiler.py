@@ -376,7 +376,8 @@ def attention_net(seed=3):
     shortcut is read from a nonzero address), and a classifier."""
     r = np.random.default_rng(seed)
     m = nnc.P // 8                    # channels scale with the word (one head a word)
-    h8, d = 8 * m, 16 * m
+    t = max(1, nnc.P // 16)           # and tokens beyond 16 lanes (softmax rows)
+    h8, d, ntok = 8 * m, 16 * m, 16 * t
     specs = [("conv", 1, 1, d)] * 4 + [("transpose",)]
     a = 1 / np.sqrt(h8)
     specs += [("matmul", dict(b=3, n=h8, alpha=a)),                  # S0 = Q0.K0^T
@@ -385,7 +386,7 @@ def attention_net(seed=3):
               ("matmul", dict(b=3, n=h8, a_off=h8, b_off=h8, alpha=a)),  # S1 = Q1.K1^T
               ("softmax",),                                          # A1
               ("matmul", dict(b=5, b_pix0=h8, b_npix=h8, c0=h8, into=8)),  # O[:, 8:] = A1.V1
-              ("conv", 1, 1, d), ("conv", 1, 1, 16), ("fc", 10)]    # + S1: 16 tokens
+              ("conv", 1, 1, d), ("conv", 1, 1, ntok), ("fc", 10)]  # + S1: ntok tokens
     links = [(0, None), (1, None), (1, None), (1, None), (4, None),
              (2, None), (6, None), (7, None), (2, None), (9, None), (10, None),
              (11, 1), (12, 9), (13, None)]
@@ -395,10 +396,10 @@ def attention_net(seed=3):
             oc = spec[3]
             fparams.append((r.normal(0, 0.4, (oc, d if fparams else h8)), r.normal(0, 0.1, oc)))
         elif spec[0] == "fc":
-            fparams.append((r.normal(0, 0.1, (10, 256)), r.normal(0, 0.1, 10)))
+            fparams.append((r.normal(0, 0.1, (10, ntok * ntok)), r.normal(0, 0.1, 10)))
         else:
             fparams.append(None)
-    return (4, 4, h8), specs, fparams, links, [0, 1, 2, 3]
+    return (4, 4 * t, h8), specs, fparams, links, [0, 1, 2, 3]
 
 
 def attention_ref(x, fparams):
@@ -1180,28 +1181,29 @@ def norm_act_net(seed=9):
     a second RMSNorm (over 64 channels) with a learned beta, a layer with
     a sigmoid table and a shortcut, a tanh fc layer, and a classifier."""
     r = np.random.default_rng(seed)
-    specs = [("rmsnorm",), ("conv", 1, 1, 32), ("conv", 1, 1, 32), ("conv", 1, 1, 16),
+    c = 16 * max(1, nnc.P // 16)      # the first RMSNorm's row: a multiple of P
+    specs = [("rmsnorm",), ("conv", 1, 1, 32), ("conv", 1, 1, 32), ("conv", 1, 1, c),
              ("conv", 1, 1, 64), ("rmsnorm",), ("conv", 1, 1, 64), ("fc", 24), ("fc", 10)]
     links = [(0, None), (1, None), (1, None), (2, 0), (4, None), (5, None), (6, 5),
              (7, None), (8, None)]
     act = {1: "silu", 2: "gelu", 6: "sigmoid", 7: "tanh"}
-    fparams = [(r.normal(1, 0.3, 16), np.zeros(16)),
-               (r.normal(0, 0.4, (32, 16)), r.normal(0, 0.2, 32)),
-               (r.normal(0, 0.4, (32, 16)), r.normal(0, 0.2, 32)),
-               (r.normal(0, 0.2, (16, 32)), r.normal(0, 0.1, 16)),
-               (r.normal(0, 0.3, (64, 16)), r.normal(0, 0.1, 64)),
+    fparams = [(r.normal(1, 0.3, c), np.zeros(c)),
+               (r.normal(0, 0.4, (32, c)), r.normal(0, 0.2, 32)),
+               (r.normal(0, 0.4, (32, c)), r.normal(0, 0.2, 32)),
+               (r.normal(0, 0.2, (c, 32)), r.normal(0, 0.1, c)),
+               (r.normal(0, 0.3, (64, c)), r.normal(0, 0.1, 64)),
                (r.normal(1, 0.3, 64), r.normal(0, 0.2, 64)),
                (r.normal(0, 0.2, (64, 64)), r.normal(0, 0.1, 64)),
                (r.normal(0, 0.05, (24, 512)), r.normal(0, 0.1, 24)),
                (r.normal(0, 0.3, (10, 24)), r.normal(0, 0.1, 10))]
-    return (2, 4, 16), specs, fparams, links, [3, 4], act
+    return (2, 4, c), specs, fparams, links, [3, 4], act
 
 
 def norm_act_images(n, seed=8):
     """Random pixels, with constant, all-zero and single-spike rows mixed in
     (RMSNorm: D = 0, and the largest normalized value, sqrt(C) * 256)."""
     r = np.random.default_rng(seed)
-    x = r.integers(0, 128, (n, 2, 4, 16))
+    x = r.integers(0, 128, (n, 2, 4, 16 * max(1, nnc.P // 16)))
     x[::3, 0, 0] = r.integers(0, 128, (len(x[::3]), 1))
     x[1::3, 0, 1] = 0
     x[2::3, 1, 2] = 0

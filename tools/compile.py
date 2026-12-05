@@ -319,7 +319,7 @@ def main():
                     help="diffusion model: also draw the digits 0..N-1 with the golden "
                          "model and append every denoising step's input")
     ap.add_argument("--seed", type=int, default=0, help="--diffusion: the noise to start from")
-    ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
+    ap.add_argument("--lanes", type=int, choices=(8, 16, 32), default=8,
                     help="MAC lanes, bytes per memory word (the hardware's P)")
     ap.add_argument("--w4", action="store_true",
                     help="4-bit weights in every hidden conv / fc layer (for a model "

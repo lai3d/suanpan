@@ -12,7 +12,8 @@ an RTL regression for the shortcut path and the third activation buffer.
     python tests/make_residual_net.py --norm   # writes build/normtest/
     python tests/make_residual_net.py --w4     # writes build/w4test/
 
---lanes 16 (with any of them) compiles for 16 MAC lanes, into build/<name>-p16/.
+--lanes 16 or 32 (with any of them) compiles for that many MAC lanes, into
+build/<name>-p16/ or -p32/.
 
 --signed builds layers without ReLU instead (tests/test_compiler.py,
 signed_graph): signed activations, a signed shortcut and max pooling over
@@ -95,7 +96,8 @@ def vit():
     import nnc
     out = out_dir("vittest")
     m = nnc.P // 8                  # channels scale with the word
-    shape, specs, fparams, links, linear, pos = tc.vit_net(shape=(4, 4, 8 * m), d=16 * m,
+    t = max(1, nnc.P // 16)         # and tokens beyond 16 lanes (softmax rows, transposes)
+    shape, specs, fparams, links, linear, pos = tc.vit_net(shape=(4, 4 * t, 8 * m), d=16 * m,
                                                            mlp=32 * m)
     geo = nnc.geometry(shape, specs, links, linear, pos)
     rng = np.random.default_rng(12)
@@ -109,7 +111,8 @@ def lm():
     import nnc
     rng = np.random.default_rng(21)
     m = nnc.P // 8                  # channels, and the V^T cache's tokens per word
-    for name, t_in, tmax, n_seq, classes in (("lmtest", 1, 16, 13, 10),
+    t = max(1, nnc.P // 16)         # the V^T cache's tokens: a multiple of P
+    for name, t_in, tmax, n_seq, classes in (("lmtest", 1, 16 * t, 13, 10),
                                              ("lmptest", 6, 24 * m, 8, 2)):
         out = out_dir(name)
         geo_p, geo, q, _ = tc.decoder_build(tmax, t_in, classes)

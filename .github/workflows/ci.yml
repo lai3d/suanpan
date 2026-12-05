@@ -174,7 +174,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all four together
+      # the same release as the verify job; bump all five together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -250,7 +250,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all four together
+      # the same release as the verify job; bump all five together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -304,7 +304,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all four together
+      # the same release as the verify job; bump all five together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -361,3 +361,69 @@ jobs:
           make fpga-sim PY=python NET=build/vittest-p16
           make fpga PY=python NET=build/charlm-p16 SDRAM=1
           make fpga PY=python NET=build/dit-p16 SDRAM=1
+
+  lanes32:
+    name: 32 MAC lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # the same release as the verify job; bump all five together
+      - uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          version: '2026-12-02'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tool versions
+        run: |
+          iverilog -V | head -1
+          verilator --version
+          yosys -V
+
+      - name: Cache MNIST
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: mnist-v1
+
+      # its own job: lanes16 takes about 26 minutes already
+      - name: 32 MAC lanes (LANES=32), every network that fits them (Verilator), the DDR3 fetcher, and synthesis
+        run: |
+          make lint LANES=32
+          make model PY=python ARCH=cnn LANES=32
+          make sim-full PY=python ARCH=cnn LANES=32 N_FULL=2000 VOBJ=build/obj32
+          make model PY=python ARCH=mlp LANES=32
+          make sim-full PY=python ARCH=mlp LANES=32 N_FULL=2000 VOBJ=build/obj32
+          make model PY=python ARCH=stress LANES=32
+          make sim-full PY=python ARCH=stress LANES=32 N_FULL=1000 VOBJ=build/obj32
+          for t in restest signtest attntest smtest lntest vittest normtest w4test; do
+            make $t PY=python LANES=32
+            make sim-full PY=python MEM=build/$t-p32 LANES=32 N_FULL=200 VOBJ=build/obj32
+          done
+          make lmtest PY=python LANES=32
+          make sim-full PY=python MEM=build/lmtest-p32 LANES=32 N_FULL=416 VOBJ=build/obj32
+          make sim-full PY=python MEM=build/lmptest-p32 LANES=32 N_FULL=128 VOBJ=build/obj32
+          make lenet5 PY=python LANES=32
+          make sim-full PY=python MEM=build/lenet5-p32 LANES=32 N_FULL=300 VOBJ=build/obj32
+          make cifar10-ci PY=python LANES=32
+          make sim-full PY=python MEM=build/cifar10-ci-p32 LANES=32 N_FULL=32 VOBJ=build/obj32
+          make charlm PY=python LANES=32
+          make sim-full PY=python MEM=build/charlm-p32 LANES=32 N_FULL=640 VOBJ=build/obj32
+          make charlm4 PY=python LANES=32
+          make sim-full PY=python MEM=build/charlm4-p32 LANES=32 N_FULL=640 VOBJ=build/obj32
+          make dit PY=python LANES=32
+          make sim-full PY=python MEM=build/dit-p32 LANES=32 N_FULL=208 VOBJ=build/obj32
+          make resnet-ci PY=python LANES=32
+          make sim-full PY=python MEM=build/resnet-ci-p32 LANES=32 N_FULL=4 VOBJ=build/obj32
+          make sim PY=python MEM=build/restest-p32 LANES=32 N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
+          make sim PY=python MEM=build/charlm4-p32 LANES=32 N=30 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make synth LANES=32

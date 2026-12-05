@@ -296,39 +296,46 @@ dominate chip area by a wide margin.
 The longest path is one of the 9×17 multipliers in the requantization
 pipeline.
 
-### 16 MAC lanes
+### 16 and 32 MAC lanes
 
 The datapath's width is a parameter, `P` in `nn_accel` (default 8): P
 multipliers, P-byte memory words, channels padded to a multiple of P. With
-`LANES=16`, the compiler (`--lanes 16` for `tools/compile.py` and
-`model/train.py`), the testbench and synthesis are built for 16 lanes, and
-each network goes to `build/<network>-p16`. The RTL needed one fix, the
-first level of softmax's row maximum, which compared 8 bytes of the word.
-In simulation every network that compiles for 16 lanes matches the golden
-model bit for bit:
+`LANES=16` or `LANES=32`, the compiler (`--lanes` for `tools/compile.py` and
+`model/train.py`), the testbench and synthesis are built for that many lanes,
+and each network goes to `build/<network>-p16` or `-p32`. The RTL needed one
+fix for each: the first level of softmax's row maximum compared 8 bytes of
+the word, and after the fix for 16, 16 bytes. The tree is now written for
+any P up to 32, with at most two levels between registers (three in a row
+set the clock at 32 lanes). In simulation every network that compiles for
+16 or 32 lanes matches the golden model bit for bit:
 
-| Network | Cycles per inference, 8 lanes | 16 lanes | |
-|---|---|---|---|
-| MLP | 6,379 | 3,203 | 1.99× |
-| CIFAR-10 CNN | 398,166 | 199,126 | 2.00× |
-| Residual CIFAR-10 network | 2,164,644 | 1,082,404 | 2.00× |
-| Character LM, per character | 20,457 | 11,981 | 1.71× |
-| MNIST CNN | 8,651 | 10,995 | 0.79× |
-| LeNet-5 | 79,807 | 107,429 | 0.74× |
-| Vision transformer | 1,113,600 | does not compile (heads of 24 channels) | |
-| Diffusion transformer, per denoising step | 1,300,683 | 742,091 | 1.75× |
+| Network | Cycles per inference, 8 lanes | 16 lanes | 32 lanes | 16 vs 8 | 32 vs 8 |
+|---|---|---|---|---|---|
+| MLP | 6,379 | 3,203 | 1,647 | 1.99× | 3.87× |
+| CIFAR-10 CNN | 398,166 | 199,126 | 210,710 | 2.00× | 1.89× |
+| Residual CIFAR-10 network | 2,164,644 | 1,082,404 | 1,094,244 | 2.00× | 1.98× |
+| Character LM, per character | 20,457 | 11,981 | 7,743 | 1.71× | 2.64× |
+| MNIST CNN | 8,651 | 10,995 | 21,587 | 0.79× | 0.40× |
+| LeNet-5 | 79,807 | 107,429 | 209,783 | 0.74× | 0.38× |
+| Vision transformer | 1,113,600 | does not compile (heads of 24 channels) | does not compile | | |
+| Diffusion transformer, per denoising step | 1,300,683 | 742,091 | 464,843 | 1.75× | 2.80× |
 
 The lanes split a window's input channels; the outputs are still computed
 one at a time. So 16 lanes halve every layer whose windows are several words
-long, and nothing else. The MNIST CNN and LeNet-5 get slower: their first
+long, and nothing else; 32 lanes halve them again, and pad more. The CIFAR-10
+networks gain nothing from 32: their first layers have 16 channels, padded
+to 32, so the large early layers compute twice the outputs at half the
+cycles each. The MNIST CNN and LeNet-5 get slower: their first
 layer has 4 and 1 input channels (overlap packing already fills the word),
 and its 8 and 6 output channels are padded to 16, which doubles the outputs
 of the layer that takes most of their cycles. The language model gains less
 than 2× because attention over the 64-token caches and the norms work a byte
 at a time. Attention heads and the rows of softmax and LayerNorm must be a
-multiple of 16 channels (the regression networks are scaled by P/8 for 16
-lanes, so that they test the same word boundaries); the trained vision
-transformer, with heads of 24, does not compile for 16 lanes.
+multiple of P channels (the regression networks are scaled by P/8, so that
+they test the same word boundaries, and at 32 lanes their token counts and
+the first RMSNorm's row by P/16, so that rows of softmax and transposes stay
+multiples of P); the trained vision transformer, with heads of 24, does not
+compile for 16 or 32 lanes.
 
 Synthesized for 16 lanes: 53,264 combinational cells + 3,853 flip-flops,
 376,960 µm² of logic (+12%), longest path 3.2 ns (roughly 313 MHz). ABC
@@ -337,6 +344,16 @@ depend on P; what really sets it is not known yet. The memories hold the same
 bytes in words twice as wide. The Tang Nano 20K runs 16-lane networks too,
 bit-exact on their full test sets (see 16 MAC lanes on the board, under FPGA);
 there the 2× pays off for the CIFAR-10 CNN only.
+
+Synthesized for 32 lanes: 68,796 combinational cells + 5,182 flip-flops,
+498,409 µm² of logic (48% more than 8 lanes), longest path 4.25 ns (roughly
+235 MHz). The path starts at the products and runs through the adder tree,
+which sums 32 of them in one stage, a level more than at 16. The 32-lane
+build is meant for the Tang Mega 138K's DDR3. At 100 MHz it reads at most
+3.2 GB/s of 8-bit weights, the DDR3's whole bandwidth, so weights may come
+to set the speed. The DDR3 fetcher passes at 32 lanes too: there a 256-bit
+beat is exactly one word. The Tang Nano 20K does not take 32 lanes, and the
+GPU executor, which reads P from `meta.hex`, has not been run at 32.
 
 ### History
 
