@@ -526,7 +526,8 @@ module nn_accel #(
     // A row is read three times: one word per cycle for its maximum, then one
     // byte per cycle for the sum of e, then again for the outputs, with the
     // divider in between. One operation per stage, so that none of this is
-    // slower than the MAC (P = 8 is assumed by the max tree):
+    // slower than the MAC (at most two levels of the max tree a stage, which
+    // covers P up to 32):
     //   max pass:   m0 word, m1 / m2 / m3 levels of the max tree, then m
     //   byte passes: b0 x  b1 d = m - x  b2 d * K  b3 t = >> KS  b4 e
     //                b5 sum += e (sum pass) or e * R as e[7:0] * R and e[15:8] * R
@@ -547,20 +548,36 @@ module nn_accel #(
     logic [23:0]       sm_r;                // R
     logic [5:0]        sm_dcnt;
     logic [P*8-1:0]    m0_w;
-    logic signed [7:0] m1 [0:3];           // maxima of the word's four quarters
-    logic signed [7:0] m1_n [0:3];         // ... of m0_w, P/4 bytes each
+    // A tree, not a chain, which would set the clock, with at most two levels
+    // between registers: m1 holds the maxima of the word's quarters (P <= 16:
+    // one level at 8, two at 16) or of its groups of four bytes (P = 32, two
+    // levels), m2 those of m1's halves (one level, or two at P = 32), m3 the
+    // word's.
+    localparam int M1  = P > 16 ? P / 4 : 4;            // entries of m1
+    localparam int L1  = P > 16 ? 2 : LP - 2;           // levels into m1
+    localparam int L2  = $clog2(M1) - 1;                // levels into m2
+    logic signed [7:0] m1 [0:M1-1];
+    logic signed [7:0] m1_n [0:M1-1];
     logic signed [7:0] m2 [0:1];
+    logic signed [7:0] m2_n [0:1];
     logic signed [7:0] m3;
-    // pairwise maxima of m0_w's bytes, then (P = 16) of those pairs: a tree,
-    // not a chain, which would set the clock
-    logic signed [7:0] mp [0:P/2-1];
+    logic signed [7:0] mp [0:P-1];
+    logic signed [7:0] mq [0:M1-1];
     always_comb begin
-        for (int k = 0; k < P/2; k++)
-            mp[k] = ($signed(m0_w[16*k +: 8]) > $signed(m0_w[16*k+8 +: 8]))
-                    ? m0_w[16*k +: 8] : m0_w[16*k+8 +: 8];
-        for (int k = 0; k < 4; k++)
-            if (P == 8) m1_n[k] = mp[k];
-            else        m1_n[k] = (mp[2*k] > mp[2*k+1]) ? mp[2*k] : mp[2*k+1];
+        for (int k = 0; k < P; k++) mp[k] = m0_w[k*8 +: 8];
+        for (int l = 0; l < L1; l++)              // level l leaves P >> (l + 1)
+            for (int k = 0; k < P / 2; k++)
+                if (k < (P >> (l + 1)))
+                    mp[k] = (mp[2*k] > mp[2*k+1]) ? mp[2*k] : mp[2*k+1];
+        for (int k = 0; k < M1; k++) m1_n[k] = mp[k];
+    end
+    always_comb begin
+        for (int k = 0; k < M1; k++) mq[k] = m1[k];
+        for (int l = 0; l < L2; l++)
+            for (int k = 0; k < M1 / 2; k++)
+                if (k < (M1 >> (l + 1)))
+                    mq[k] = (mq[2*k] > mq[2*k+1]) ? mq[2*k] : mq[2*k+1];
+        for (int k = 0; k < 2; k++) m2_n[k] = mq[k];
     end
     logic [9:0]        bv;                  // byte pass stage valid
     logic signed [7:0] b0_x;
@@ -804,7 +821,7 @@ module nn_accel #(
             sm_lane     <= '0;
             mv          <= '0;
             m0_w        <= '0;
-            for (int k = 0; k < 4; k++) m1[k] <= '0;
+            for (int k = 0; k < M1; k++) m1[k] <= '0;
             for (int k = 0; k < 2; k++) m2[k] <= '0;
             m3          <= '0;
             bv          <= '0;
@@ -911,10 +928,9 @@ module nn_accel #(
                     m0_w[k*8 +: 8] <= (c_causal && 16'({m_idx, LP'(k)}) > sm_lim)
                                       ? 8'h80 : a_q[k*8 +: 8];
             if (mv[1])
-                for (int k = 0; k < 4; k++) m1[k] <= m1_n[k];
+                for (int k = 0; k < M1; k++) m1[k] <= m1_n[k];
             if (mv[2])
-                for (int k = 0; k < 2; k++)
-                    m2[k] <= (m1[2*k] > m1[2*k+1]) ? m1[2*k] : m1[2*k+1];
+                for (int k = 0; k < 2; k++) m2[k] <= m2_n[k];
             if (mv[3]) m3 <= (m2[0] > m2[1]) ? m2[0] : m2[1];
 
             bv <= {bv[8:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};

@@ -4,8 +4,9 @@ TB   := tb/tb_nn_accel.sv
 N    ?= 100
 # Network to build and simulate: cnn (default) or mlp.
 ARCH ?= cnn
-# MAC lanes (the hardware's P, bytes per memory word): 8 or 16. Networks
-# compiled for 16 go to build/<name>-p16; the testbench is built for LANES.
+# MAC lanes (the hardware's P, bytes per memory word): 8, 16 or 32. Networks
+# compiled for 16 or 32 go to build/<name>-p16 or -p32; the testbench is
+# built for LANES.
 LANES ?= 8
 LSUF := $(if $(filter-out 8,$(LANES)),-p$(LANES))
 # Directory with the memory images. Override to run a network produced by
@@ -54,7 +55,7 @@ wave: $(MEM)/weights.hex
 	iverilog -g2012 -o build/tb.vvp $(RTL) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=1 +VCD
 
-WBITS = $(if $(filter 16,$(LANES)),128,64)
+WBITS = $(if $(filter 32,$(LANES)),256,$(if $(filter 16,$(LANES)),128,64))
 lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv

@@ -150,7 +150,7 @@ def main():
     ap.add_argument("--arch", choices=ARCHS, default="cnn")
     ap.add_argument("--n-test", type=int, default=10000)
     ap.add_argument("--onnx", type=Path, help="also write the float model as ONNX")
-    ap.add_argument("--lanes", type=int, choices=(8, 16), default=8,
+    ap.add_argument("--lanes", type=int, choices=(8, 16, 32), default=8,
                     help="MAC lanes (the hardware's P); not 8: build/<arch>-p<N>/")
     args = ap.parse_args()
     nnc.P = args.lanes
