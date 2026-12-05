@@ -1,0 +1,51 @@
+# LibreLane configuration for nn_chip sized to the MNIST CNN (build/cnn):
+# the logic and its ten SRAM macros in one layout. asic/chip.sh copies this
+# file next to the prepared netlist and runs the flow there. The macro
+# instances are the ones asic/chip_prep.sh lists in macros.txt; another
+# network has other macros and needs a floorplan of its own.
+DESIGN_NAME: nn_chip
+VERILOG_FILES: dir::nn_chip_syn.v
+SYNTH_ELABORATE_ONLY: true
+CLOCK_PORT: clk
+RUN_LINTER: false
+# The layout KLayout writes is the one checked. Magic's, read back from the
+# macros' GDS, has several top cells (it does not know some of the SRAM
+# cells' layers), and KLayout's DRC and rendering stop at that.
+PRIMARY_GDSII_STREAMOUT_TOOL: klayout
+
+# Floorplan (um). Weights (4 x 32x512): three along the bottom, one on the
+# left. Parameters (2 x 32x256) on the right. The two buffers (2 x 32x256
+# each) along the top. The cells go in the middle and into the channels.
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 2290, 1980]
+PL_TARGET_DENSITY_PCT: 40
+
+VDD_NETS: [vccd1]
+GND_NETS: [vssd1]
+PDN_MACRO_CONNECTIONS: ["u_.* vccd1 vssd1 vccd1 vssd1"]
+
+MACROS:
+  sky130_sram_2kbyte_1rw1r_32x512_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef]
+    vh: [dir::macros/sky130_sram_2kbyte_1rw1r_32x512_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib]
+    instances:
+      u_wmem_r0_c0: {location: [60, 60], orientation: N}
+      u_wmem_r0_c1: {location: [803, 60], orientation: N}
+      u_wmem_r1_c0: {location: [1546, 60], orientation: N}
+      u_wmem_r1_c1: {location: [60, 560], orientation: N}
+  sky130_sram_1kbyte_1rw1r_32x256_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef]
+    vh: [dir::macros/sky130_sram_1kbyte_1rw1r_32x256_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib]
+    instances:
+      u_bmem_r0_c0: {location: [1750, 560], orientation: N}
+      u_bmem_r0_c1: {location: [1750, 1040], orientation: N}
+      u_bufa_r0_c0: {location: [60, 1522], orientation: N}
+      u_bufa_r0_c1: {location: [635, 1522], orientation: N}
+      u_bufb_r0_c0: {location: [1210, 1522], orientation: N}
+      u_bufb_r0_c1: {location: [1750, 1522], orientation: N}

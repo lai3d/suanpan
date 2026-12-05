@@ -84,7 +84,16 @@ module tb_nn_accel;
 
     // GATE: a synthesized netlist has no parameters and no named memories;
     // its weight and bias ROMs are baked in at synthesis time.
+`ifdef CHIP
+    // CHIP: nn_accel sized to the network, on SRAM macros (asic/nn_chip.sv);
+    // its memories load their own images, or (with GATE, a netlist) the
+    // generated chip_preload.vh puts them into the macros' models.
 `ifdef GATE
+    nn_chip dut (
+`else
+    nn_chip #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
+`endif
+`elsif GATE
     nn_accel dut (
 `elsif DDR3
 `ifndef W_RING
@@ -252,7 +261,11 @@ module tb_nn_accel;
             $dumpvars(0, tb_nn_accel);
         end
         // weight and parameter memories are ROM images on the chip
-`ifdef DDR3
+`ifdef CHIP
+`ifdef GATE
+`include "chip_preload.vh"
+`endif
+`elsif DDR3
         if (!$value$plusargs("DDR3_ORG=%d", org0)) org0 = 0;
         w_org = 20'(org0);
         $readmemh({mem, "/weights.hex"}, wfull);
@@ -294,7 +307,9 @@ module tb_nn_accel;
             $display("RESULT: FAIL");
             $finish;
         end
-`ifndef GATE
+`ifdef CHIP
+`elsif GATE
+`else
         // constant tensors (per-pixel biases), preloaded like the weights;
         // a bit of meta[3] per buffer that holds any
         if (meta[3][0]) $readmemh({mem, "/bufa.hex"}, dut.u_bufa.mem);
