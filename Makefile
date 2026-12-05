@@ -23,18 +23,30 @@ VOBJ ?= build/obj
 model $(MEM)/weights.hex:
 	$(PY) model/train.py --arch $(ARCH) --onnx build/$(ARCH)$(LSUF)/model.onnx --lanes $(LANES)
 
+# DDR3=1: weights loaded by fpga/ddr3_fetch.sv from a model of the DDR3 IP
+# (tb/ddr3_model.sv), in a ring of W_RING words (default 2^14 - 1, 1 = the
+# largest layer); DDR3_SEED= varies its
+# stalls, DDR3_STALL= (percent of cycles, default 10) and DDR3_LAT= (read
+# latency in cycles, default 20) override the model's, DDR3_ORG= puts the
+# weights at that word of DDR3 instead of 0.
+# W_RING=1 is the network's largest layer, the smallest ring that works.
+DDR3_RING = $(if $(filter 1,$(W_RING)),$(shell $(PY) -c "print(max(int(l[-5:], 16) for l in open('$(MEM)/wseg.hex').read().split()))"),$(W_RING))
+SIMDDR3 = $(if $(filter 1,$(DDR3)),-DDDR3 $(if $(W_RING),-DW_RING=$(DDR3_RING)))
+DDR3ARGS = $(if $(DDR3_SEED),+DDR3_SEED=$(DDR3_SEED)) $(if $(DDR3_STALL),+DDR3_STALL=$(DDR3_STALL)) $(if $(DDR3_LAT),+DDR3_LAT=$(DDR3_LAT)) $(if $(DDR3_ORG),+DDR3_ORG=$(DDR3_ORG))
+DDR3SRC = $(if $(filter 1,$(DDR3)),fpga/ddr3_fetch.sv tb/ddr3_model.sv)
+
 # Quick check with Icarus Verilog (N images, default 100).
 sim: $(MEM)/weights.hex
-	iverilog -g2012 $(if $(WEXT),-DWEXT) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(TB)
-	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) | tee build/sim.log
+	iverilog -g2012 $(if $(WEXT),-DWEXT) $(SIMDDR3) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(DDR3SRC) $(TB)
+	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) $(DDR3ARGS) | tee build/sim.log
 	@grep -q "RESULT: PASS" build/sim.log
 
 # Full 10,000-image test set with Verilator (compiled, much faster).
 sim-full: $(MEM)/weights.hex
-	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) -DLANES=$(LANES) \
-	    --top-module tb_nn_accel -o tb $(RTL) $(TB) > build/verilator.log 2>&1 \
+	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) $(SIMDDR3) -DLANES=$(LANES) \
+	    --top-module tb_nn_accel -o tb $(RTL) $(DDR3SRC) $(TB) > build/verilator.log 2>&1 \
 	    || (cat build/verilator.log; exit 1)
-	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) | tee $(VOBJ)/sim-full.log
+	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) $(DDR3ARGS) | tee $(VOBJ)/sim-full.log
 	@grep -q "RESULT: PASS" $(VOBJ)/sim-full.log
 
 # Dump a waveform for one image -> build/tb.vcd
@@ -42,8 +54,10 @@ wave: $(MEM)/weights.hex
 	iverilog -g2012 -o build/tb.vvp $(RTL) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=1 +VCD
 
+WBITS = $(if $(filter 16,$(LANES)),128,64)
 lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) --top-module nn_accel $(RTL)
+	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
 PERIOD ?= 10000
