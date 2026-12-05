@@ -62,8 +62,10 @@ module tb_nn_accel;
 
     // per-layer weight loading (WEXT only)
     localparam int W_AW = 14;
+    logic [19:0]        wl_free;
 `ifdef DDR3
     // driven by ddr3_fetch
+    logic [19:0]        wl_have;
     logic               wl_wait, wl_ready;
     logic [6:0]         wl_layer;
     logic [19:0]        wl_base;
@@ -71,6 +73,7 @@ module tb_nn_accel;
     logic [W_AW-1:0]    w_waddr, wl_off;
     logic [P*8-1:0]     w_wdata;
 `else
+    logic [19:0]        wl_have = '1;      // the whole layer, always
     logic               wl_wait, wl_ready = 0;
     logic [6:0]         wl_layer;
     logic [19:0]        wl_base;
@@ -89,7 +92,7 @@ module tb_nn_accel;
 `endif
     localparam int RING = `W_RING;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
-               .W_DEPTH(RING)) dut (
+               .W_STREAM(1'b1), .W_DEPTH(RING)) dut (
 `elsif WEXT
     localparam int RING = (1 << W_AW) - 1;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
@@ -98,7 +101,8 @@ module tb_nn_accel;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,
+        .w_we, .w_waddr, .w_wdata,
         .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
@@ -124,7 +128,7 @@ module tb_nn_accel;
     ddr3_fetch #(.WBITS(P*8), .RING_WORDS(RING), .RING_AW(W_AW)) u_fetch (
         .clk, .rst_n, .pf_layer, .pf_seg(wseg[pf_layer[5:0]]), .cons_len(wseg[wl_layer[5:0]][19:0]),
         .n_layers(num_layers), .w_org(w_org), .up_mode, .up_valid, .up_ready, .up_data, .up_last, .up_busy,
-        .wl_wait, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_have, .wl_free, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
         .init_calib_complete(d_calib), .cmd_ready(d_cmd_ready), .cmd(d_cmd), .cmd_en(d_cmd_en),
         .addr(d_addr), .wr_data_rdy(d_wr_rdy), .wr_data(d_wr_data), .wr_data_en(d_wr_en),
         .wr_data_end(d_wr_end), .wr_data_mask(d_mask), .rd_data(d_rd_data),
@@ -135,7 +139,23 @@ module tb_nn_accel;
         .wr_data_en(d_wr_en), .wr_data_end(d_wr_end), .wr_data_mask(d_mask),
         .rd_data(d_rd_data), .rd_data_valid(d_rd_valid), .rd_data_end(d_rd_end),
         .burst(1'b0), .errors(d_errors), .reads(d_reads), .writes(d_writes));
-    always @(posedge clk) if (busy && wl_wait) wait_cycles <= wait_cycles + 1;
+    // every ring word read must be the weight word the walk is at: a word the
+    // fetcher has not written yet, or has written over, shows up here first
+    logic           rd_chk = 0;
+    logic [P*8-1:0] rd_exp;
+    int             rd_bad = 0;
+    always @(posedge clk) begin
+        rd_chk <= dut.w_rd;
+        rd_exp <= wfull[wseg[wl_layer[5:0]][39:20] + dut.w_lword];
+        if (rd_chk && dut.w_q !== rd_exp) begin
+            if (rd_bad < 5)
+                $display("DDR3: %0t layer %0d read %h, expected %h (word %0d of the layer)", $time,
+                         wl_layer, dut.w_q, rd_exp, dut.w_lword);
+            rd_bad <= rd_bad + 1;
+        end
+    end
+    // waiting for weights: for a layer to be handed over, or for a word of it
+    always @(posedge clk) if (busy && (wl_wait || dut.w_stall)) wait_cycles <= wait_cycles + 1;
 
     // org: where the weights go; the fetcher reads it while up_mode is low
     task automatic upload(input int org);
@@ -344,7 +364,8 @@ module tb_nn_accel;
                  busy_cycles > 0 ? wait_cycles * 100 / busy_cycles : 0);
         $display("DDR3              : %0d weight words, ring %0d words, %0d beats read, %0d written",
                  w_words, RING, d_reads, d_writes);
-        errors += d_errors;
+        if (rd_bad > 0) $display("DDR3              : %0d ring reads of the wrong word", rd_bad);
+        errors += d_errors + rd_bad;
 `elsif WEXT
         $display("cycles / inference: %0d (including weight loading)", busy_cycles / longint'(n));
         $display("weight loads      : %0d layers, %0d words per inference",

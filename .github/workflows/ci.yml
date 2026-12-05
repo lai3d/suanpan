@@ -200,6 +200,8 @@ jobs:
           make normtest PY=python
           make w4test PY=python
           make charlm PY=python
+          make charlm4 PY=python
+          make lmtest PY=python
           make w4test PY=python LANES=16
           make charlm4 PY=python LANES=16
 
@@ -222,16 +224,24 @@ jobs:
           make fpga-sim PY=python NET=build/w4test-p16 SDRAM=1 W_RING=1 FPGA_N=6
           make fpga PY=python NET=build/charlm4-p16 SDRAM=1
 
-      # about 80 s: the smallest rings, heavy stalls, weights at odd DDR3
-      # addresses (segments mid-beat), and a read latency longer than an
-      # upload, so that reads in flight must be dropped
-      - name: Weights from a DDR3 model (fpga/ddr3_fetch.sv, tb/ddr3_model.sv)
+      # about 2 minutes: the largest layer's ring (W_RING=1) and the smallest
+      # that streaming allows (W_RING=0, rings shorter than a layer), heavy
+      # stalls, weights at odd DDR3 addresses (segments mid-beat), and a read
+      # latency longer than an upload, so that reads in flight must be dropped
+      - name: Weights from a DDR3 model (fpga/ddr3_fetch.sv, tb/ddr3_model.sv), streamed
         run: |
           make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
           make sim PY=python MEM=build/restest N=12 DDR3=1 DDR3_LAT=2000 DDR3_ORG=5
           make sim PY=python MEM=build/w4test N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
           make sim PY=python MEM=build/charlm N=20 DDR3=1 W_RING=1 DDR3_ORG=1
           make sim PY=python LANES=16 MEM=build/charlm4-p16 N=30 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
+          make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_LAT=2000 DDR3_ORG=5
+          make sim PY=python MEM=build/w4test N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/charlm N=12 DDR3=1 W_RING=0 DDR3_ORG=1
+          make sim PY=python MEM=build/charlm4 N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/lmtest N=40 DDR3=1 W_RING=0 DDR3_ORG=5
+          make sim PY=python LANES=16 MEM=build/charlm4-p16 N=30 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
 
   # The gate-level simulation alone takes about 20 minutes, so it runs as a
   # job of its own, in parallel, with its own time limit.
@@ -426,4 +436,6 @@ jobs:
           make sim-full PY=python MEM=build/resnet-ci-p32 LANES=32 N_FULL=4 VOBJ=build/obj32
           make sim PY=python MEM=build/restest-p32 LANES=32 N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
           make sim PY=python MEM=build/charlm4-p32 LANES=32 N=30 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/charlm4-p32 LANES=32 N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/lmtest-p32 LANES=32 N=40 DDR3=1 W_RING=0 DDR3_ORG=5
           make synth LANES=32

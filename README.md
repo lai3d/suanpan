@@ -762,12 +762,36 @@ IP's port list and Sipeed's DDR3 test for the board, not from Gowin's
 documentation. It models calibration, refresh, row changes, random stalls and
 in-order read data, and counts any protocol slip as an error. Its timing is
 a guess, so the board will have the last word. `make sim DDR3=1 W_RING=1`
-runs a network through both with the smallest ring. The testbench uploads
+runs a network through both with a ring the size of its largest layer. The testbench uploads
 the weights twice, the second time one word further on, while reads may be
 in flight. Every logit matched for the residual test network, the 4-bit test
 network, the language model, and its 4-bit version at 16 lanes, under 40%
 random stalls and read latencies from 1 to 2,000 cycles. 14 deliberate
 mistakes in the fetcher were all caught.
+
+**Streaming a layer through a ring smaller than it.** A large model's layers
+do not fit on any FPGA: one of Qwen2.5-0.5B's MLP matrices is 4.4 MB at
+8 bits, and the 138K has about 750 KB of block RAM in all. With `W_STREAM`
+the accelerator no longer waits for a whole layer. The fetcher hands a layer
+over as soon as it is asked for and reports how many of its words are in
+(`wl_have`); the walk stops for a cycle whenever the next weight word is not.
+The accelerator reports how many words it is done with (`wl_free`), and the
+fetcher writes the next words over them. A layer with one output pixel (a
+fully connected layer, or any layer of a decoder producing one token) reads
+its weights once, in order, so it may be longer than the ring. A layer with
+several output pixels (a convolution, a prompt of several tokens) rereads
+them for every pixel, so it must still fit. `make sim DDR3=1 W_RING=0` uses
+the smallest ring that works (`tools/min_ring.py`): 17 words for the
+character LM, whose largest layer is 1,088. Every logit matches there too.
+So small a ring holds less than the DDR3's read latency's worth of words,
+and the LM waits for weights a third of the time. At 64 words it does not
+wait at all. Prefill of a model whose layers do not fit would need the loop
+order changed, each weight word applied to every token before the next.
+Of 15 deliberate mistakes in the streaming logic, 13 were caught. The
+other two cannot change a result: one only delays prefetching after an
+upload, the other gives up a cycle of margin between a read and the write
+over that word, which the simulation's memory resolves in the read's favour
+(the board's block RAM may not).
 
 **Standalone operation.** The board runs without a computer. Every build
 (`FLASH=1`, the default) can read the 8 MB SPI flash the FPGA boots from:

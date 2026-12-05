@@ -25,6 +25,8 @@ module nn_accel #(
     output logic [19:0]         wl_base,
     input  logic                wl_ready,
     input  logic [W_AW-1:0]     wl_off,
+    input  logic [19:0]         wl_have,
+    output logic [19:0]         wl_free,
     input  logic                w_we,
     input  logic [W_AW-1:0]     w_waddr,
     input  logic [P*8-1:0]      w_wdata,
@@ -56,7 +58,8 @@ module nn_accel #(
 
     nn_accel_logic u_logic (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,
+        .w_we, .w_waddr, .w_wdata,
         .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data,
         .u_cfg__addr(cfg_a), .u_cfg__rdata(cfg_q),

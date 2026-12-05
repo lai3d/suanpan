@@ -26,12 +26,15 @@ model $(MEM)/weights.hex:
 
 # DDR3=1: weights loaded by fpga/ddr3_fetch.sv from a model of the DDR3 IP
 # (tb/ddr3_model.sv), in a ring of W_RING words (default 2^14 - 1, 1 = the
-# largest layer); DDR3_SEED= varies its
+# largest layer, 0 = the smallest that works); DDR3_SEED= varies its
 # stalls, DDR3_STALL= (percent of cycles, default 10) and DDR3_LAT= (read
 # latency in cycles, default 20) override the model's, DDR3_ORG= puts the
 # weights at that word of DDR3 instead of 0.
-# W_RING=1 is the network's largest layer, the smallest ring that works.
-DDR3_RING = $(if $(filter 1,$(W_RING)),$(shell $(PY) -c "print(max(int(l[-5:], 16) for l in open('$(MEM)/wseg.hex').read().split()))"),$(W_RING))
+# The fetcher streams (nn_accel's W_STREAM): W_RING=1 is the network's
+# largest layer, as for SDRAM; W_RING=0 the smallest ring streaming allows
+# (tools/min_ring.py: the largest layer with several output pixels, or a
+# kernel), which for a decoder is a few dozen words.
+DDR3_RING = $(if $(filter 1,$(W_RING)),$(shell $(PY) -c "print(max(int(l[-5:], 16) for l in open('$(MEM)/wseg.hex').read().split()))"),$(if $(filter 0,$(W_RING)),$(shell $(PY) tools/min_ring.py $(MEM)),$(W_RING)))
 SIMDDR3 = $(if $(filter 1,$(DDR3)),-DDDR3 $(if $(W_RING),-DW_RING=$(DDR3_RING)))
 DDR3ARGS = $(if $(DDR3_SEED),+DDR3_SEED=$(DDR3_SEED)) $(if $(DDR3_STALL),+DDR3_STALL=$(DDR3_STALL)) $(if $(DDR3_LAT),+DDR3_LAT=$(DDR3_LAT)) $(if $(DDR3_ORG),+DDR3_ORG=$(DDR3_ORG))
 DDR3SRC = $(if $(filter 1,$(DDR3)),fpga/ddr3_fetch.sv tb/ddr3_model.sv)
@@ -58,6 +61,7 @@ wave: $(MEM)/weights.hex
 WBITS = $(if $(filter 32,$(LANES)),256,$(if $(filter 16,$(LANES)),128,64))
 lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) --top-module nn_accel $(RTL)
+	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
