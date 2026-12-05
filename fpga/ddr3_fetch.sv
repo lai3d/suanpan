@@ -4,9 +4,13 @@
 // for nn_accel's weight ring (W_EXT = 1) what the Tang Nano 20K wrapper's
 // prefetcher does from SDRAM: it streams the layers' segments (wseg.hex) into
 // the ring in layer order, cycling through the network, as far ahead as the
-// ring has room, never over the layer that is running, and hands a layer over
-// (wl_ready, wl_off) once all its words are in. Like the SDRAM version, it
-// and the accelerator both start at layer 0 after reset and after an upload.
+// ring has room, never over the words of the running layer that nn_accel
+// still needs. Unlike the SDRAM version it streams: nn_accel runs with
+// W_STREAM = 1, a layer is handed over (wl_ready, wl_off) as soon as it is
+// asked for, wl_have tells nn_accel how many of its words are in, and
+// wl_free how many of them it is done with, so a layer with one output pixel
+// may be longer than the ring (see nn_accel). Like the SDRAM version, it and
+// the accelerator both start at layer 0 after reset and after an upload.
 // Everything runs on the IP's user clock (clk_out); the accelerator is meant
 // to run on the same clock.
 //
@@ -58,6 +62,8 @@ module ddr3_fetch #(
     output logic                up_busy,
     // nn_accel's weight ports
     input  logic                wl_wait,
+    output logic [19:0]         wl_have,    // words of the running layer in the ring
+    input  logic [19:0]         wl_free,    // words of it nn_accel is done with
     output logic                wl_ready,
     output logic [RING_AW-1:0]  wl_off,
     output logic                w_we,
@@ -127,8 +133,9 @@ module ddr3_fetch #(
     logic [CW-1:0] wr_cnt;      // words written into the ring
     logic [CW-1:0] cons_cnt;    // first word of the next layer to hand over
     logic [CW-1:0] free_cnt;    // first word of the layer running now
+    logic [CW-1:0] have;
     logic [RING_AW-1:0] wr_ra, cons_ra;
-    logic [RING_AW:0]   wr_next, cons_sum;
+    logic [RING_AW:0]   wr_next, cons_back;
     logic         pf_word, room, credit, issue_rd;
     logic [20:0]  beat_end;
     logic [KB:0]  n_b;          // words of the segment in this beat
@@ -139,7 +146,11 @@ module ddr3_fetch #(
     assign beat_end = (K == 1) ? pf_w + 1'b1 : ((pf_w >> KB) + 1'b1) << KB;
     assign n_b      = (KB+1)'(((pf_end < beat_end) ? pf_end : beat_end) - pf_w);
     assign slot0    = (K == 1) ? '0 : KB'(pf_w);
-    assign ahead    = pf_cnt - free_cnt;
+    // the words the running layer still needs are the oldest in the ring
+    assign ahead    = pf_cnt - free_cnt - CW'(wl_free);
+    // a word counted in wr_cnt is in the ring a cycle later (w_we is registered)
+    assign have     = wr_cnt - free_cnt - CW'(w_we);
+    assign wl_have  = (have >= CW'(1 << 20)) ? '1 : have[19:0];
     assign room     = ahead + CW'(n_b) <= CW'(RING_WORDS);
 
     // read FIFO: a tag per read issued, its data when it arrives, in order
@@ -179,7 +190,14 @@ module ddr3_fetch #(
     end
 
     assign wr_next  = (RING_AW+1)'(wr_ra) + 1'b1;
-    assign cons_sum = (RING_AW+1)'(cons_ra) + (RING_AW+1)'(cons_len);
+    // the ring address of word cons_cnt, counted back from the next word to
+    // write: when nn_accel asks for a layer it has read every word of the one
+    // before, so all of them have been written and at most a ring's worth
+    // since (a layer can be longer than the ring, so counting forward from
+    // the last layer's start would need a modulo)
+    assign cons_back = (RING_AW+1)'(wr_cnt - cons_cnt);
+    assign cons_ra   = ({1'b0, wr_ra} >= cons_back) ? RING_AW'({1'b0, wr_ra} - cons_back)
+                     : RING_AW'({1'b0, wr_ra} + (RING_AW+1)'(RING_WORDS) - cons_back);
 
     always_ff @(posedge clk) begin
         if (issue_rd) ftag[wp_t[FB-1:0]] <= {n_b, slot0};
@@ -190,7 +208,7 @@ module ddr3_fetch #(
         if (!rst_n) begin
             pf_layer <= '0;  pf_init <= 1'b1;  pf_w <= '0;  pf_end <= '0;
             pf_cnt   <= '0;  wr_cnt  <= '0;    cons_cnt <= '0;  free_cnt <= '0;
-            wr_ra    <= '0;  cons_ra <= '0;
+            wr_ra    <= '0;
             wp_t <= '0;  wp_d <= '0;  rp <= '0;  u_cnt <= '0;
             outstanding <= '0;  discard <= '0;
             wl_ready <= 1'b0;  wl_off <= '0;
@@ -204,7 +222,7 @@ module ddr3_fetch #(
                 // (none are issued now) are dropped when they arrive
                 pf_layer <= '0;  pf_init <= 1'b1;
                 pf_cnt   <= '0;  wr_cnt  <= '0;    cons_cnt <= '0;  free_cnt <= '0;
-                wr_ra    <= '0;  cons_ra <= '0;
+                wr_ra    <= '0;
                 wp_t <= '0;  wp_d <= '0;  rp <= '0;  u_cnt <= '0;
                 discard <= outstanding - 16'(rd_data_valid);
             end else begin
@@ -237,16 +255,13 @@ module ddr3_fetch #(
                         u_cnt <= u_cnt + 1'b1;
                     end
                 end
-                // hand a layer over: the one before it has drained
+                // hand a layer over as soon as it is asked for (the one
+                // before it has drained); its words follow, wl_have counts them
                 if (wl_wait && !wl_ready) begin
                     free_cnt <= cons_cnt;
-                    if ((wr_cnt - cons_cnt) >= CW'(cons_len)) begin
-                        wl_ready <= 1'b1;
-                        wl_off   <= cons_ra;
-                        cons_cnt <= cons_cnt + CW'(cons_len);
-                        cons_ra  <= (cons_sum >= (RING_AW+1)'(RING_WORDS))
-                                  ? RING_AW'(cons_sum - (RING_AW+1)'(RING_WORDS)) : RING_AW'(cons_sum);
-                    end
+                    wl_ready <= 1'b1;
+                    wl_off   <= cons_ra;
+                    cons_cnt <= cons_cnt + CW'(cons_len);
                 end
             end
         end

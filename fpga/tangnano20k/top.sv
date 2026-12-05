@@ -252,7 +252,8 @@ module top #(
         .ACT_TABLES(NET_ACT_TABLES), .ACT_FILE(NET_ACT_FILE)
     ) u_accel (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have('1), .wl_free(),
+        .w_we, .w_waddr, .w_wdata,
         .start, .tok_pos(tpos), .num_layers(7'(N_LAYERS)), .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );

@@ -148,6 +148,22 @@
 // the next layer, which is when it has drained the current one. A host that
 // writes each layer at 0 and only while wl_wait is high (wl_off = 0) needs
 // no more than the largest layer. With W_EXT = 0 those ports are ignored.
+//
+// Streamed weights (W_STREAM = 1, with W_EXT): the host may hand a layer over
+// before its words are in. wl_have is the number of the running layer's words
+// in the ring, from word 0 on; the walk stops (no word issued) while the next
+// weight word it needs is not among them. wl_free is the number of the layer's
+// words, from word 0 on, that it will not read again, so the host may write
+// over them: during the layer's last output pixel, the words it has read (a
+// word counts from the cycle after the one its address is issued in, so the
+// host's write, a cycle later still, cannot overtake the read), and 0
+// otherwise: from the second cycle of wl_wait on (in its first it still
+// counts the layer just finished, from which the host counts until it hands
+// the next one over) and while idle. A layer with one
+// output pixel (a fully connected layer, a decoder's token) reads its words
+// once, in order, so it can be longer than the ring; a layer with several
+// output pixels rereads them for every pixel, so it must fit. A kernel must
+// also fit (w_knext wraps once).
 module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
@@ -166,6 +182,7 @@ module nn_accel #(
     parameter int B_DEPTH    = 0,
     parameter int L_DEPTH    = 0,    // layer table entries (0 = MAX_LAYERS)
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
+    parameter bit W_STREAM   = 1'b0, // ... and streamed during it (wl_have, wl_free)
     parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
     parameter bit [3:0] BUF_SPLIT = 4'b0, // buffers (bit 0: A) stored as
                                      // half-width dual-port memories (FPGA
@@ -199,6 +216,8 @@ module nn_accel #(
     output logic [19:0]         wl_base,    // its first weight word
     input  logic                wl_ready,   // 1-cycle pulse: weights loaded
     input  logic [W_AW-1:0]     wl_off,     // with wl_ready: ring address of word 0
+    input  logic [19:0]         wl_have,    // W_STREAM: words of this layer in the ring
+    output logic [19:0]         wl_free,    // W_STREAM: words of it no longer needed
     input  logic                w_we,
     input  logic [W_AW-1:0]     w_waddr,    // ring address
     input  logic [P*8-1:0]      w_wdata,
@@ -341,6 +360,22 @@ module nn_accel #(
     logic [W_AW-1:0] w_maddr;        // weight memory address
     logic            w_hd;           // the word read is used by its high nibbles
     logic [P*8-1:0]  w_n4;           // w_q's nibbles, sign-extended
+    // W_STREAM: the weight word being read, counted from the layer's first
+    // (in pointer units, half words for w4, without the ring's wrap), the
+    // start of the current kernel likewise, and whether it is in the ring
+    logic [21:0]     w_lc, w_lch, w_lnext;
+    logic [20:0]     w_lword;        // w_lc in words
+    logic [19:0]     w_lfree;        // words done with once w_lc is read
+    logic            w_stall;        // S_MAC waits for that word
+    logic            w_rd;           // a ring word is read (for testbenches)
+    logic [19:0]     wl_free_r;
+    assign w_lnext = w_lch + 22'(c_wcs);
+    assign w_lword = c_w4 ? w_lc[21:1] : w_lc[20:0];
+    assign w_lfree = c_w4 ? 20'((w_lc + 1'b1) >> 1) : 20'(w_lc + 1'b1);
+    assign w_stall = W_STREAM && W_EXT && w_ring && (state == S_MAC)
+                  && (w_lword >= {1'b0, wl_have});
+    assign wl_free = (W_STREAM && W_EXT) ? wl_free_r : '0;
+    assign w_rd    = w_ring && (state == S_MAC) && !w_stall;
     assign w_ring   = W_EXT && !c_wsen;
     assign w_end    = c_w4 ? (WP+1)'(2 * W_WORDS) : (WP+1)'(W_WORDS);
     assign w_origin = c_w4 ? (w_ring ? WP'({c_w_off, 1'b0}) : WP'({c_w_base, 1'b0}))
@@ -734,6 +769,9 @@ module nn_accel #(
             row_base    <= '0;
             w_ptr       <= '0;
             w_chan      <= '0;
+            w_lc        <= '0;
+            w_lch       <= '0;
+            wl_free_r   <= '0;
             b_ptr       <= '0;
             c_kw_last   <= '0;
             c_kh_last   <= '0;
@@ -997,11 +1035,11 @@ module nn_accel #(
             end
 
             // ------------------------------------------------ MAC pipeline
-            v0 <= (state == S_MAC);
+            v0 <= (state == S_MAC) && !w_stall;
             w_hd <= w_ptr[0];        // with the address: w_q arrives next cycle
-            f0 <= (state == S_MAC) && mac_first;
-            l0 <= (state == S_MAC) && mac_last;
-            e0 <= (state == S_MAC) && mac_last && layer_end;
+            f0 <= (state == S_MAC) && !w_stall && mac_first;
+            l0 <= (state == S_MAC) && !w_stall && mac_last;
+            e0 <= (state == S_MAC) && !w_stall && mac_last && layer_end;
             z0 <= oob;
             v1 <= v0;  f1 <= f0;  l1 <= l0;  e1 <= e0;
             v2 <= v1;  f2 <= f1;  l2 <= l1;  e2 <= e1;
@@ -1171,14 +1209,21 @@ module nn_accel #(
                     else       state <= S_LAYER;
                 end
 
-                S_WWAIT: if (wl_ready) begin
-                    c_w_off <= wl_off;
-                    state   <= S_LAYER;
+                // the host counts wl_free from the new layer's first word
+                // from the cycle after it hands it over, so it must be 0 by then
+                S_WWAIT: begin
+                    wl_free_r <= '0;
+                    if (wl_ready) begin
+                        c_w_off <= wl_off;
+                        state   <= S_LAYER;
+                    end
                 end
 
                 S_LAYER: begin
                     w_ptr    <= w_origin;
                     w_chan   <= w_origin;
+                    w_lc     <= '0;
+                    w_lch    <= '0;
                     b_ptr    <= c_b_base[B_AW-1:0];
                     sk_ptr   <= c_skbase;
                     dp_addr  <= c_dbase;
@@ -1414,11 +1459,19 @@ module nn_accel #(
                 // in the weight memory, that is the kernel's length). On the
                 // last word, every counter moves on to the next output so that
                 // its first word follows in the very next cycle.
-                S_MAC: begin
+                S_MAC: if (!w_stall) begin
                     w_ptr <= w_inc;
+                    w_lc  <= w_lc + 1'b1;
+                    // on the last pixel, the words up to this one are done
+                    // with once it is read, which is now: the host can write
+                    // over it at the next edge at the earliest (a w4 word is
+                    // read twice, low nibbles first)
+                    if (w_ring && col_end && py == c_oh_last) wl_free_r <= w_lfree;
                     if (mac_last) begin
                         w_ptr  <= w_knext;
                         w_chan <= w_knext;
+                        w_lc   <= w_lnext;
+                        w_lch  <= w_lnext;
                         kcw      <= '0;
                         kx       <= '0;
                         kr       <= '0;
@@ -1436,6 +1489,8 @@ module nn_accel #(
                             // next output pixel: same kernels, shifted window
                             w_ptr  <= w_origin;
                             w_chan <= w_origin;
+                            w_lc   <= '0;
+                            w_lch  <= '0;
                             b_ptr <= c_b_base[B_AW-1:0];
                             if (!col_end) begin
                                 px <= px + 8'd1;
@@ -1477,7 +1532,9 @@ module nn_accel #(
                     end
                 end
 
+                // the host may start over (an upload) while idle: free nothing
                 S_DONE: begin
+                    wl_free_r <= '0;
                     done  <= 1'b1;
                     busy  <= 1'b0;
                     state <= S_IDLE;
