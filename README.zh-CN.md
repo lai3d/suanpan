@@ -183,7 +183,7 @@ make sim-full MEM=build/dit N_FULL=208
 | 当前配置的存储 | 1,830 kbit：权重 1,049 kbit（4 位时 2,097,152 个权重），激活缓冲 4 × 131 kbit，参数 221 kbit，层配置表 20 kbit，激活函数表 16 kbit |
 | 只跑 MNIST CNN 所需的存储 | 107 kbit：权重 66 kbit，激活缓冲 2 × 16 kbit，参数 7 kbit，层配置表 1 kbit |
 
-这些是逻辑综合阶段的估算，不是签核数据：还没有布局、布线、时钟树和 SRAM 宏（真实主频很可能由 SRAM 的读取时间决定），功耗也没有评估。主导芯片面积的会是存储器，而且差距很大，不是逻辑。
+这些是逻辑综合阶段的估算，不是签核数据：没有计入布局、布线和时钟树（计入之后这条路径是 6.2 ns，见[物理设计](#物理设计层次-3第一步)），还没有 SRAM 宏（真实主频很可能由 SRAM 的读取时间决定），功耗也没有评估。主导芯片面积的会是存储器，而且差距很大，不是逻辑。
 
 最长路径是重量化流水线里的一个 9×17 乘法器。
 
@@ -467,6 +467,50 @@ make gpu-run NET=build/charlm4      # GPU_N=<个数> 只跑前几个输入
 
 这个执行器是为逐位一致写的，不是为速度：每个输出字节一个线程，整个窗口在循环里算，每层一次 dispatch，每个输入等一次，在这块显卡上每个输入约 0.7 ms，再加每层 0.1 ms。小网络在板子上更快；大网络在显卡上已经快 3 到 10 倍，所以当 RTL 仿真要跑几个小时的时候，它可以很快地对编译好的网络再做一次核对。
 
+## 物理设计（层次 3，第一步）
+
+`nn_accel` 的逻辑部分已经用 [LibreLane](https://github.com/librelane/librelane)（OpenLane 2 的后续版本）在 SKY130（`sky130_fd_sc_hd`）上完成布局布线：布图规划、布局、时钟树、布线，以及对版图的各项检查。存储器不在其中。`asic/prep.sh` 把八个存储器各自换成它原来连接处的端口，所以做成版图的只是逻辑（`nn_accel_logic`，53 个端口共 1,687 位），映射到单元的方式与 `syn/synth.sh` 相同。
+
+| | 时钟目标 10 ns | 5 ns |
+|---|---|---|
+| 芯片外框 | 927 × 938 µm，0.870 mm² | 相同 |
+| 单元（不含阱接触和填充单元） | 59,429 个，0.409 mm²，占核心区 49% | 59,953 个，0.415 mm²，50% |
+| 其中 | 3,219 个触发器，5,444 个为修时序加的缓冲器，556 个时钟缓冲器 | 3,219，5,992，556 |
+| 连线 | 1.99 m | 2.00 m |
+| 触发器之间的最长路径，典型（25 °C，1.80 V） | 6.44 ns（155 MHz） | 6.19 ns（162 MHz） |
+| 慢（100 °C，1.60 V） | 12.41 ns（81 MHz） | 11.89 ns（84 MHz） |
+| 快（−40 °C，1.95 V） | 4.15 ns（241 MHz） | 3.98 ns（252 MHz） |
+| 触发器之间的保持时间违例 | 0 | 0 |
+| 设计规则违例（Magic 和 KLayout） | 0 | 0 |
+| 版图与网表对比（LVS） | 无差异 | 无差异 |
+| 天线效应违例 | 1 条线网 | 0 |
+| 运行时间（笔记本，Docker 内） | 35 分钟 | 41 分钟 |
+
+最长路径是时钟周期减去流程报告的最差裕量。
+
+- **连线和真实负载的代价是 2.3 倍。** 布局布线前估算的最长路径是 2.7 ns；之后在同一工艺角是 6.2 ns。把目标从 10 ns 改成 5 ns 只快了 4%，所以这大致就是这份网表能达到的水平。10 ns 那次运行里，这条路径从 softmax 的倒数寄存器（`sm_r`）出发。
+- **慢工艺角连 10 ns 都达不到**（触发器之间有 305 条路径违例），该工艺角还有约 8,300 处转换时间违例：单元是在不计连线负载的情况下选的，却要驱动长线。LibreLane 把这当作错误，所以 `make asic` 虽然每一步都跑完了，退出码仍然非零。
+- **布线后的网表算出的结果相同。** 把存储器接回去（`asic/nn_accel_wrap.sv`）之后，`tb_nn_accel` 不加改动就能在它上面运行：MNIST CNN、`stress`、`restest`、`attntest`、`smtest`、`lntest`、`normtest`、`lmtest`、`signtest` 和 `w4test`（各 3 到 16 个输入）给出黄金模型的 logit，周期数与 RTL 相同。这是单位延迟下的功能仿真，不是时序仿真。
+- **综合方式依然重要。** 换成 LibreLane 自带的综合（默认脚本，行波进位加法器），同样的流程得到 36,222 个单元、0.826 mm²，典型 7.28 ns，慢工艺角 13.81 ns。
+
+这些数字不代表什么：
+
+- **不是一颗芯片。** 没有存储器（当前配置 1,830 kbit，会主导面积，还可能决定时钟），没有焊盘，也没有顶层。
+- **不是端口的时序。** 端口是存储器被切开的地方，流程给每个端口假定了一个外部延迟，所以经过端口的路径没有计入上表。
+- **不是功耗估算。** 流程会打印一个数（10 ns 时 107 mW，5 ns 时 216 mW），但它来自假定的翻转率，不是来自仿真的实际负载。
+- **不在 CI 里。** 镜像有 7.5 GB，跑一次要半个多小时。
+
+```bash
+make asic-prep      # 不含存储器的逻辑 -> build/asic/nn_accel_logic.v，
+                    # 以及映射到单元后的 nn_accel_logic_syn.v（需要 yosys）
+make asic           # 在 LibreLane 的 Docker 镜像里布局、布线并检查；
+                    # PERIOD=<皮秒>，结果在 build/asic/runs/run
+asic/report.py      # 根据运行的指标给出上面的摘要
+make asic-sim       # 在"分离出的逻辑 + 存储器"上运行测试平台
+make asic-gatesim   # 同上，但用映射后的网表；布线后的网表用
+                    # ASIC_NL=build/asic/runs/run/final/nl/nn_accel_logic.nl.v
+```
+
 ## 架构
 
 ```mermaid
@@ -554,6 +598,7 @@ flowchart LR
 - `tb/tb_nn_accel.sv`：自检测试平台。
 - `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型。
 - `tools/host.py`：串口接口的主机端。
+- `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果。
 - `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
 
 ## 运行
@@ -578,6 +623,7 @@ make fpga-flash    # 把比特流写入板上的闪存
 make fpga-flash-data  # 把权重和 FLASH_IMAGES 张测试图写入闪存 4 MB 处
 make flash-sim     # SPI 闪存读取器配合闪存模型仿真
 make gpu-run NET=build/cnn   # 在显卡上运行编译好的网络（Linux，Vulkan）
+make asic          # 在 SKY130 上对逻辑做布局布线（Docker，35 分钟）
 
 python tools/host.py --port <串口设备> ping
 python tools/host.py --port <串口设备> run --n 10000

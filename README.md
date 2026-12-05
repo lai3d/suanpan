@@ -286,9 +286,11 @@ Yosys + ABC onto the open `sky130_fd_sc_hd` library, typical corner (1.8 V,
 | Memory as configured | 1,830 kbit: weights 1,049 kbit (2,097,152 weights at 4 bits), 4 × 131 kbit activations, 221 kbit parameters, 20 kbit layer table, 16 kbit activation tables |
 | Memory the MNIST CNN alone needs | 107 kbit: weights 66 kbit, 2 × 16 kbit activations, 7 kbit parameters, 1 kbit layer table |
 
-These are logic-synthesis estimates, not sign-off numbers: there is no
-placement, routing, clock tree or SRAM macro yet (SRAM access time may well
-set the real clock), and power is not estimated. Memory, not logic, will
+These are logic-synthesis estimates, not sign-off numbers: no placement,
+routing or clock tree is in them (with those the path is 6.2 ns, see
+[Physical design](#physical-design-stage-3-a-first-step)), there is no SRAM
+macro yet (SRAM access time may well set the real clock), and power is not
+estimated. Memory, not logic, will
 dominate chip area by a wide margin.
 
 The longest path is one of the 9×17 multipliers in the requantization
@@ -923,6 +925,74 @@ networks are faster on the board; the large ones are already 3 to 10 times
 faster on the GPU, which makes it a quick second check of a compiled network
 when the RTL simulation would take hours.
 
+## Physical design (stage 3, a first step)
+
+The logic of `nn_accel` has been placed and routed on SKY130
+(`sky130_fd_sc_hd`) with [LibreLane](https://github.com/librelane/librelane),
+the continuation of OpenLane 2: floorplan, placement, clock tree, routing,
+and the checks of the layout. The memories are left out. `asic/prep.sh`
+replaces each of the eight with ports where it was connected, so what is laid
+out is the logic alone (`nn_accel_logic`, 53 ports of 1,687 bits), mapped to
+cells the way `syn/synth.sh` maps it.
+
+| | Clock target 10 ns | 5 ns |
+|---|---|---|
+| Die | 927 × 938 µm, 0.870 mm² | the same |
+| Cells (without well taps and fill) | 59,429, 0.409 mm², 49% of the core | 59,953, 0.415 mm², 50% |
+| of them | 3,219 flip-flops, 5,444 buffers added to repair timing, 556 clock buffers | 3,219, 5,992, 556 |
+| Wire | 1.99 m | 2.00 m |
+| Longest path between flip-flops, typical (25 °C, 1.80 V) | 6.44 ns (155 MHz) | 6.19 ns (162 MHz) |
+| slow (100 °C, 1.60 V) | 12.41 ns (81 MHz) | 11.89 ns (84 MHz) |
+| fast (−40 °C, 1.95 V) | 4.15 ns (241 MHz) | 3.98 ns (252 MHz) |
+| Hold violations between flip-flops | 0 | 0 |
+| Design-rule violations (Magic and KLayout) | 0 | 0 |
+| Layout against netlist (LVS) | no difference | no difference |
+| Antenna violations | 1 net | 0 |
+| Run time (a laptop, in Docker) | 35 minutes | 41 minutes |
+
+The longest path is the period minus the worst slack the flow reports.
+
+- **Wires and real loads cost 2.3×.** Before layout the longest path was
+  estimated at 2.7 ns; after it, 6.2 ns at the same corner. Asking for 5 ns
+  instead of 10 gained 4%, so this is about what this netlist gives. In the
+  10 ns run the path starts at softmax's reciprocal register (`sm_r`).
+- **The slow corner misses even 10 ns** (305 paths between flip-flops), and
+  there are about 8,300 slew violations at that corner: cells chosen without
+  wire loads, driving long wires. LibreLane reports this as an error, so
+  `make asic` exits non-zero although every step ran.
+- **The routed netlist computes the same.** With the memories attached again
+  (`asic/nn_accel_wrap.sv`), `tb_nn_accel` runs on it unchanged: the MNIST
+  CNN, `stress`, `restest`, `attntest`, `smtest`, `lntest`, `normtest`,
+  `lmtest`, `signtest` and `w4test` (3 to 16 inputs each) give the golden
+  logits and the RTL's cycle counts. This is a simulation of function, with
+  unit delays, not of timing.
+- **Synthesis matters as before.** With LibreLane's own synthesis (its
+  default script, ripple-carry adders) the same flow gives 36,222 cells on
+  0.826 mm² and 7.28 ns typical, 13.81 ns slow.
+
+What these numbers are not:
+
+- **Not a chip.** There are no memories (1,830 kbit as configured, which
+  will dominate the area and may set the clock), no
+  pads, and no top level.
+- **Not the timing of the ports.** They are where the memories were cut off,
+  and the flow gives each a made-up external delay, so paths through them
+  are not counted above.
+- **Not a power estimate.** The flow prints one (107 mW at 10 ns, 216 mW at
+  5 ns) from an assumed switching activity, not from a simulated workload.
+- **Not in CI.** The image is 7.5 GB and a run takes over half an hour.
+
+```bash
+make asic-prep      # logic without memories -> build/asic/nn_accel_logic.v,
+                    # and mapped to cells -> nn_accel_logic_syn.v (needs yosys)
+make asic           # place, route and check in LibreLane's Docker image;
+                    # PERIOD=<ps>, results in build/asic/runs/run
+asic/report.py      # the summary above, from the run's metrics
+make asic-sim       # the testbench on the separated logic + memories
+make asic-gatesim   # the same on the mapped netlist; the routed one with
+                    # ASIC_NL=build/asic/runs/run/final/nl/nn_accel_logic.nl.v
+```
+
 ## Architecture
 
 ```mermaid
@@ -1098,6 +1168,10 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `fpga/` — Tang Nano 20K demo, UART, build script and gate-level simulation
   models.
 - `tools/host.py` — host side of the UART interface.
+- `asic/` — physical design of the logic on SKY130: `prep.sh` separates
+  the logic from its memories and maps it, `run.sh` and `config.yaml` run
+  LibreLane, `nn_accel_wrap.sv` attaches the memories again for simulation,
+  `report.py` summarizes a run.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
   descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
   images and compares every logit.
@@ -1125,6 +1199,7 @@ make fpga-flash    # write the bitstream to the board's flash
 make fpga-flash-data  # weights and FLASH_IMAGES test images to the flash, at 4 MB
 make flash-sim     # SPI flash reader with the flash model
 make gpu-run NET=build/cnn   # the compiled network on a GPU (Linux, Vulkan)
+make asic          # place and route the logic on SKY130 (Docker, 35 minutes)
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000
