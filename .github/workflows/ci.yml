@@ -222,6 +222,17 @@ jobs:
           make fpga-sim PY=python NET=build/w4test-p16 SDRAM=1 W_RING=1 FPGA_N=6
           make fpga PY=python NET=build/charlm4-p16 SDRAM=1
 
+      # about 80 s: the smallest rings, heavy stalls, weights at odd DDR3
+      # addresses (segments mid-beat), and a read latency longer than an
+      # upload, so that reads in flight must be dropped
+      - name: Weights from a DDR3 model (fpga/ddr3_fetch.sv, tb/ddr3_model.sv)
+        run: |
+          make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
+          make sim PY=python MEM=build/restest N=12 DDR3=1 DDR3_LAT=2000 DDR3_ORG=5
+          make sim PY=python MEM=build/w4test N=12 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make sim PY=python MEM=build/charlm N=20 DDR3=1 W_RING=1 DDR3_ORG=1
+          make sim PY=python LANES=16 MEM=build/charlm4-p16 N=30 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+
   # The gate-level simulation alone takes about 20 minutes, so it runs as a
   # job of its own, in parallel, with its own time limit.
   gatesim:

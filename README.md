@@ -731,6 +731,25 @@ loader, layer by layer, from `wseg.hex`, which the compiler now writes next
 to the weights. `make sdram-test` builds a separate bitstream that writes and
 reads back the whole SDRAM (8 MB in 0.08 s); it passes on the board.
 
+**DDR3, for the next board (simulation only).** The Tang Mega 138K Pro's
+DDR3 sits behind Gowin's DDR3 IP, whose user side moves one 256-bit beat per
+100 MHz cycle (3.2 GB/s). `fpga/ddr3_fetch.sv` fills the same weight ring from
+it: it reads beats in layer order and unpacks them, one ring word a cycle. A
+weight word can start at any DDR3 word (`w_org`), so a segment may start
+mid-beat. It issues a read only when its FIFO has room for the data, because
+the IP cannot be told to wait. It also uploads weights by packing them into
+beat writes. `tb/ddr3_model.sv` stands in for the IP. It was written from the
+IP's port list and Sipeed's DDR3 test for the board, not from Gowin's
+documentation. It models calibration, refresh, row changes, random stalls and
+in-order read data, and counts any protocol slip as an error. Its timing is
+a guess, so the board will have the last word. `make sim DDR3=1 W_RING=1`
+runs a network through both with the smallest ring. The testbench uploads
+the weights twice, the second time one word further on, while reads may be
+in flight. Every logit matched for the residual test network, the 4-bit test
+network, the language model, and its 4-bit version at 16 lanes, under 40%
+random stalls and read latencies from 1 to 2,000 cycles. 14 deliberate
+mistakes in the fetcher were all caught.
+
 **Standalone operation.** The board runs without a computer. Every build
 (`FLASH=1`, the default) can read the 8 MB SPI flash the FPGA boots from:
 after configuration its pins (59-62) are user IO, which `gowin_pack
@@ -1096,7 +1115,8 @@ outputs are written a word at a time, so their channel count is a multiple of
   builds a small random residual network for RTL regression.
 - `tb/tb_nn_accel.sv` — self-checking testbench.
 - `fpga/` — Tang Nano 20K demo, UART, build script and gate-level simulation
-  models.
+  models; `ddr3_fetch.sv`, the weight fetcher for the next board's DDR3
+  (with `tb/ddr3_model.sv`).
 - `tools/host.py` — host side of the UART interface.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
   descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
@@ -1125,6 +1145,7 @@ make fpga-flash    # write the bitstream to the board's flash
 make fpga-flash-data  # weights and FLASH_IMAGES test images to the flash, at 4 MB
 make flash-sim     # SPI flash reader with the flash model
 make gpu-run NET=build/cnn   # the compiled network on a GPU (Linux, Vulkan)
+make sim DDR3=1 W_RING=1 MEM=build/charlm  # weights from a DDR3 model
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000
