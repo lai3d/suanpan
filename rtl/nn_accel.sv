@@ -174,6 +174,17 @@
 //     4..7   buffers A..D, whole words (constant tensors, the zeros of a
 //            KV cache; the input still goes through in_we)
 // With LOAD = 0 ld_sel is ignored and the memories are as before.
+//
+// Registered memory outputs (MEM_REG = 1): an SRAM macro gives its data in the
+// second half of the cycle, which leaves the logic behind it half a period.
+// With MEM_REG every memory's output goes through a register first, so a word
+// arrives two cycles after its address instead of one, and everything that
+// meets it waits a cycle too: the tags into stage 0, the softmax and
+// layernorm passes, the layer table's read (S_FETCH2). Two reads cannot wait,
+// so their addresses come a cycle sooner: the shortcut word (counted at stage
+// 2 instead of at the hand-off) and the layernorm's parameter word; and the
+// post pipeline is a stage longer, for the activation table. Same results,
+// a few cycles more per layer. With MEM_REG = 0 nothing changes.
 module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
@@ -194,6 +205,7 @@ module nn_accel #(
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
     parameter bit W_STREAM   = 1'b0, // ... and streamed during it (wl_have, wl_free)
     parameter bit LOAD       = 1'b0, // the host writes every memory (ld_sel)
+    parameter bit MEM_REG    = 1'b0, // the memories' outputs are registered
     parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
     parameter bit [3:0] BUF_SPLIT = 4'b0, // buffers (bit 0: A) stored as
                                      // half-width dual-port memories (FPGA
@@ -263,7 +275,7 @@ module nn_accel #(
 
     // front end: walks layers, output pixels and kernel windows
     typedef enum logic [4:0] {
-        S_IDLE, S_FETCH, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE,
+        S_IDLE, S_FETCH, S_FETCH2, S_LOAD, S_WWAIT, S_LAYER, S_MAC, S_DRAIN, S_NEXT, S_DONE,
         S_SM_MAX, S_SM_PASS, S_SM_DIV, S_LN_D, S_LN_MUL, S_LN_D4, S_LN_SQ, S_LN_NORM,
         S_KVOFF
     } state_t;
@@ -271,11 +283,11 @@ module nn_accel #(
 
     // ---------------------------------------------------------------- config
     logic [LW:0]  layer;
-    logic [319:0] cfg;
+    logic [319:0] cfg, cfg_m;       // *_m: a memory's output as it comes
 
     sram_sp #(.DW(320), .AW(LW), .DEPTH(L_DEPTH != 0 ? L_DEPTH : MAX_LAYERS)) u_cfg (
         .clk, .we(cfg_we), .be(1'b1), .addr(cfg_we ? cfg_addr : layer[LW-1:0]),
-        .wdata(cfg_data), .rdata(cfg));
+        .wdata(cfg_data), .rdata(cfg_m));
 
     // fields of the current layer, latched in S_LOAD  (*_last = count - 1)
     logic [3:0]  c_kw_last, c_kh_last, c_pad, c_stride;
@@ -357,6 +369,9 @@ module nn_accel #(
     logic [P*8-1:0] w_op;        // w operand: weight memory or a buffer
     logic [A_AW-1:0] sk_addr;    // shortcut read address
     logic [53:0]    b_q;         // {S[5:0], M[15:0], bias[31:0]}
+    logic [P*8-1:0] w_m;
+    logic [P*8-1:0] buf_m [0:NB-1];
+    logic [53:0]    b_m;
     logic           dst_we;
     logic [A_AW-1:0] dst_addr;
     logic [P*8-1:0] dst_data;
@@ -421,16 +436,16 @@ module nn_accel #(
     generate if (W_EXT) begin : g_wm
         sram_sdp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS)) u_wmem (
             .clk, .we(ld_w), .waddr(w_waddr), .wdata(w_wdata),
-            .raddr(w_maddr), .rdata(w_q));
+            .raddr(w_maddr), .rdata(w_m));
     end else begin : g_wm
         sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
             .clk, .we(LOAD && ld_w), .be(1'b1), .addr((LOAD && ld_w) ? w_waddr : w_maddr),
-            .wdata(w_wdata), .rdata(w_q));
+            .wdata(w_wdata), .rdata(w_m));
     end endgenerate
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
         .clk, .we(ld_b), .be(1'b1), .addr(ld_b ? ld_baddr : b_ptr),
-        .wdata(w_wdata[53:0]), .rdata(b_q));
+        .wdata(w_wdata[53:0]), .rdata(b_m));
 
     // Four single-port buffers. In any one layer a buffer has at most one
     // role: source of the window walk, destination of the outputs, shortcut,
@@ -469,16 +484,34 @@ module nn_accel #(
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .NBE(P), .FILE(BUFA_FILE),
             .SPLIT(BUF_SPLIT[0])) u_bufa (
         .clk, .we(buf_we[0]), .be(buf_be[0]), .addr(buf_addr[0]),
-        .wdata(buf_wd[0]), .rdata(buf_q[0]));
+        .wdata(buf_wd[0]), .rdata(buf_m[0]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .NBE(P), .FILE(BUFB_FILE),
             .SPLIT(BUF_SPLIT[1])) u_bufb (
-        .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(buf_wd[1]), .rdata(buf_q[1]));
+        .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(buf_wd[1]), .rdata(buf_m[1]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .NBE(P), .FILE(BUFC_FILE),
             .SPLIT(BUF_SPLIT[2])) u_bufc (
-        .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(buf_wd[2]), .rdata(buf_q[2]));
+        .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(buf_wd[2]), .rdata(buf_m[2]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .NBE(P), .FILE(BUFD_FILE),
             .SPLIT(BUF_SPLIT[3])) u_bufd (
-        .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(buf_wd[3]), .rdata(buf_q[3]));
+        .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(buf_wd[3]), .rdata(buf_m[3]));
+
+    // MEM_REG: the register behind every memory (the activation tables'
+    // further down)
+    generate if (MEM_REG) begin : g_mr
+        always_ff @(posedge clk) begin
+            cfg <= cfg_m;
+            w_q <= w_m;
+            b_q <= b_m;
+            for (int k = 0; k < NB; k++) buf_q[k] <= buf_m[k];
+        end
+    end else begin : g_mr
+        assign cfg = cfg_m;
+        assign w_q = w_m;
+        assign b_q = b_m;
+        for (genvar k = 0; k < NB; k++) begin : g_b
+            assign buf_q[k] = buf_m[k];
+        end
+    end endgenerate
 
     assign a_q  = buf_q[c_src];
     assign sk_q = buf_q[c_skb];
@@ -487,6 +520,8 @@ module nn_accel #(
     // ------------------------------------------------------------- MAC pipe
     //   cycle n   : address issued (state == S_MAC)
     //   cycle n+1 : memory data valid, registered                 (v0)
+    //               (with MEM_REG the data and the tags of stage 0 are a
+    //               cycle later: vm, fm ... hold them for that cycle)
     //   cycle n+2 : P products registered                         (v1)
     //   cycle n+3 : adder tree over the products, registered      (v2)
     //   cycle n+4 : partial sum added into the accumulator        (v3)
@@ -500,6 +535,10 @@ module nn_accel #(
     logic                  l0, l1, l2, l3;
     logic                  e0, e1, e2, e3;
     logic                  z0;
+    logic                  vm, fm, lm, em, zm, ehm, whm;   // MEM_REG: before stage 0
+    logic [LP-1:0]         elm;
+    logic                  iss;                // a word is issued
+    assign iss = (state == S_MAC) && !w_stall;
     logic                  eh0;                // eye: this word holds the 1
     logic [LP-1:0]         el0;                // eye: ... in this lane
     logic [P*8-1:0]        w_r, a_r;           // stage-0 operands
@@ -543,7 +582,7 @@ module nn_accel #(
     //   p1 : shortcut byte x        p2 : x * K
     //   p3 : (x*K + 2^13) << (S-14), which is the shortcut term and the
     //        rounding constant in one, since 2^13 << (S-14) = 2^(S-1)
-    localparam int PN = 7;                   // post pipeline stages
+    localparam int PN = MEM_REG ? 8 : 7;     // post pipeline stages (p7: MEM_REG)
     logic [PN-1:0]      pv;                  // stage valid
     logic [PN-1:0]      pe;                  // end-of-layer tag
     logic signed [31:0] p0_acc;
@@ -552,7 +591,8 @@ module nn_accel #(
     logic signed [25:0] p1_pp [0:3];         // byte * M
     logic signed [34:0] p2_hi, p2_lo;
     logic signed [47:0] p3_prod, p3_rc, p4_rnd, p5_shf;
-    logic [7:0]         q;
+    logic [7:0]         q, q2;               // q2: q a stage on (MEM_REG)
+    logic [LP-1:0]      h2_lane;             // MEM_REG: lane of the output at stage 2
     logic [15:0]        o_cnt;               // outputs (bytes, or words if pooling) written
     logic [15:0]        h_cnt;               // outputs handed off in this layer
     logic [LP-1:0]      p0_lane;             // lane of the shortcut byte
@@ -567,7 +607,7 @@ module nn_accel #(
 
     // the clamp, and the activation table addressed with its result, so that
     // the table's byte is ready when q is
-    logic [7:0] q_c, q_o, act_q;
+    logic [7:0] q_c, q_o, act_q, act_m;
     always_comb begin
         if (!c_lin)
             q_c = p5_shf[47] ? 8'd0 : (|p5_shf[46:7]) ? 8'd127 : p5_shf[7:0];
@@ -585,12 +625,17 @@ module nn_accel #(
             sram_sp #(.DW(8), .AW(AT_AW), .DEPTH(ACT_TABLES * 256), .FILE(ACT_FILE)) u_act (
                 .clk, .we(ld_act), .be(1'b1),
                 .addr(ld_act ? ld_taddr : at_addr), .wdata(w_wdata[7:0]),
-                .rdata(act_q));
+                .rdata(act_m));
         end else begin : g_noact
-            assign act_q = '0;
+            assign act_m = '0;
+        end
+        if (MEM_REG) begin : g_actr
+            always_ff @(posedge clk) act_q <= act_m;
+        end else begin : g_actr
+            assign act_q = act_m;
         end
     endgenerate
-    assign q_o = c_act ? act_q : q;
+    assign q_o = c_act ? act_q : MEM_REG ? q2 : q;
 
     // output word assembly: collect P bytes, then one full-word write
     logic [P*8-1:0] out_word, out_word_n;
@@ -658,6 +703,14 @@ module nn_accel #(
         for (int k = 0; k < 2; k++) m2_n[k] = mq[k];
     end
     logic [9:0]        bv;                  // byte pass stage valid
+    // MEM_REG: what goes into mv[0] and into b0 waits here for the data
+    logic              mv_in, bv_in, b0m_in, mvm, bvm, b0mm;
+    logic [11:0]       m_im;
+    logic [LP-1:0]     sm_lane_m, sm_xl;
+    assign mv_in  = (state == S_SM_MAX) && (sm_cnt <= c_rd_last);
+    assign bv_in  = (state == S_SM_PASS) && !sm_prime && !sm_idone;
+    assign b0m_in = c_causal && (16'({sm_cnt, sm_lane}) > sm_lim);
+    assign sm_xl  = MEM_REG ? sm_lane_m : sm_lane;
     logic signed [7:0] b0_x;
     logic [8:0]        b1_d;
     logic [24:0]       b2_p, b3_t;
@@ -732,7 +785,7 @@ module nn_accel #(
     always_comb begin
         sm_x = '0;
         for (int k = 0; k < P; k++)
-            if (sm_lane == LP'(k)) sm_x = a_q[k*8 +: 8];
+            if (sm_xl == LP'(k)) sm_x = a_q[k*8 +: 8];
     end
     always_comb begin
         for (int k = 0; k < P; k++)
@@ -929,6 +982,21 @@ module nn_accel #(
             sm_wdata    <= '0;
             sm_we       <= 1'b0;
             v0          <= 1'b0;
+            vm          <= 1'b0;
+            fm          <= 1'b0;
+            lm          <= 1'b0;
+            em          <= 1'b0;
+            zm          <= 1'b0;
+            ehm         <= 1'b0;
+            elm         <= '0;
+            whm         <= 1'b0;
+            mvm         <= 1'b0;
+            bvm         <= 1'b0;
+            b0mm        <= 1'b0;
+            m_im        <= '0;
+            sm_lane_m   <= '0;
+            h2_lane     <= '0;
+            q2          <= '0;
             w_hd        <= 1'b0;
             v1          <= 1'b0;
             v2          <= 1'b0;
@@ -1002,8 +1070,13 @@ module nn_accel #(
             logit_valid <= 1'b0;
 
             // ------------------------------------------------------ softmax
-            mv <= {mv[3:0], (state == S_SM_MAX) && (sm_cnt <= c_rd_last)};
-            m_idx <= sm_cnt;
+            mvm       <= mv_in;
+            bvm       <= bv_in;
+            b0mm      <= b0m_in;
+            m_im      <= sm_cnt;
+            sm_lane_m <= sm_lane;
+            mv <= {mv[3:0], MEM_REG ? mvm : mv_in};
+            m_idx <= MEM_REG ? m_im : sm_cnt;
             if (mv[0])
                 for (int k = 0; k < P; k++)
                     m0_w[k*8 +: 8] <= (c_causal && 16'({m_idx, LP'(k)}) > sm_lim)
@@ -1014,10 +1087,10 @@ module nn_accel #(
                 for (int k = 0; k < 2; k++) m2[k] <= m2_n[k];
             if (mv[3]) m3 <= (m2[0] > m2[1]) ? m2[0] : m2[1];
 
-            bv <= {bv[8:0], (state == S_SM_PASS) && !sm_prime && !sm_idone};
+            bv <= {bv[8:0], MEM_REG ? bvm : bv_in};
             sm_we <= sm_ov && sm_outp && (sm_ob == LP'(P-1));
             b0_x <= sm_x;
-            b0_m <= c_causal && (16'({sm_cnt, sm_lane}) > sm_lim);
+            b0_m <= MEM_REG ? b0mm : b0m_in;
             if (bv[0]) b1_m <= b0_m;
             if (bv[1]) b2_m <= b1_m;
             if (bv[2]) b3_m <= b2_m;
@@ -1053,7 +1126,8 @@ module nn_accel #(
             if (bv[3]) ln4_r  <= ln4_sum[37:7];
             if (bv[4]) ln5_z  <= 14'(ln4_r >> ln_sh7);
             // b_ptr addresses the channel at ln5, so b_q is its parameter word
-            if (bv[4] && sm_outp && c_ln) b_ptr <= b_ptr + 1'b1;
+            // (the channel at ln4 with MEM_REG, where b_q takes a cycle more)
+            if (bv[MEM_REG ? 3 : 4] && sm_outp && c_ln) b_ptr <= b_ptr + 1'b1;
             if (bv[5]) begin
                 ln6_lo <= b_q[39:32] * ln5_z;
                 ln6_hi <= b_q[47:40] * ln5_z;
@@ -1078,17 +1152,25 @@ module nn_accel #(
             end
 
             // ------------------------------------------------ MAC pipeline
-            v0 <= (state == S_MAC) && !w_stall;
-            w_hd <= w_ptr[0];        // with the address: w_q arrives next cycle
-            f0 <= (state == S_MAC) && !w_stall && mac_first;
-            l0 <= (state == S_MAC) && !w_stall && mac_last;
-            e0 <= (state == S_MAC) && !w_stall && mac_last && layer_end;
-            z0 <= oob;
+            vm  <= iss;
+            fm  <= iss && mac_first;
+            lm  <= iss && mac_last;
+            em  <= iss && mac_last && layer_end;
+            zm  <= oob;
+            whm <= w_ptr[0];
+            ehm <= (kcw == 12'(px[7:LP]));
+            elm <= px[LP-1:0];
+            v0 <= MEM_REG ? vm : iss;
+            w_hd <= MEM_REG ? whm : w_ptr[0];   // with the address: w_q arrives with it
+            f0 <= MEM_REG ? fm : iss && mac_first;
+            l0 <= MEM_REG ? lm : iss && mac_last;
+            e0 <= MEM_REG ? em : iss && mac_last && layer_end;
+            z0 <= MEM_REG ? zm : oob;
             v1 <= v0;  f1 <= f0;  l1 <= l0;  e1 <= e0;
             v2 <= v1;  f2 <= f1;  l2 <= l1;  e2 <= e1;
             v3 <= v2;  f3 <= f2;  l3 <= l2;  e3 <= e2;
-            eh0 <= (kcw == 12'(px[7:LP]));
-            el0 <= px[LP-1:0];
+            eh0 <= MEM_REG ? ehm : (kcw == 12'(px[7:LP]));
+            el0 <= MEM_REG ? elm : px[LP-1:0];
             if (v0) begin
                 w_r <= w_op;
                 if (z0)         a_r <= '0;
@@ -1142,7 +1224,12 @@ module nn_accel #(
                 p0_s    <= par_r2[53:48];
                 p0_lane <= h_cnt[LP-1:0];
                 h_cnt   <= h_cnt + 16'd1;
-                if (h_cnt[LP-1:0] == LP'(P-1)) sk_ptr <= sk_ptr + 1'b1;
+                if (!MEM_REG && h_cnt[LP-1:0] == LP'(P-1)) sk_ptr <= sk_ptr + 1'b1;
+            end
+            // MEM_REG: the shortcut word is addressed a stage sooner
+            if (MEM_REG && v2 && l2 && !c_pool) begin
+                h2_lane <= h2_lane + 1'b1;
+                if (h2_lane == LP'(P-1)) sk_ptr <= sk_ptr + 1'b1;
             end
             if (pv[0]) begin
                 p1_pp[3] <= $signed({p0_acc[31], p0_acc[31:24]}) * $signed({1'b0, p0_m});
@@ -1172,6 +1259,7 @@ module nn_accel #(
             // ReLU: negative -> 0; any bit above bit 6 set -> saturate at 127.
             // Linear: saturate at -128 / 127 unless bits 47..7 are all equal.
             if (pv[5]) q <= q_c;
+            if (pv[6]) q2 <= q;
             if (pv[PN-1]) begin
                 out_word <= word_full ? '0 : out_word_n;
                 o_cnt    <= o_cnt + 16'd1;
@@ -1199,7 +1287,12 @@ module nn_accel #(
                 end
 
                 // the layer table is a synchronous memory: one cycle to read
-                S_FETCH: state <= S_LOAD;
+                // (two with MEM_REG)
+                S_FETCH: begin
+                    if (MEM_REG) state <= S_FETCH2;
+                    else         state <= S_LOAD;
+                end
+                S_FETCH2: state <= S_LOAD;
 
                 S_LOAD: begin
                     c_kw_last  <= cfg[3:0] - 4'd1;
@@ -1287,6 +1380,7 @@ module nn_accel #(
                     row_base <= c_org[A_AW-1:0];
                     o_cnt    <= '0;
                     h_cnt    <= '0;
+                    h2_lane  <= '0;
                     out_word <= '0;
                     sm_row   <= c_org[A_AW-1:0];
                     sm_cnt   <= '0;
@@ -1333,7 +1427,7 @@ module nn_accel #(
                         if (sm_first || m3 > sm_m) sm_m <= m3;
                         sm_first <= 1'b0;
                     end
-                    if (sm_cnt > c_rd_last && mv == '0) begin
+                    if (sm_cnt > c_rd_last && mv == '0 && !(MEM_REG && mvm)) begin
                         a_ptr    <= sm_row;
                         sm_cnt   <= '0;
                         sm_lane  <= '0;
@@ -1357,6 +1451,8 @@ module nn_accel #(
                             sm_cnt <= sm_cnt + 12'd1;
                             if (sm_cnt == c_rd_last) sm_idone <= 1'b1;
                         end
+                    // (with MEM_REG too: a row has at least P bytes, so bv is
+                    // not empty while the last one waits for its data)
                     end else if (bv == '0 && !sm_we) begin
                         if (!sm_outp && c_ln) begin
                             state <= S_LN_D;
@@ -1564,7 +1660,7 @@ module nn_accel #(
 
                 // end of layer: the next layer reads the buffer this one is
                 // still writing, so let everything in flight finish first
-                S_DRAIN: if (!v0 && !v1 && !v2 && !v3 && !pw_v && pv == '0) state <= S_NEXT;
+                S_DRAIN: if (!(MEM_REG && vm) && !v0 && !v1 && !v2 && !v3 && !pw_v && pv == '0) state <= S_NEXT;
 
                 S_NEXT: begin
                     if (c_last || layer == num_layers - 1'b1) begin

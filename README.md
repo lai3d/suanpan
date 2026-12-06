@@ -1097,7 +1097,7 @@ What this step shows about a chip:
   it in the macros' typical-corner timing model, the only corner the PDK has
   for two of the three), so the logic behind a memory has half the period
   less. The layout of the logic alone did not count those paths; the one
-  below does.
+  below does, and has only a register there (`MEM_REG`).
 - **A cycle that writes reads nothing.** The behavioural memory returns the
   old word; the macro's model returns unknown, and no network needed it.
 - **Nothing is preloaded on a chip.** In simulation the weights, parameters,
@@ -1131,31 +1131,49 @@ by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
 |---|---|
 | Die | 2,290 × 1,980 µm = 4.534 mm² |
 | SRAM macros | 10 (weights 4, parameters 2, two buffers 2 each), 2.28 mm², half the die |
-| Cells | 63,932 without well taps and fill, 0.494 mm²: 4,269 flip-flops, 7,847 timing-repair buffers, 763 clock buffers, 879 antenna diodes |
-| Wire | 3.03 m |
-| Longest path, typical corner | 9.14 ns (109 MHz) |
-| Slow / fast corner | 13.91 ns / 7.97 ns |
+| Cells | 65,616 without well taps and fill, 0.507 mm²: 4,902 flip-flops, 8,071 timing-repair buffers, 869 clock buffers, 1,486 antenna diodes |
+| Wire | 3.19 m |
+| Clock period, typical corner | 7.49 ns (133 MHz), set by a path between flip-flops; the paths out of the memories allow 5.79 ns |
+| Slow / fast corner | 13.95 ns / 4.83 ns |
 | Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR of the two stream-outs 0, antenna 0 |
 
 The layer table (three entries) and the two unused buffers are flip-flops.
 Nothing in it is preloaded (`LOAD`): the testbench writes the network's
 1,170 words of weights and parameters through the port, into macros that
 start unknown, and the routed netlist, with the macros' models, then gives
-the golden logits on ten images in the RTL's 8,651 cycles
+the golden logits on ten images in the RTL's 8,659 cycles
 (`make chip-gatesim`).
 
 What it shows:
 
-- **The memories now set the clock.** The logic alone reached 6.2 to 6.4 ns
-  at the typical corner; with the macros it is 9.14 ns. The longest path
-  starts at a parameter macro: the falling edge at 5.0 ns, 1.8 ns of clock
-  tree to the macro, 0.63 ns to its data, and the rest of the period for the
-  logic up to the next rising edge. Registering the memories' outputs on the
-  falling edge, or a cycle later, would give the logic its period back; that
-  is a change to the RTL and has not been made.
+- **The memories no longer set the clock.** A path out of a macro starts
+  at the falling edge and has half a period, so a nanosecond there costs
+  two of the clock. Without a register behind the memories this layout's
+  clock was 8.28 ns at the typical corner, set by a path out of a parameter
+  macro: the falling edge, 1.8 ns of clock tree to the macro, 0.63 ns to
+  its data, and then logic. Built with `MEM_REG = 1`, `nn_accel` has a
+  register behind every memory, so the half period only carries the data
+  to it. A word then arrives two cycles after its address, and what meets
+  it waits a cycle: the tags into the MAC pipeline, the softmax and
+  layernorm passes, the layer table's read; the shortcut word and the
+  layernorm's parameters are addressed a cycle sooner, and the post
+  pipeline has a stage more for the activation table. The logits are the
+  same and an image takes 8,659 cycles instead of 8,651
+  (`make sim MREG=1` runs any network that way; in CI for the regression
+  networks, at 8 and 32 lanes). The paths out of the memories now allow
+  5.79 ns, and the clock is 7.49 ns, set by a path between flip-flops. The
+  logic alone reached 6.2 to 6.4 ns; here the die is five times the size,
+  and the flow stops repairing once its 10 ns target is met.
+- **The period is not "10 ns minus the worst slack"** when the worst path
+  has half a period: a slack s there allows 10 - 2 s. `asic/period.sh`
+  sorts the paths by where they start and gives the figures above. An
+  earlier version of this table had 9.14 ns for the layout without the
+  register, from its worst slack of 0.86 ns; counted properly that was
+  8.28 ns.
 - **The slow corner is only half slow.** The PDK has the macros' timing at
   the typical corner alone, so at the slow corner slow cells meet typical
-  memories. It misses 10 ns anyway, and there are 9,890 slew and 340
+  memories. It misses 10 ns anyway (between flip-flops; the paths out of
+  the memories would allow 9.01 ns), and there are 11,933 slew and 369
   capacitance violations there, as before.
 - **The checks pass with the macros as given.** Layout versus netlist takes
   each macro as a box with pins, so it checks the wiring to the macros, not
@@ -1168,12 +1186,12 @@ What it shows:
 - **Antenna repair needed more than the defaults.** With three iterations
   and a 10% margin two nets were left over the limit after detailed routing
   (one at 3.3 times it); with ten and 20% (`asic/chip_cnn.yaml`) none is,
-  for 879 diodes instead of 562.
+  for half as many diodes again (1,486 in this layout).
 
 What it is not: a chip. Its 649 signal pins are those of `nn_accel` (the
 layer table's 320-bit word among them), with no pads and no top level that
 would bring them down to a host's few wires; timing is not met at the slow
-corner; and the flow's power figure (123 mW) comes from an assumed
+corner; and the flow's power figure (134 mW) comes from an assumed
 activity.
 
 ```bash
@@ -1181,6 +1199,7 @@ make chip-sim N=20   # nn_chip in RTL, on the macros' models
 make chip-prep       # -> build/chip/nn_chip_syn.v, cells and macro instances
 make chip            # place, route, check: about 45 minutes, 6 GB
 asic/report.py build/chip/runs/run
+asic/period.sh build/chip/runs/run   # the period, by kind of path
 make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/nn_chip.nl.v N=10
 ```
 

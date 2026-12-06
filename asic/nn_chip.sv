@@ -51,7 +51,8 @@ module nn_chip #(
         .P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS),
         .W_DEPTH(NET_W_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
         .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS),
-        .L_DEPTH(NET_LAYERS), .ACT_TABLES(NET_ACT_TABLES), .LOAD(1'b1)
+        .L_DEPTH(NET_LAYERS), .ACT_TABLES(NET_ACT_TABLES), .LOAD(1'b1),
+        .MEM_REG(1'b1)
     ) u_acc (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,

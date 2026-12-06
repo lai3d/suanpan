@@ -4,7 +4,9 @@
 Timing is given for paths between flip-flops only. The block's ports are
 where its memories were cut off, and the flow gives each port a made-up
 external delay (a fifth of the period), so the paths through them say
-nothing about a chip in which the memories sit next to the logic."""
+nothing about a chip in which the memories sit next to the logic.
+For a run with SRAM macros (make chip) the slack is over paths of two kinds,
+and the period comes from asic/period.sh, whose result is printed if there."""
 import json
 import sys
 
@@ -32,6 +34,16 @@ for c, name in [("nom_tt_025C_1v80", "typical 25C 1.80V"), ("nom_ss_100C_1v60", 
     print(f"  {name}: setup {s:+.2f} -> {period - s:.2f} ns ({1000 / (period - s):.0f} MHz), hold {h:+.2f}")
 print(f"worst over all corners: setup {m['timing__setup_r2r__ws']:+.2f}, hold {m['timing__hold_r2r__ws']:+.2f}, "
       f"{m['timing__setup_r2r_vio__count']} setup and {m['timing__hold_r2r_vio__count']} hold violations")
+# With SRAM macros, "period - slack" is not the period: a path out of a macro
+# starts at the falling edge. asic/period.sh sorts the paths by kind.
+if m.get("design__instance__count__macros", 0):
+    try:
+        lines = [l.rstrip() for l in open(run + "/period.log") if l.startswith("PERIOD ")][:4]
+        print("period by kind of path (asic/period.sh):")
+        for l in lines[1:]:
+            print("  " + l[len("PERIOD "):])
+    except FileNotFoundError:
+        print("  (with SRAM macros the worst path may have half a period: run asic/period.sh)")
 print(f"power (typical, default activity): {1000 * m['power__total']:.1f} mW")
 print("checks                : " + ", ".join(f"{n} {m.get(k, 'n/a')}" for k, n in [
     ("route__drc_errors", "routing DRC"), ("magic__drc_error__count", "Magic DRC"),

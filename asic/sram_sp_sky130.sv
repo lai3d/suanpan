@@ -14,7 +14,8 @@
 // Differences from the behavioural memory, all three within what nn_accel
 // does (none for a memory of flip-flops):
 //   - Read data leaves the macro after the falling edge of the clock, not the
-//     rising one: half a period less for the logic behind it.
+//     rising one: half a period less for the logic behind it, unless that is
+//     only a register (nn_accel's MEM_REG).
 //   - A cycle that writes reads nothing; rdata is unknown in the next cycle
 //     (the behavioural memory returns the old word).
 //   - Byte enables need lanes of whole bytes (NBE = 1, or DW / NBE a multiple

@@ -447,3 +447,22 @@ jobs:
           make sim PY=python MEM=build/charlm4-p32 LANES=32 N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
           make sim PY=python MEM=build/lmtest-p32 LANES=32 N=40 DDR3=1 W_RING=0 DDR3_ORG=5
           make synth LANES=32
+
+      # here because this job has the most time left
+      - name: Memory outputs registered (MEM_REG), stress and the random networks at 8 lanes, 32 lanes too, with streamed and loaded weights (Verilator, Icarus)
+        run: |
+          make model PY=python ARCH=stress
+          make sim-full PY=python ARCH=stress N_FULL=1000 MREG=1 VOBJ=build/obj_mreg
+          for t in restest signtest attntest smtest lntest vittest normtest w4test; do
+            make $t PY=python
+            make sim-full PY=python MEM=build/$t N_FULL=200 MREG=1 VOBJ=build/obj_mreg
+          done
+          make lmtest PY=python
+          make sim-full PY=python MEM=build/lmtest N_FULL=208 MREG=1 VOBJ=build/obj_mreg
+          make sim-full PY=python MEM=build/lmptest N_FULL=32 MREG=1 VOBJ=build/obj_mreg
+          for t in restest attntest smtest lntest normtest w4test; do
+            make sim-full PY=python MEM=build/$t-p32 LANES=32 N_FULL=200 MREG=1 VOBJ=build/obj_mreg32
+          done
+          make sim-full PY=python MEM=build/normtest N_FULL=200 MREG=1 WEXT=1 VOBJ=build/obj_mregw
+          make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1 MREG=1
+          make sim PY=python MEM=build/normtest N=20 LOAD=1 MREG=1
