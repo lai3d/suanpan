@@ -142,6 +142,14 @@ jobs:
           make sim-full PY=python MEM=build/charlm4 N_FULL=640 WEXT=1 VOBJ=build/obj_wext
           make sim-full PY=python ARCH=stress N_FULL=1000 WEXT=1 VOBJ=build/obj_wext
 
+      - name: Every memory written through the host's port (LOAD), stress, normtest, vittest, lmtest and w4test (Icarus)
+        run: |
+          make sim PY=python ARCH=stress N=20 LOAD=1
+          make sim PY=python MEM=build/normtest N=20 LOAD=1
+          make sim PY=python MEM=build/vittest N=5 LOAD=1
+          make sim PY=python MEM=build/lmtest N=40 LOAD=1
+          make sim PY=python MEM=build/w4test N=20 LOAD=1
+
       - name: Synthesize (SKY130)
         run: make synth
 

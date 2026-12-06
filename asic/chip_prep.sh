@@ -8,9 +8,6 @@
 #     nn_chip_syn.v      the netlist, mapped the way syn/synth.sh maps
 #     macros.txt         its macro instances: <instance> <macro>
 #     macros/<macro>.v   a black box for each macro (ports only)
-#     chip_preload.vh    for tb_nn_accel with -DCHIP -DGATE: puts the
-#                        network's weights and parameters into the macros'
-#                        models, which nothing on the chip can do yet
 set -e
 NET=${NET:-build/cnn}
 PERIOD=${1:-10000}
@@ -98,6 +95,5 @@ sed -i.bak -e 's/^\(  *output\) signed /\1 /' -e 's/^\(  *wire\) signed /\1 /' $
 # <instance> <macro>, from the netlist itself
 grep -E '^ *sky130_sram_[a-z0-9_]+ ' $OUT/nn_chip_syn.v | awk '{print $2, $1}' | sort > $OUT/macros.txt
 test "$(grep -c . $OUT/macros.txt)" = "$(grep -c . $OUT/rename.ys)"
-$PY asic/chip_plan.py preload $NET $OUT/macros.txt > $OUT/chip_preload.vh
 grep -E "Chip area|sequential" $OUT/syn_stat_$PERIOD.txt
 cat $OUT/macros.txt

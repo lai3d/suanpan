@@ -103,9 +103,10 @@ typical corner, not 2.7 ns, and 12 ns at the slow corner. As configured
 the memories would take 34 mm² of SRAM macros, 39 times the logic, so which
 network a chip holds decides its size. Sized to the MNIST CNN, the logic
 and ten macros are laid out together on 4.534 mm² and pass the same checks;
-the clock is then 9.11 ns at the typical corner, set by the memories, whose
-data comes half a period late. The weights have no way into that layout
-yet, and the pads and everything about manufacturing are not started. See the
+the clock is then 9.14 ns at the typical corner, set by the memories, whose
+data comes half a period late. A host can write every memory of that layout
+through a port, but it has 649 pins and no top level around them, and the
+pads and everything about manufacturing are not started. See the
 [README](../README.md#physical-design-stage-3-a-first-step).
 
 ## What a useful AI chip needs beyond the datapath
