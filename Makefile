@@ -24,6 +24,8 @@ VOBJ ?= build/obj
 model $(MEM)/weights.hex:
 	$(PY) model/train.py --arch $(ARCH) --onnx build/$(ARCH)$(LSUF)/model.onnx --lanes $(LANES)
 
+# LOAD=1: nothing preloaded, the testbench writes weights, parameters,
+# activation tables and constant tensors through the host's write port.
 # DDR3=1: weights loaded by fpga/ddr3_fetch.sv from a model of the DDR3 IP
 # (tb/ddr3_model.sv), in a ring of W_RING words (default 2^14 - 1, 1 = the
 # largest layer, 0 = the smallest that works); DDR3_SEED= varies its
@@ -41,13 +43,13 @@ DDR3SRC = $(if $(filter 1,$(DDR3)),fpga/ddr3_fetch.sv tb/ddr3_model.sv)
 
 # Quick check with Icarus Verilog (N images, default 100).
 sim: $(MEM)/weights.hex
-	iverilog -g2012 $(if $(WEXT),-DWEXT) $(SIMDDR3) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(DDR3SRC) $(TB)
+	iverilog -g2012 $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(SIMDDR3) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(DDR3SRC) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) $(DDR3ARGS) | tee build/sim.log
 	@grep -q "RESULT: PASS" build/sim.log
 
 # Full 10,000-image test set with Verilator (compiled, much faster).
 sim-full: $(MEM)/weights.hex
-	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) $(SIMDDR3) -DLANES=$(LANES) \
+	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(SIMDDR3) -DLANES=$(LANES) \
 	    --top-module tb_nn_accel -o tb $(RTL) $(DDR3SRC) $(TB) > build/verilator.log 2>&1 \
 	    || (cat build/verilator.log; exit 1)
 	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) $(DDR3ARGS) | tee $(VOBJ)/sim-full.log
@@ -62,6 +64,7 @@ WBITS = $(if $(filter 32,$(LANES)),256,$(if $(filter 16,$(LANES)),128,64))
 lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
+	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GLOAD=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
@@ -144,7 +147,7 @@ chip:
 
 chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
-	iverilog -g2012 -DLANES=$(LANES) -DCHIP -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_OUT) -o $(CHIP_OUT)/tb_gl.vvp \
+	iverilog -g2012 -DLANES=$(LANES) -DCHIP -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -o $(CHIP_OUT)/tb_gl.vvp \
 	    asic/sram_sp_sky130.sv $(SRAM_MODELS) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
 	    $(CHIP_NL) $(TB) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb_gl.vvp +MEM=$(CHIP_NET) +N=$(N) | tee $(CHIP_OUT)/gatesim.log

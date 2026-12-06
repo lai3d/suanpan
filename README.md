@@ -1102,8 +1102,15 @@ What this step shows about a chip:
   old word; the macro's model returns unknown, and no network needed it.
 - **Nothing is preloaded on a chip.** In simulation the weights, parameters,
   activation tables and constant tensors are copied into the macros' models
-  before the run. Only the weights (with `W_EXT`) and the layer table have a
-  write port today; the parameters and the activation tables need one.
+  before the run. Built with `LOAD = 1`, `nn_accel` takes them from outside
+  instead: the write port of the weights (`w_we`, `w_waddr`, `w_wdata`) then
+  writes the memory `ld_sel` names, the weights, the parameters, the
+  activation tables or one of the four buffers, while idle; the layer table
+  had its port already. `make sim LOAD=1` runs any network that way, with
+  the testbench as the host and memories that start unknown (in CI for
+  five networks). Of thirteen faults put into the loading logic, twelve
+  fail a network; the thirteenth, leaving a buffer's byte enables as the
+  datapath has them, changes nothing while idle, when they are all set.
 
 Nothing here is in CI, since the macros' models come with the PDK.
 
@@ -1124,28 +1131,31 @@ by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
 |---|---|
 | Die | 2,290 × 1,980 µm = 4.534 mm² |
 | SRAM macros | 10 (weights 4, parameters 2, two buffers 2 each), 2.28 mm², half the die |
-| Cells | 62,788 without well taps and fill, 0.484 mm²: 4,269 flip-flops, 7,482 timing-repair buffers, 763 clock buffers, 512 antenna diodes |
-| Wire | 2.68 m |
-| Longest path, typical corner | 9.11 ns (110 MHz) |
-| Slow / fast corner | 13.55 ns / 7.94 ns |
+| Cells | 63,932 without well taps and fill, 0.494 mm²: 4,269 flip-flops, 7,847 timing-repair buffers, 763 clock buffers, 879 antenna diodes |
+| Wire | 3.03 m |
+| Longest path, typical corner | 9.14 ns (109 MHz) |
+| Slow / fast corner | 13.91 ns / 7.97 ns |
 | Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR of the two stream-outs 0, antenna 0 |
 
 The layer table (three entries) and the two unused buffers are flip-flops.
-The routed netlist, with the macros' models, gives the golden logits on ten
-images in the RTL's 8,651 cycles (`make chip-gatesim`).
+Nothing in it is preloaded (`LOAD`): the testbench writes the network's
+1,170 words of weights and parameters through the port, into macros that
+start unknown, and the routed netlist, with the macros' models, then gives
+the golden logits on ten images in the RTL's 8,651 cycles
+(`make chip-gatesim`).
 
 What it shows:
 
 - **The memories now set the clock.** The logic alone reached 6.2 to 6.4 ns
-  at the typical corner; with the macros it is 9.11 ns. The longest path
-  starts at a parameter macro: the falling edge at 5.0 ns, 1.7 ns of clock
-  tree to the macro, 0.54 ns to its data, and the rest of the period for the
+  at the typical corner; with the macros it is 9.14 ns. The longest path
+  starts at a parameter macro: the falling edge at 5.0 ns, 1.8 ns of clock
+  tree to the macro, 0.63 ns to its data, and the rest of the period for the
   logic up to the next rising edge. Registering the memories' outputs on the
   falling edge, or a cycle later, would give the logic its period back; that
   is a change to the RTL and has not been made.
 - **The slow corner is only half slow.** The PDK has the macros' timing at
   the typical corner alone, so at the slow corner slow cells meet typical
-  memories. It misses 10 ns anyway, and there are 8,835 slew and 163
+  memories. It misses 10 ns anyway, and there are 9,890 slew and 340
   capacitance violations there, as before.
 - **The checks pass with the macros as given.** Layout versus netlist takes
   each macro as a box with pins, so it checks the wiring to the macros, not
@@ -1155,11 +1165,16 @@ What it shows:
 - **Mapping left 365 cells that nothing reads,** buffers whose input had no
   driver, where the macros' unused port and unconnected data bits were; a
   cleaning pass in `asic/chip_prep.sh` removes them.
+- **Antenna repair needed more than the defaults.** With three iterations
+  and a 10% margin two nets were left over the limit after detailed routing
+  (one at 3.3 times it); with ten and 20% (`asic/chip_cnn.yaml`) none is,
+  for 879 diodes instead of 562.
 
-What it is not: a chip. The weights and the parameters have no way in (in
-simulation the testbench puts them into the macros' models), there are no
-pads and no top level, timing is not met at the slow corner, and the
-flow's power figure (120 mW) comes from an assumed activity.
+What it is not: a chip. Its 649 signal pins are those of `nn_accel` (the
+layer table's 320-bit word among them), with no pads and no top level that
+would bring them down to a host's few wires; timing is not met at the slow
+corner; and the flow's power figure (123 mW) comes from an assumed
+activity.
 
 ```bash
 make chip-sim N=20   # nn_chip in RTL, on the macros' models

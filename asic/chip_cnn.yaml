@@ -49,3 +49,10 @@ MACROS:
       u_bufa_r0_c1: {location: [635, 1522], orientation: N}
       u_bufb_r0_c0: {location: [1210, 1522], orientation: N}
       u_bufb_r0_c1: {location: [1750, 1522], orientation: N}
+
+# Antenna repair: with the defaults (3 iterations, 10% margin) two nets were
+# left over the limit after detailed routing.
+GRT_ANTENNA_REPAIR_ITERS: 10
+GRT_ANTENNA_REPAIR_MARGIN: 20
+DRT_ANTENNA_REPAIR_ITERS: 10
+DRT_ANTENNA_REPAIR_MARGIN: 20

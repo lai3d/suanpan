@@ -7,10 +7,9 @@
 // the activation tables (none if the network has none), and the weights,
 // all of them on the chip (no W_EXT).
 //
-// The FILE parameters are for simulation: asic/sram_sp_sky130.sv copies the
-// images into the macros' models. On a chip nothing is preloaded, and the
-// weights, the parameters and the activation tables have no write port yet,
-// so this block is a layout exercise, not a working chip.
+// Nothing is preloaded (LOAD): the host writes the weights, the parameters,
+// the activation tables and the constant tensors through w_we / ld_sel, the
+// layer table through cfg_we, before the first input.
 module nn_chip #(
     parameter int P          = 8,
     parameter int W_AW       = 14,
@@ -30,9 +29,12 @@ module nn_chip #(
     output logic [19:0]         wl_base,
     input  logic                wl_ready,
     input  logic [W_AW-1:0]     wl_off,
+    input  logic [19:0]         wl_have,
+    output logic [19:0]         wl_free,
     input  logic                w_we,
     input  logic [W_AW-1:0]     w_waddr,
     input  logic [P*8-1:0]      w_wdata,
+    input  logic [2:0]          ld_sel,
     input  logic                start,
     input  logic [11:0]         tok_pos,
     input  logic [$clog2(MAX_LAYERS):0] num_layers,
@@ -49,14 +51,11 @@ module nn_chip #(
         .P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS),
         .W_DEPTH(NET_W_WORDS), .BUFA_DEPTH(NET_A_WORDS), .BUFB_DEPTH(NET_B_WORDS),
         .BUFC_DEPTH(NET_C_WORDS), .BUFD_DEPTH(NET_D_WORDS), .B_DEPTH(NET_P_WORDS),
-        .L_DEPTH(NET_LAYERS), .ACT_TABLES(NET_ACT_TABLES),
-        .W_FILE(NET_WEIGHTS_FILE), .B_FILE(NET_PARAMS_FILE),
-        .BUFA_FILE(NET_BUFA_FILE), .BUFB_FILE(NET_BUFB_FILE),
-        .BUFC_FILE(NET_BUFC_FILE), .BUFD_FILE(NET_BUFD_FILE),
-        .ACT_FILE(NET_ACT_FILE)
+        .L_DEPTH(NET_LAYERS), .ACT_TABLES(NET_ACT_TABLES), .LOAD(1'b1)
     ) u_acc (
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
-        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .w_we, .w_waddr, .w_wdata,
+        .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,
+        .w_we, .w_waddr, .w_wdata, .ld_sel,
         .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );

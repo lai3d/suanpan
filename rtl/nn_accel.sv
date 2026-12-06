@@ -164,6 +164,16 @@
 // once, in order, so it can be longer than the ring; a layer with several
 // output pixels rereads them for every pixel, so it must fit. A kernel must
 // also fit (w_knext wraps once).
+//
+// Loading from outside (LOAD = 1): nothing is preloaded on a chip, so the
+// host's write port (w_we / w_waddr / w_wdata) then reaches every memory a
+// network's images go into, chosen by ld_sel, only while idle:
+//     0      the weights (with W_EXT: the ring, as without LOAD)
+//     1      the parameters (the low 54 bits of w_wdata)
+//     2      the activation tables (the low 8 bits)
+//     4..7   buffers A..D, whole words (constant tensors, the zeros of a
+//            KV cache; the input still goes through in_we)
+// With LOAD = 0 ld_sel is ignored and the memories are as before.
 module nn_accel #(
     parameter int P          = 8,    // MAC lanes (bytes per memory word)
     parameter int W_AW       = 14,   // weight memory address bits (words)
@@ -183,6 +193,7 @@ module nn_accel #(
     parameter int L_DEPTH    = 0,    // layer table entries (0 = MAX_LAYERS)
     parameter bit W_EXT      = 1'b0, // weights loaded per layer by the host
     parameter bit W_STREAM   = 1'b0, // ... and streamed during it (wl_have, wl_free)
+    parameter bit LOAD       = 1'b0, // the host writes every memory (ld_sel)
     parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
     parameter bit [3:0] BUF_SPLIT = 4'b0, // buffers (bit 0: A) stored as
                                      // half-width dual-port memories (FPGA
@@ -221,6 +232,7 @@ module nn_accel #(
     input  logic                w_we,
     input  logic [W_AW-1:0]     w_waddr,    // ring address
     input  logic [P*8-1:0]      w_wdata,
+    input  logic [2:0]          ld_sel,     // LOAD: the memory w_we writes
 
     // control
     input  logic                start,
@@ -392,17 +404,33 @@ module nn_accel #(
     assign wl_layer = layer;
     assign wl_base  = c_w_base;
 
+    // LOAD: which memory the host's write port writes
+    logic          ld_w, ld_b, ld_act;
+    logic [NB-1:0] ld_buf;
+    logic [B_AW-1:0] ld_baddr;   // w_waddr at the width of each memory
+    logic [A_AW-1:0] ld_aaddr;
+    assign ld_baddr = B_AW'(w_waddr);
+    assign ld_aaddr = A_AW'(w_waddr);
+    assign ld_w   = w_we && (!LOAD || ld_sel == 3'd0);
+    assign ld_b   = LOAD && w_we && ld_sel == 3'd1;
+    assign ld_act = LOAD && w_we && ld_sel == 3'd2;
+    for (genvar k = 0; k < NB; k++) begin : g_ld
+        assign ld_buf[k] = LOAD && w_we && ld_sel == 3'(4 + k);
+    end
+
     generate if (W_EXT) begin : g_wm
         sram_sdp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS)) u_wmem (
-            .clk, .we(w_we), .waddr(w_waddr), .wdata(w_wdata),
+            .clk, .we(ld_w), .waddr(w_waddr), .wdata(w_wdata),
             .raddr(w_maddr), .rdata(w_q));
     end else begin : g_wm
         sram_sp #(.DW(P*8), .AW(W_AW), .DEPTH(W_WORDS), .FILE(W_FILE)) u_wmem (
-            .clk, .we(1'b0), .be(1'b1), .addr(w_maddr), .wdata('0), .rdata(w_q));
+            .clk, .we(LOAD && ld_w), .be(1'b1), .addr((LOAD && ld_w) ? w_waddr : w_maddr),
+            .wdata(w_wdata), .rdata(w_q));
     end endgenerate
 
     sram_sp #(.DW(54), .AW(B_AW), .DEPTH(B_WORDS), .FILE(B_FILE)) u_bmem (
-        .clk, .we(1'b0), .be(1'b1), .addr(b_ptr), .wdata('0), .rdata(b_q));
+        .clk, .we(ld_b), .be(1'b1), .addr(ld_b ? ld_baddr : b_ptr),
+        .wdata(w_wdata[53:0]), .rdata(b_q));
 
     // Four single-port buffers. In any one layer a buffer has at most one
     // role: source of the window walk, destination of the outputs, shortcut,
@@ -412,6 +440,7 @@ module nn_accel #(
     logic            buf_we   [0:NB-1];
     logic [P-1:0]    buf_be   [0:NB-1];
     logic [A_AW-1:0] buf_addr [0:NB-1];
+    logic [P*8-1:0]  buf_wd   [0:NB-1];
     always_comb begin
         for (int k = 0; k < NB; k++) begin
             buf_we[k]   = dst_we && (c_dst == 2'(k));
@@ -419,27 +448,37 @@ module nn_accel #(
             buf_addr[k] = buf_we[k]                        ? dst_addr :
                           (c_sken && c_skb == 2'(k))       ? sk_addr  :
                           (c_wsen && c_wsb == 2'(k))       ? w_aptr : a_ptr;
+            buf_wd[k]   = dst_data;
         end
         if (in_we) begin
             buf_we[0]   = 1'b1;
             buf_be[0]   = '1;
             buf_addr[0] = in_addr;
+            buf_wd[0]   = in_data;
+        end
+        for (int k = 0; k < NB; k++) begin
+            if (ld_buf[k]) begin
+                buf_we[k]   = 1'b1;
+                buf_be[k]   = '1;
+                buf_addr[k] = ld_aaddr;
+                buf_wd[k]   = w_wdata;
+            end
         end
     end
 
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF0_WORDS), .NBE(P), .FILE(BUFA_FILE),
             .SPLIT(BUF_SPLIT[0])) u_bufa (
         .clk, .we(buf_we[0]), .be(buf_be[0]), .addr(buf_addr[0]),
-        .wdata(in_we ? in_data : dst_data), .rdata(buf_q[0]));
+        .wdata(buf_wd[0]), .rdata(buf_q[0]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF1_WORDS), .NBE(P), .FILE(BUFB_FILE),
             .SPLIT(BUF_SPLIT[1])) u_bufb (
-        .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(dst_data), .rdata(buf_q[1]));
+        .clk, .we(buf_we[1]), .be(buf_be[1]), .addr(buf_addr[1]), .wdata(buf_wd[1]), .rdata(buf_q[1]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF2_WORDS), .NBE(P), .FILE(BUFC_FILE),
             .SPLIT(BUF_SPLIT[2])) u_bufc (
-        .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(dst_data), .rdata(buf_q[2]));
+        .clk, .we(buf_we[2]), .be(buf_be[2]), .addr(buf_addr[2]), .wdata(buf_wd[2]), .rdata(buf_q[2]));
     sram_sp #(.DW(P*8), .AW(A_AW), .DEPTH(BUF3_WORDS), .NBE(P), .FILE(BUFD_FILE),
             .SPLIT(BUF_SPLIT[3])) u_bufd (
-        .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(dst_data), .rdata(buf_q[3]));
+        .clk, .we(buf_we[3]), .be(buf_be[3]), .addr(buf_addr[3]), .wdata(buf_wd[3]), .rdata(buf_q[3]));
 
     assign a_q  = buf_q[c_src];
     assign sk_q = buf_q[c_skb];
@@ -540,8 +579,12 @@ module nn_accel #(
     generate
         if (ACT_TABLES > 0) begin : g_act
             localparam int AT_AW = $clog2(ACT_TABLES) + 8;
+            logic [AT_AW-1:0] at_addr, ld_taddr;
+            assign ld_taddr = AT_AW'(w_waddr);
+            assign at_addr  = AT_AW'({c_asel, q_c});
             sram_sp #(.DW(8), .AW(AT_AW), .DEPTH(ACT_TABLES * 256), .FILE(ACT_FILE)) u_act (
-                .clk, .we(1'b0), .be(1'b1), .addr(AT_AW'({c_asel, q_c})), .wdata('0),
+                .clk, .we(ld_act), .be(1'b1),
+                .addr(ld_act ? ld_taddr : at_addr), .wdata(w_wdata[7:0]),
                 .rdata(act_q));
         end else begin : g_noact
             assign act_q = '0;

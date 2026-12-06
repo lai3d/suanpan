@@ -31,7 +31,16 @@
 //   +DDR3_SEED=<n>  the model's random stalls (default 1)
 //   +DDR3_ORG=<n>   DDR3 word address of weight word 0 (default 0); odd
 //                   values put segments mid-beat, which no network does
+//
+// LOAD (compile with -DLOAD): the accelerator is built with LOAD = 1 and
+// nothing is preloaded: the testbench writes the weights, the parameters,
+// the activation tables and the constant tensors through the host's write
+// port (ld_sel) before the first input, as a chip's host must. The memories
+// start as X, so a word that did not arrive shows up as a mismatch.
 `timescale 1ns/1ps
+`ifdef CHIP
+`define LOAD
+`endif
 module tb_nn_accel;
 `ifndef LANES
 `define LANES 8
@@ -81,13 +90,13 @@ module tb_nn_accel;
     logic [W_AW-1:0]    w_waddr = 0, wl_off = 0;
     logic [P*8-1:0]     w_wdata = 0;
 `endif
+    logic [2:0]         ld_sel = 0;
 
     // GATE: a synthesized netlist has no parameters and no named memories;
     // its weight and bias ROMs are baked in at synthesis time.
 `ifdef CHIP
-    // CHIP: nn_accel sized to the network, on SRAM macros (asic/nn_chip.sv);
-    // its memories load their own images, or (with GATE, a netlist) the
-    // generated chip_preload.vh puts them into the macros' models.
+    // CHIP: nn_accel sized to the network, on SRAM macros (asic/nn_chip.sv),
+    // or its netlist (with GATE); always loaded through the port (LOAD).
 `ifdef GATE
     nn_chip dut (
 `else
@@ -106,12 +115,14 @@ module tb_nn_accel;
     localparam int RING = (1 << W_AW) - 1;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
                .W_DEPTH(RING)) dut (
+`elsif LOAD
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .LOAD(1'b1)) dut (
 `else
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,
-        .w_we, .w_waddr, .w_wdata,
+        .w_we, .w_waddr, .w_wdata, .ld_sel,
         .start, .tok_pos, .num_layers, .busy, .done, .class_idx,
         .logit_valid, .logit_idx, .logit_data
     );
@@ -228,6 +239,31 @@ module tb_nn_accel;
     end
 `endif
 
+`ifdef LOAD
+    // the host side: one image at a time, written word by word, up to the
+    // memory's full depth (a word the file does not have stays X here and
+    // is not written; a simulator without X writes it as it finds it)
+    logic [P*8-1:0] ld_img [0:(1 << W_AW) - 1];
+    int             ld_words = 0;
+    task automatic ld_file(input logic [2:0] sel, input int depth, input string name);
+        for (int i = 0; i < (1 << W_AW); i++) ld_img[i] = 'x;
+        $readmemh(name, ld_img);
+        for (int i = 0; i < depth; i++) begin
+            if (!$isunknown(ld_img[i])) begin
+                w_we    <= 1;
+                ld_sel  <= sel;
+                w_waddr <= W_AW'(i);
+                w_wdata <= ld_img[i];
+                ld_words++;
+                @(posedge clk);
+            end
+        end
+        w_we   <= 0;
+        ld_sel <= 0;
+        @(posedge clk);
+    endtask
+`endif
+
     logic [319:0] cfg_rom  [0:MAX_LAYERS-1];
     logic [31:0]  meta     [0:4];            // in_words, n_layers, n_out, constants, lanes
     logic [P*8-1:0] images [0:MAX_N*MAX_IN-1];
@@ -261,10 +297,7 @@ module tb_nn_accel;
             $dumpvars(0, tb_nn_accel);
         end
         // weight and parameter memories are ROM images on the chip
-`ifdef CHIP
-`ifdef GATE
-`include "chip_preload.vh"
-`endif
+`ifdef LOAD
 `elsif DDR3
         if (!$value$plusargs("DDR3_ORG=%d", org0)) org0 = 0;
         w_org = 20'(org0);
@@ -307,7 +340,7 @@ module tb_nn_accel;
             $display("RESULT: FAIL");
             $finish;
         end
-`ifdef CHIP
+`ifdef LOAD
 `elsif GATE
 `else
         // constant tensors (per-pixel biases), preloaded like the weights;
@@ -335,6 +368,15 @@ module tb_nn_accel;
         end
         cfg_we <= 0;
         @(posedge clk);
+`ifdef LOAD
+        ld_file(3'd0, 1 << W_AW, {mem, "/weights.hex"});
+        ld_file(3'd1, 1 << 12, {mem, "/params.hex"});
+        ld_file(3'd2, 1 << 11, {mem, "/act.hex"});
+        if (meta[3][0]) ld_file(3'd4, 1 << A_AW, {mem, "/bufa.hex"});
+        if (meta[3][1]) ld_file(3'd5, 1 << A_AW, {mem, "/bufb.hex"});
+        if (meta[3][2]) ld_file(3'd6, 1 << A_AW, {mem, "/bufc.hex"});
+        if (meta[3][3]) ld_file(3'd7, 1 << A_AW, {mem, "/bufd.hex"});
+`endif
 `ifdef DDR3
         while (!d_calib) @(posedge clk);
         upload(org0);
@@ -388,6 +430,9 @@ module tb_nn_accel;
         errors += wl_bad;
 `else
         $display("cycles / inference: %0d (compute only)", busy_cycles / longint'(n));
+`ifdef LOAD
+        $display("loaded by the host: %0d words", ld_words);
+`endif
 `endif
         if (errors == 0 && logits_seen == n * n_out) $display("RESULT: PASS");
         else                                         $display("RESULT: FAIL");
