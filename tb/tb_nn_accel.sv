@@ -37,6 +37,10 @@
 // the activation tables and the constant tensors through the host's write
 // port (ld_sel) before the first input, as a chip's host must. The memories
 // start as X, so a word that did not arrive shows up as a mismatch.
+//
+// MREG (compile with -DMREG, with any of the above but GATE and CHIP, which
+// are what they are): the accelerator is built with MEM_REG = 1, its
+// memories' outputs registered. Same logits, a few cycles more.
 `timescale 1ns/1ps
 `ifdef CHIP
 `define LOAD
@@ -46,6 +50,11 @@ module tb_nn_accel;
 `define LANES 8
 `endif
     localparam int P          = `LANES;     // must match the network (meta.hex)
+`ifdef MREG
+    localparam bit MR         = 1'b1;
+`else
+    localparam bit MR         = 1'b0;
+`endif
     localparam int A_AW       = 11;
     localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
@@ -110,15 +119,16 @@ module tb_nn_accel;
 `endif
     localparam int RING = `W_RING;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
-               .W_STREAM(1'b1), .W_DEPTH(RING)) dut (
+               .W_STREAM(1'b1), .W_DEPTH(RING), .MEM_REG(MR)) dut (
 `elsif WEXT
     localparam int RING = (1 << W_AW) - 1;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
-               .W_DEPTH(RING)) dut (
+               .W_DEPTH(RING), .MEM_REG(MR)) dut (
 `elsif LOAD
-    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .LOAD(1'b1)) dut (
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .LOAD(1'b1),
+               .MEM_REG(MR)) dut (
 `else
-    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) dut (
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .MEM_REG(MR)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,
@@ -161,12 +171,15 @@ module tb_nn_accel;
         .burst(1'b0), .errors(d_errors), .reads(d_reads), .writes(d_writes));
     // every ring word read must be the weight word the walk is at: a word the
     // fetcher has not written yet, or has written over, shows up here first
-    logic           rd_chk = 0;
-    logic [P*8-1:0] rd_exp;
+    logic           rd_chk = 0, rd_chk1 = 0;
+    logic [P*8-1:0] rd_exp, rd_exp1;
     int             rd_bad = 0;
     always @(posedge clk) begin
-        rd_chk <= dut.w_rd;
-        rd_exp <= wfull[wseg[wl_layer[5:0]][39:20] + dut.w_lword];
+        // (the word is a cycle later with MEM_REG)
+        rd_chk1 <= dut.w_rd;
+        rd_exp1 <= wfull[wseg[wl_layer[5:0]][39:20] + dut.w_lword];
+        rd_chk  <= MR ? rd_chk1 : dut.w_rd;
+        rd_exp  <= MR ? rd_exp1 : wfull[wseg[wl_layer[5:0]][39:20] + dut.w_lword];
         if (rd_chk && dut.w_q !== rd_exp) begin
             if (rd_bad < 5)
                 $display("DDR3: %0t layer %0d read %h, expected %h (word %0d of the layer)", $time,

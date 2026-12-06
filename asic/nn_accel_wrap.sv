@@ -10,7 +10,8 @@ module nn_accel #(
     parameter int A_AW       = 11,
     parameter int B_AW       = 12,
     parameter int MAX_LAYERS = 64,
-    parameter int ACT_TABLES = 8
+    parameter int ACT_TABLES = 8,
+    parameter bit MEM_REG    = 1'b0  // the testbench names it; must be 0
 ) (
     input  logic                clk,
     input  logic                rst_n,
@@ -95,4 +96,6 @@ module nn_accel #(
         .clk, .we(bc_we), .be(bc_be), .addr(bc_a), .wdata(bc_d), .rdata(bc_q));
     sram_sp #(.DW(P*8), .AW(A_AW), .NBE(P)) u_bufd (
         .clk, .we(bd_we), .be(bd_be), .addr(bd_a), .wdata(bd_d), .rdata(bd_q));
+
+    initial if (MEM_REG) $fatal(1, "nn_accel_wrap: the logic block is built without MEM_REG");
 endmodule

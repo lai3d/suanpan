@@ -1179,14 +1179,19 @@ def norm_act_net(seed=9):
     """RMSNorm and activation tables: RMSNorm over 16 channels, two 1x1
     convolutions with SiLU and GELU, a projection back with the residual,
     a second RMSNorm (over 64 channels) with a learned beta, a layer with
-    a sigmoid table and a shortcut, a tanh fc layer, and a classifier."""
+    a sigmoid table and a shortcut, three 1x1 convolutions over pixels of
+    one word, the last with a SiLU table and a shortcut (its outputs complete
+    on consecutive cycles, so the table and the shortcut word are read back
+    to back), a tanh fc layer, and a classifier."""
     r = np.random.default_rng(seed)
     c = 16 * max(1, nnc.P // 16)      # the first RMSNorm's row: a multiple of P
+    w = nnc.P                         # one word of channels
     specs = [("rmsnorm",), ("conv", 1, 1, 32), ("conv", 1, 1, 32), ("conv", 1, 1, c),
-             ("conv", 1, 1, 64), ("rmsnorm",), ("conv", 1, 1, 64), ("fc", 24), ("fc", 10)]
+             ("conv", 1, 1, 64), ("rmsnorm",), ("conv", 1, 1, 64), ("conv", 1, 1, w),
+             ("conv", 1, 1, w), ("conv", 1, 1, w), ("fc", 24), ("fc", 10)]
     links = [(0, None), (1, None), (1, None), (2, 0), (4, None), (5, None), (6, 5),
-             (7, None), (8, None)]
-    act = {1: "silu", 2: "gelu", 6: "sigmoid", 7: "tanh"}
+             (7, None), (8, None), (9, 8), (10, None), (11, None)]
+    act = {1: "silu", 2: "gelu", 6: "sigmoid", 9: "silu", 10: "tanh"}
     fparams = [(r.normal(1, 0.3, c), np.zeros(c)),
                (r.normal(0, 0.4, (32, c)), r.normal(0, 0.2, 32)),
                (r.normal(0, 0.4, (32, c)), r.normal(0, 0.2, 32)),
@@ -1194,7 +1199,10 @@ def norm_act_net(seed=9):
                (r.normal(0, 0.3, (64, c)), r.normal(0, 0.1, 64)),
                (r.normal(1, 0.3, 64), r.normal(0, 0.2, 64)),
                (r.normal(0, 0.2, (64, 64)), r.normal(0, 0.1, 64)),
-               (r.normal(0, 0.05, (24, 512)), r.normal(0, 0.1, 24)),
+               (r.normal(0, 0.2, (w, 64)), r.normal(0, 0.1, w)),
+               (r.normal(0, 0.4, (w, w)), r.normal(0, 0.1, w)),
+               (r.normal(0, 0.4, (w, w)), r.normal(0, 0.1, w)),
+               (r.normal(0, 0.15, (24, 8 * w)), r.normal(0, 0.1, 24)),
                (r.normal(0, 0.3, (10, 24)), r.normal(0, 0.1, 10))]
     return (2, 4, c), specs, fparams, links, [3, 4], act
 
@@ -1280,18 +1288,18 @@ def test_w4():
 
 def test_rmsnorm_and_activation_tables():
     geo, q, fparams = norm_act_build()
-    assert [g.get("rms", False) for g in geo] == [True] + [False] * 4 + [True] + [False] * 3
-    assert nnc.act_layers(geo) == [1, 2, 6, 7] and not any(g["relu"] for g in geo[:3])
+    assert [g.get("rms", False) for g in geo] == [True] + [False] * 4 + [True] + [False] * 6
+    assert nnc.act_layers(geo) == [1, 2, 6, 9, 10] and not any(g["relu"] for g in geo[:3])
     x = norm_act_images(60)
     gl, _ = nnc.golden(geo, q, x)
     weights, params, cfg = nnc.compile_program(geo, q)
     tables = nnc.act_table_bytes(geo, q)
-    assert len(tables) == 4 * 256
+    assert len(tables) == 5 * 256
     for i in range(len(x)):
         image = nnc.pack_words(x[i].reshape(-1, 8))
         assert hardware_run(cfg, weights, params, image, len(cfg), act=tables) == list(gl[i])
-    assert [nnc.cfg_field(c, "act_sel") for c in cfg if nnc.cfg_field(c, "act")] == [0, 1, 2, 3]
-    assert [nnc.cfg_field(c, "rms") for c in cfg] == [1, 0, 0, 0, 0, 1, 0, 0, 0]
+    assert [nnc.cfg_field(c, "act_sel") for c in cfg if nnc.cfg_field(c, "act")] == [0, 1, 2, 3, 4]
+    assert [nnc.cfg_field(c, "rms") for c in cfg] == [1, 0, 0, 0, 0, 1] + [0] * 6
     # RMSNorm in integers tracks the float one; the all-zero row gives beta
     z = nnc.layernorm_z(x, rms=True) / 256
     ref = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-9)
