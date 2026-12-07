@@ -10,6 +10,10 @@
 
 **层次 1（已完成）：RTL + 仿真。** 一个从零写起的硬件加速器，支持 INT8 推理，包括卷积、最大池化、全连接层和残差连接，在 MNIST 上与整数黄金模型做了逐位一致的仿真验证。
 
+![训练好的网络被编译成层配置表和存储镜像，在 RTL 仿真、两块 FPGA 板、SKY130 芯片和显卡上运行](docs/img/overview.zh-CN.svg)
+
+一个编译好的网络到处都能跑：编译器把训练好的网络变成层配置表和存储镜像，同时保留它的整数黄金模型，每个目标的每个 logit 都和这个模型比对。前四个目标运行的是同一份 RTL（`rtl/nn_accel.sv`）；显卡执行器用着色器按同样的层描述符执行。虚线框的那个还没有硬件。
+
 ## 现状
 
 同一套硬件上运行两个网络，区别只在存储镜像。
@@ -552,6 +556,8 @@ python asic/sram_plan.py --net build/charlm --ring   # 权重放在片外
 
 ### 逻辑和存储器放进同一份版图
 
+![芯片：七个信号引脚、SPI 从机、nn_accel 逻辑、十个 SRAM 宏和 logit 存储](docs/img/chip_top.zh-CN.svg)
+
 `asic/nn_chip.sv` 是存储器按某个编译好的网络定大小、并通过端口写入的 `nn_accel`，`asic/chip_top.sv` 在它外面包一个 SPI 从机，`make chip` 把这个顶层送进 LibreLane，宏的位置手工指定（`asic/chip_cnn.yaml`）。按 MNIST CNN、时钟 12.5 ns（80 MHz，所有工艺角都满足）的结果：
 
 | | |
@@ -598,50 +604,9 @@ make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
 
 ## 架构
 
-```mermaid
-flowchart LR
-    host([主机])
+![nn_accel 内部：存储器、前端状态机、乘加流水线和后处理流水线](docs/img/nn_accel.zh-CN.svg)
 
-    subgraph mem[存储器]
-        wmem[(权重<br/>16384 × 64 位)]
-        bmem[(参数<br/>4,096 × 54 位)]
-        bufa[(激活缓冲 A、B、C<br/>各 2048 × 64 位)]
-    end
-
-    subgraph mac[MAC 流水线，每 8 个输入一次]
-        reg0[操作数寄存器]
-        mul[8 个 int8 乘法器<br/>乘积寄存]
-        tree[平衡加法树]
-        acc[32 位累加器]
-        reg0 --> mul --> tree --> acc
-    end
-
-    subgraph rq[后处理流水线，每个输出一次]
-        hmul[乘以 M<br/>四个 9×17 乘法器]
-        comb[合并，两级]
-        rnd[舍入并右移 S 位]
-        clamp[截断到 0..127，<br/>不带 ReLU 时截断到 -128..127]
-        hmul --> comb --> rnd --> clamp
-    end
-
-    ctrl[前端状态机、<br/>窗口地址计数器<br/>和层配置表]
-    out([logit 和 argmax])
-
-    host -- 输入图像 --> bufa
-    host -- 层描述符 --> ctrl
-    wmem -- 每拍 8 个权重 --> reg0
-    bufa -- 每拍 8 个激活值 --> reg0
-    bufa -- 捷径，每个输出一个字节 --> rnd
-    bmem -- 偏置作为初值 --> acc
-    bmem -- 每通道的 M 和 S --> hmul
-    reg0 -- 池化：按通道取最大值 --> bufa
-    acc -- 隐藏层 --> hmul
-    clamp -- int8 输出 --> bufa
-    acc -- 最后一层 --> out
-    ctrl -. 地址与时序 .-> mem
-    ctrl -. 控制 .-> mac
-    ctrl -. 图像外的字置零 .-> reg0
-```
+图上省略了三条通路：最大池化绕过乘法器，把操作数寄存器按通道取的最大值直接写回；残差层从另一个缓冲区读捷径的一个字节，在舍入之前加进来；两个激活值相乘（注意力）时，权重一侧的操作数来自缓冲区而不是权重存储器。存储器大小是默认值。这些图由 `tools/diagrams.py` 生成。
 
 一共有四个激活缓冲区。每一层读其中一个、写另一个，由层配置表指定，还可以从第三个读捷径、从第四个读乘法器的第二个操作数；一个缓冲区可以在不同地址放多个张量。普通的链式网络在 A 和 B 之间交替；其余的缓冲区让残差块在两层运行期间保留住自己的输入，也让注意力保留 Q、K、V、注意力分数和各个头的输出。
 
@@ -684,6 +649,7 @@ flowchart LR
 - `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）。
 - `tools/host.py`：串口接口的主机端。
 - `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果；`sram_sp_sky130.sv` 是用 PDK 的 SRAM 宏搭出来的存储器，`sram_plan.py` 列出宏和它们的面积；`nn_chip.sv`、`chip_top.sv`（包在它外面的 SPI 从机）、`chip_prep.sh`、`chip.sh` 和 `chip_cnn.yaml` 把逻辑和一个网络的宏放进同一份版图。
+- `tools/diagrams.py`：生成 `docs/img/` 里的框图，中英文各一套。
 - `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
 
 ## 运行
