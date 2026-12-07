@@ -1,10 +1,10 @@
-# LibreLane configuration for nn_chip sized to the MNIST CNN (build/cnn):
-# the logic and its ten SRAM macros in one layout. asic/chip.sh copies this
+# LibreLane configuration for chip_top sized to the MNIST CNN (build/cnn):
+# the logic and its ten SRAM macros in one layout, seven signal pins. asic/chip.sh copies this
 # file next to the prepared netlist and runs the flow there. The macro
 # instances are the ones asic/chip_prep.sh lists in macros.txt; another
 # network has other macros and needs a floorplan of its own.
-DESIGN_NAME: nn_chip
-VERILOG_FILES: dir::nn_chip_syn.v
+DESIGN_NAME: chip_top
+VERILOG_FILES: dir::chip_top_syn.v
 SYNTH_ELABORATE_ONLY: true
 CLOCK_PORT: clk
 RUN_LINTER: false
@@ -16,6 +16,10 @@ PRIMARY_GDSII_STREAMOUT_TOOL: klayout
 # Floorplan (um). Weights (4 x 32x512): three along the bottom, one on the
 # left. Parameters (2 x 32x256) on the right. The two buffers (2 x 32x256
 # each) along the top. The cells go in the middle and into the channels.
+# A macro's write data, read data and most of its address are pins on its
+# lower edge: the weights' macros are flipped (FS) so that edge faces the
+# cells. With it facing the die's edge, as when the data came from pins
+# there, global routing ends with congestion in the channels between them.
 FP_SIZING: absolute
 DIE_AREA: [0, 0, 2290, 1980]
 PL_TARGET_DENSITY_PCT: 40
@@ -32,10 +36,10 @@ MACROS:
     lib:
       "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib]
     instances:
-      u_wmem_r0_c0: {location: [60, 60], orientation: N}
-      u_wmem_r0_c1: {location: [803, 60], orientation: N}
-      u_wmem_r1_c0: {location: [1546, 60], orientation: N}
-      u_wmem_r1_c1: {location: [60, 560], orientation: N}
+      u_wmem_r0_c0: {location: [60, 60], orientation: FS}
+      u_wmem_r0_c1: {location: [803, 60], orientation: FS}
+      u_wmem_r1_c0: {location: [1546, 60], orientation: FS}
+      u_wmem_r1_c1: {location: [60, 560], orientation: FS}
   sky130_sram_1kbyte_1rw1r_32x256_8:
     gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds]
     lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef]
@@ -51,8 +55,25 @@ MACROS:
       u_bufb_r0_c1: {location: [1750, 1522], orientation: N}
 
 # Antenna repair: with the defaults (3 iterations, 10% margin) two nets were
-# left over the limit after detailed routing.
+# left over the limit after detailed routing; and with these alone one net
+# of chip_top stayed at 1.88 times the limit through all ten iterations,
+# each of which gave it one more diode. So nets longer than 400 um get a
+# diode at every input before routing (at 200 um that is 18,500 diodes
+# instead of 6,100, for the same result).
 GRT_ANTENNA_REPAIR_ITERS: 10
 GRT_ANTENNA_REPAIR_MARGIN: 20
 DRT_ANTENNA_REPAIR_ITERS: 10
 DRT_ANTENNA_REPAIR_MARGIN: 20
+RUN_HEURISTIC_DIODE_INSERTION: true
+HEURISTIC_ANTENNA_THRESHOLD: 400
+
+# Hold repair's margins, a little over the defaults (0.1 and 0.05 ns). They
+# do not decide the paths from a flip-flop into a weight macro: over four
+# runs those ended between -0.21 and +0.03 ns at the fast corner, the worst
+# with both margins at 0.3.
+PL_RESIZER_HOLD_SLACK_MARGIN: 0.15
+GRT_RESIZER_HOLD_SLACK_MARGIN: 0.1
+
+# One corner at a time in the timing analyses: nine at once were killed for
+# memory in an 8 GB Docker VM, with nothing else running in it.
+STA_THREADS: 1
