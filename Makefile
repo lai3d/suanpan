@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-prep chip chip-gatesim clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -113,8 +113,10 @@ $(SRAM_OUT)/%.v:
 	@test -n "$(SRAM_V)" || (echo "no SKY130 SRAM macros: run make asic once, or set SRAM_V"; exit 1)
 	@mkdir -p $(SRAM_OUT)
 	sed -e '/^reg \[DATA_WIDTH-1:0\]  *mem \[0:RAM_DEPTH-1\];/d' \
-	    -e 's/^\(  *\)\(parameter T_HOLD\)/\1reg [DATA_WIDTH-1:0] mem [0:RAM_DEPTH-1]; \2/' $(SRAM_V)/$*.v > $@
+	    -e 's/^\(  *\)\(parameter T_HOLD\)/\1reg [DATA_WIDTH-1:0] mem [0:RAM_DEPTH-1]; \2/' \
+	    -e 's/parameter VERBOSE = 1 ;/parameter VERBOSE = 0 ;/' $(SRAM_V)/$*.v > $@
 	@test `grep -c 'mem \[0:RAM_DEPTH-1\]' $@` = 1
+	@test `grep -c 'parameter VERBOSE = 0 ;' $@` = 1
 
 sram-sim: $(MEM)/weights.hex $(SRAM_MODELS)
 	iverilog -g2012 -DLANES=$(LANES) $(if $(MREG),-DMREG) -o $(SRAM_OUT)/tb$(LSUF).vvp asic/sram_sp_sky130.sv $(SRAM_MODELS) \
@@ -125,23 +127,38 @@ sram-sim: $(MEM)/weights.hex $(SRAM_MODELS)
 sram-plan:
 	@$(PY) asic/sram_plan.py --lanes $(LANES) $(if $(SRAM_LEF),--lef $(SRAM_LEF)) $(if $(SRAM_NET),--net $(SRAM_NET))
 
-# The logic and its SRAM macros in one layout (asic/nn_chip.sv: nn_accel
-# with its memories sized to CHIP_NET, by default the MNIST CNN, whose
-# floorplan is asic/chip_cnn.yaml). `chip-sim` runs the testbench on that
-# configuration in RTL, `chip-prep` maps it to cells and macro instances,
-# `chip` places, routes and checks it in LibreLane's Docker image (about 45
-# minutes; asic/report.py build/chip/runs/run for the summary), and
-# `chip-gatesim` runs the testbench on a netlist: the mapped one, or the
-# routed one with CHIP_NL=build/chip/runs/run/final/nl/nn_chip.nl.v
+# The logic and its SRAM macros in one layout. asic/nn_chip.sv is nn_accel
+# with its memories sized to CHIP_NET (by default the MNIST CNN, whose
+# floorplan is asic/chip_cnn.yaml) and loaded through ports; asic/chip_top.sv
+# puts an SPI slave around it, and that is what is laid out. `chip-sim` runs
+# tb_nn_accel on nn_chip in RTL, `chip-top-sim` runs tb_chip_top (an SPI
+# host) on chip_top in RTL (on behavioural memories, which needs no PDK, or
+# with CHIP_MACROS=1 on the macros' models), `chip-prep` maps chip_top to cells and macro
+# instances, `chip` places, routes and checks it in LibreLane's Docker image
+# (about 45 minutes; asic/report.py build/chip/runs/run for the summary), and
+# `chip-gatesim` runs tb_chip_top on a netlist: the mapped one, or the routed
+# one with CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v
+# (CHIP_N inputs, 1 by default: everything goes through SPI, SPI_HALF clock
+# periods per half SPI period)
 CHIP_NET ?= build/cnn
 CHIP_OUT := build/chip
-CHIP_NL  ?= $(CHIP_OUT)/nn_chip_syn.v
+CHIP_NL  ?= $(CHIP_OUT)/chip_top_syn.v
+CHIP_N   ?= 1
+SPI_HALF ?= 4
+TB_TOP   := tb/tb_chip_top.sv
 chip-sim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	@mkdir -p $(CHIP_OUT)
 	iverilog -g2012 -DLANES=$(LANES) -DCHIP -I$(CHIP_NET) -o $(CHIP_OUT)/tb.vvp asic/sram_sp_sky130.sv $(SRAM_MODELS) \
 	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv $(TB) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb.vvp +MEM=$(CHIP_NET) +N=$(N) | tee $(CHIP_OUT)/sim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/sim.log
+
+chip-top-sim: $(CHIP_NET)/weights.hex $(if $(CHIP_MACROS),$(SRAM_MODELS))
+	@mkdir -p $(CHIP_OUT)
+	iverilog -g2012 -I$(CHIP_NET) -o $(CHIP_OUT)/tb_top.vvp $(if $(CHIP_MACROS),asic/sram_sp_sky130.sv $(SRAM_MODELS),rtl/sram_sp.sv) \
+	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_top.vvp +MEM=$(CHIP_NET) +N=$(N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/top_sim.log
+	@grep -q "RESULT: PASS" $(CHIP_OUT)/top_sim.log
 
 chip-prep:
 	NET=$(CHIP_NET) PY=$(PY) asic/chip_prep.sh $(PERIOD)
@@ -151,10 +168,10 @@ chip:
 
 chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
-	iverilog -g2012 -DLANES=$(LANES) -DCHIP -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -o $(CHIP_OUT)/tb_gl.vvp \
+	iverilog -g2012 -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_gl.vvp \
 	    asic/sram_sp_sky130.sv $(SRAM_MODELS) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
-	    $(CHIP_NL) $(TB) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
-	vvp -n $(CHIP_OUT)/tb_gl.vvp +MEM=$(CHIP_NET) +N=$(N) | tee $(CHIP_OUT)/gatesim.log
+	    $(CHIP_NL) $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/gatesim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/gatesim.log
 
 asic-gatesim: $(MEM)/weights.hex

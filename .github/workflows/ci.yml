@@ -466,3 +466,11 @@ jobs:
           make sim-full PY=python MEM=build/normtest N_FULL=200 MREG=1 WEXT=1 VOBJ=build/obj_mregw
           make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1 MREG=1
           make sim PY=python MEM=build/normtest N=20 LOAD=1 MREG=1
+
+      - name: The chip's top level (asic/chip_top.sv), everything through SPI (Icarus)
+        run: |
+          for t in restest normtest vittest w4test restest-p32; do
+            make chip-top-sim PY=python CHIP_NET=build/$t N=3
+          done
+          make chip-top-sim PY=python CHIP_NET=build/lmtest N=20
+          make chip-top-sim PY=python CHIP_NET=build/lmptest N=4 SPI_HALF=7

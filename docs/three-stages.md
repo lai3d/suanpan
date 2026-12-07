@@ -103,10 +103,10 @@ typical corner, not 2.7 ns, and 12 ns at the slow corner. As configured
 the memories would take 34 mm² of SRAM macros, 39 times the logic, so which
 network a chip holds decides its size. Sized to the MNIST CNN, the logic
 and ten macros are laid out together on 4.534 mm² and pass the same checks;
-the clock is then 7.49 ns at the typical corner. The memories' data comes
+the clock is then 7.18 ns at the typical corner. The memories' data comes
 half a period late, so each has a register behind it, and the logic sets
-the clock. A host can write every memory of that layout
-through a port, but it has 649 pins and no top level around them, and the
+the clock. A host loads that layout and reads its results over SPI: it has
+seven signal pins, where the accelerator's own ports would be 649. The
 pads and everything about manufacturing are not started. See the
 [README](../README.md#physical-design-stage-3-a-first-step).
 

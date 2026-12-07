@@ -1,6 +1,6 @@
 #!/bin/sh
-# Physical design of nn_chip (nn_accel sized to one network, with its SRAM
-# macros) on SKY130 with LibreLane, in Docker.
+# Physical design of chip_top (the SPI slave around nn_accel sized to one
+# network, with its SRAM macros) on SKY130 with LibreLane, in Docker.
 #   usage: asic/chip.sh [extra librelane arguments]      (from the repo root)
 #   NET=build/<network>   default build/cnn
 #   CONFIG=<file>         the floorplan for that network (default asic/chip_cnn.yaml)

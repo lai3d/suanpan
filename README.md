@@ -1124,27 +1124,61 @@ python asic/sram_plan.py --net build/charlm --ring   # weights outside
 ### The logic and its memories in one layout
 
 `asic/nn_chip.sv` is `nn_accel` with its memories sized to one compiled
-network, and `make chip` takes it through LibreLane with the macros placed
-by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
+network and written through ports, `asic/chip_top.sv` puts an SPI slave
+around it, and `make chip` takes that through LibreLane with the macros
+placed by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
 
 | | |
 |---|---|
 | Die | 2,290 × 1,980 µm = 4.534 mm² |
+| Signal pins | 7: clock, reset, SPI (clock, select, data in, data out), busy |
 | SRAM macros | 10 (weights 4, parameters 2, two buffers 2 each), 2.28 mm², half the die |
-| Cells | 65,616 without well taps and fill, 0.507 mm²: 4,902 flip-flops, 8,071 timing-repair buffers, 869 clock buffers, 1,486 antenna diodes |
-| Wire | 3.19 m |
-| Clock period, typical corner | 7.49 ns (133 MHz), set by a path between flip-flops; the paths out of the memories allow 5.79 ns |
-| Slow / fast corner | 13.95 ns / 4.83 ns |
+| Cells | 75,198 without well taps and fill, 0.570 mm²: 5,686 flip-flops, 9,518 timing-repair buffers, 1,014 clock buffers, 6,105 antenna diodes |
+| Wire | 3.41 m |
+| Clock period, typical corner | 7.18 ns (139 MHz), set by a path between flip-flops; the paths out of the memories allow 4.27 ns |
+| Slow / fast corner | 13.67 ns / 4.76 ns |
 | Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR of the two stream-outs 0, antenna 0 |
 
-The layer table (three entries) and the two unused buffers are flip-flops.
-Nothing in it is preloaded (`LOAD`): the testbench writes the network's
-1,170 words of weights and parameters through the port, into macros that
-start unknown, and the routed netlist, with the macros' models, then gives
-the golden logits on ten images in the RTL's 8,659 cycles
-(`make chip-gatesim`).
+The layer table (three entries), the two unused buffers and the ten logits
+of the last run are flip-flops. Nothing in it is preloaded (`LOAD`), and
+the testbench (`tb/tb_chip_top.sv`) is an SPI host with nothing but the
+seven pins: it writes the network (917 words: weights, parameters, layer
+table) into macros that start unknown, then each image (196 words), starts
+a run, waits for busy to fall and reads the status and the logits back. The
+routed netlist, with the macros' models, gives the golden logits that way
+on two images, in the RTL's 8,659 cycles (`make chip-gatesim`).
 
 What it shows:
+
+- **Seven pins instead of 649.** The block laid out before had `nn_accel`'s
+  ports as its pins, the layer table's 320-bit word among them. The SPI
+  slave (mode 0, most significant bit first, its three inputs sampled by
+  the chip's clock, so the SPI clock is at most an eighth of it) takes four
+  commands: WRITE (a memory, an address, then words, each written when its
+  last byte is in: weights, parameters, activation tables, the four
+  buffers, the layer table; the input is a buffer like any other), RUN
+  (`tok_pos`, the number of layers), STATUS (busy, finished, the class, the
+  cycles the run took) and LOGITS (from an address on, four bytes each,
+  out of a memory that keeps the last run's). It costs 784 flip-flops,
+  320 of them the register a word is received in and 320 the ten logits.
+  `make chip-top-sim CHIP_NET=build/<network>` runs any compiled network
+  through it in RTL (in CI for six of the regression networks, one of them
+  at 32 lanes too);
+  of 36 faults put into it on purpose 33 fail, and the other three need a
+  network with more than 256 outputs or a `tok_pos` of 256 or more.
+- **The wire, not the arithmetic, now sets the rate.** At the fastest SPI
+  clock the MNIST CNN's 7,410 bytes load in 474,000 cycles, once; an image
+  is 1,572 bytes, 100,600 cycles to send, for 8,659 cycles of work and
+  another 2,750 to read the ten logits. That is the price of four wires,
+  and it is what a wider or faster interface would buy back.
+- **The floorplan depended on where the data came from.** A macro's write
+  data, read data and most of its address are pins on its lower edge. With
+  that edge of the weights' macros facing the die's edge, as it did when
+  the data came from pins there, global routing ended with congestion:
+  more than seventy nets a macro had to go round it through 60 µm
+  channels.
+  Flipped (`FS` in `asic/chip_cnn.yaml`), so that the pins face the cells,
+  it routes.
 
 - **The memories no longer set the clock.** A path out of a macro starts
   at the falling edge and has half a period, so a nanosecond there costs
@@ -1161,7 +1195,7 @@ What it shows:
   same and an image takes 8,659 cycles instead of 8,651
   (`make sim MREG=1` runs any network that way; in CI for the regression
   networks, at 8 and 32 lanes). The paths out of the memories now allow
-  5.79 ns, and the clock is 7.49 ns, set by a path between flip-flops. The
+  4.27 ns, and the clock is 7.18 ns, set by a path between flip-flops. The
   logic alone reached 6.2 to 6.4 ns; here the die is five times the size,
   and the flow stops repairing once its 10 ns target is met.
 - **The period is not "10 ns minus the worst slack"** when the worst path
@@ -1173,8 +1207,18 @@ What it shows:
 - **The slow corner is only half slow.** The PDK has the macros' timing at
   the typical corner alone, so at the slow corner slow cells meet typical
   memories. It misses 10 ns anyway (between flip-flops; the paths out of
-  the memories would allow 9.01 ns), and there are 11,933 slew and 369
-  capacitance violations there, as before.
+  the memories would allow 6.57 ns), and there are 15,522 slew and 232
+  capacitance violations there.
+- **Hold time into the macros is not under control.** One path from a
+  flip-flop into a weight macro misses its hold time by 6 ps at the fast
+  corner (fast cells, a typical memory again). Four runs of the flow that
+  differed only in repair settings ended between -0.21 and +0.03 ns on
+  those paths, the worst of them with the largest hold margin (0.3 ns), so
+  what the flow repairs is not what the final analysis sees there. Between
+  flip-flops there is no hold violation at any corner. The ones the flow
+  still lists, nearly all at the slow corner, are on the input pins, whose
+  outside delay is made up; the 53 the earlier layout had from its data pins
+  straight into the macros are gone with those pins.
 - **The checks pass with the macros as given.** Layout versus netlist takes
   each macro as a box with pins, so it checks the wiring to the macros, not
   what is inside them. Magic does not know some layers of the SRAM cells
@@ -1183,24 +1227,28 @@ What it shows:
 - **Mapping left 365 cells that nothing reads,** buffers whose input had no
   driver, where the macros' unused port and unconnected data bits were; a
   cleaning pass in `asic/chip_prep.sh` removes them.
-- **Antenna repair needed more than the defaults.** With three iterations
-  and a 10% margin two nets were left over the limit after detailed routing
-  (one at 3.3 times it); with ten and 20% (`asic/chip_cnn.yaml`) none is,
-  for half as many diodes again (1,486 in this layout).
+- **Antenna repair needed more than the defaults, twice.** With three
+  iterations and a 10% margin two nets were left over the limit after
+  detailed routing (one at 3.3 times it); ten and 20% were enough for the
+  block with 649 pins. With the SPI top level one net stayed at 1.88 times
+  the limit through all ten iterations, each of which gave it one more
+  diode. A diode at every input of the nets longer than 400 µm, placed
+  before routing, leaves none over the limit, for 6,105 diodes instead of
+  about 1,100 (`asic/chip_cnn.yaml`).
 
-What it is not: a chip. Its 649 signal pins are those of `nn_accel` (the
-layer table's 320-bit word among them), with no pads and no top level that
-would bring them down to a host's few wires; timing is not met at the slow
-corner; and the flow's power figure (134 mW) comes from an assumed
-activity.
+What it is not: a chip. It has no pads; timing is not met at the slow
+corner and one hold path fails at the fast one; the SPI protocol has a
+testbench but no host program and no board; and the flow's power figure
+(78 mW; 134 mW for the block with 649 pins) comes from an assumed activity.
 
 ```bash
-make chip-sim N=20   # nn_chip in RTL, on the macros' models
-make chip-prep       # -> build/chip/nn_chip_syn.v, cells and macro instances
-make chip            # place, route, check: about 45 minutes, 6 GB
+make chip-sim N=20       # nn_chip in RTL, through its ports, on the macros' models
+make chip-top-sim N=10   # chip_top in RTL, everything through SPI (CHIP_MACROS=1: on the macros' models)
+make chip-prep           # -> build/chip/chip_top_syn.v, cells and macro instances
+make chip                # place, route, check: about 45 minutes, 6 GB
 asic/report.py build/chip/runs/run
 asic/period.sh build/chip/runs/run   # the period, by kind of path
-make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/nn_chip.nl.v N=10
+make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
 ```
 
 ## Architecture
@@ -1384,8 +1432,9 @@ outputs are written a word at a time, so their channel count is a multiple of
   LibreLane, `nn_accel_wrap.sv` attaches the memories again for simulation,
   `report.py` summarizes a run; `sram_sp_sky130.sv` is the memory built from
   the PDK's SRAM macros and `sram_plan.py` lists the macros and their area;
-  `nn_chip.sv`, `chip_prep.sh`, `chip.sh` and `chip_cnn.yaml` lay out the
-  logic together with the macros of one network.
+  `nn_chip.sv`, `chip_top.sv` (the SPI slave around it), `chip_prep.sh`,
+  `chip.sh` and `chip_cnn.yaml` lay out the logic together with the macros
+  of one network.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
   descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
   images and compares every logit.
