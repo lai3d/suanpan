@@ -17,6 +17,14 @@ for INT8 inference with convolution, max pooling, fully-connected layers and
 residual connections, verified bit-exactly in
 simulation against an integer golden model on MNIST.
 
+![A trained network is compiled into a layer table and memory images, which run in RTL simulation, on two FPGA boards, on a SKY130 chip and on a GPU](docs/img/overview.svg)
+
+One compiled network runs everywhere: the compiler turns a trained network
+into a layer table and memory images and keeps an integer golden model of it,
+and every logit of every target is compared with that model. The first four
+targets run the same RTL, `rtl/nn_accel.sv`; the GPU executor follows the same
+layer descriptors in a shader. The dashed one has no hardware yet.
+
 ## Status
 
 Two networks run on the same hardware; only the memory images differ.
@@ -1123,6 +1131,8 @@ python asic/sram_plan.py --net build/charlm --ring   # weights outside
 
 ### The logic and its memories in one layout
 
+![The chip: seven signal pins, an SPI slave, the nn_accel logic, ten SRAM macros and the logit store](docs/img/chip_top.svg)
+
 `asic/nn_chip.sv` is `nn_accel` with its memories sized to one compiled
 network and written through ports, `asic/chip_top.sv` puts an SPI slave
 around it, and `make chip` takes that through LibreLane with the macros
@@ -1253,50 +1263,14 @@ make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    host([Host])
+![Inside nn_accel: memories, the front-end FSM, the MAC pipeline and the post pipeline](docs/img/nn_accel.svg)
 
-    subgraph mem[Memories]
-        wmem[(Weights<br/>16384 × 64 bit)]
-        bmem[(Parameters<br/>4,096 × 54 bit)]
-        bufa[(Activation<br/>buffers A, B, C<br/>2048 × 64 bit each)]
-    end
-
-    subgraph mac[MAC pipeline, once per 8 inputs]
-        reg0[Operand registers]
-        mul[8 × int8 multipliers<br/>products registered]
-        tree[Balanced adder tree]
-        acc[32-bit accumulator]
-        reg0 --> mul --> tree --> acc
-    end
-
-    subgraph rq[Post pipeline, once per output]
-        hmul[× M<br/>four 9×17 multipliers]
-        comb[Recombine, 2 stages]
-        rnd[Round and shift by S]
-        clamp[Clamp to 0..127,<br/>or -128..127 without ReLU]
-        hmul --> comb --> rnd --> clamp
-    end
-
-    ctrl[Front-end FSM,<br/>window address counters<br/>and layer table]
-    out([Logits and argmax])
-
-    host -- input image --> bufa
-    host -- layer descriptors --> ctrl
-    wmem -- 8 weights per cycle --> reg0
-    bufa -- 8 activations per cycle --> reg0
-    bufa -- shortcut, one byte per output --> rnd
-    bmem -- bias as initial value --> acc
-    bmem -- M and S per channel --> hmul
-    reg0 -- pooling, lane-wise max --> bufa
-    acc -- hidden layer --> hmul
-    clamp -- int8 outputs --> bufa
-    acc -- last layer --> out
-    ctrl -. addresses and sequencing .-> mem
-    ctrl -. control .-> mac
-    ctrl -. zero out-of-image words .-> reg0
-```
+Three paths are left out of the figure: max pooling bypasses the multipliers
+and writes the lane-wise maximum of the operand registers back; a residual
+layer reads one byte of its shortcut from another buffer and adds it before
+the rounding; and a product of two activations (attention) takes its weight
+operand from a buffer instead of the weight memory. The memory sizes are the
+defaults. The figures come from `tools/diagrams.py`.
 
 There are four activation buffers. Each layer reads one and writes another,
 as the layer table says, and may read a shortcut from a third and its second
@@ -1435,6 +1409,8 @@ outputs are written a word at a time, so their channel count is a multiple of
   `nn_chip.sv`, `chip_top.sv` (the SPI slave around it), `chip_prep.sh`,
   `chip.sh` and `chip_cnn.yaml` lay out the logic together with the macros
   of one network.
+- `tools/diagrams.py` — writes the block diagrams in `docs/img/`, in English
+  and Chinese.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
   descriptor per dispatch, and `suanpan_gpu.cpp`, which loads the memory
   images and compares every logit.

@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="Inside nn_accel: the host writes the layer table, weights, parameters and the input; the front-end FSM turns each layer descriptor into addresses; eight weights and eight activations a cycle enter the four-stage MAC pipeline; a sum goes through the post pipeline (times M, round, shift, clamp) back into an activation buffer; the last layer's sums leave as logits.">
+<style>
+  svg { color: #17212b; font-family: -apple-system, "Segoe UI", Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  .bg { fill: #ffffff; }
+  .bx { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; }
+  .mem { fill: #eceff8; stroke: #17212b; stroke-width: 1.2; }
+  .cr { fill: #dff1ef; stroke: #0c7a74; stroke-width: 1.4; }
+  .die { fill: none; stroke: #17212b; stroke-width: 2; }
+  .pend { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .stripe { fill: #0c7a74; }
+  .ln { fill: none; stroke: #17212b; stroke-width: 1.2; }
+  .dl { fill: none; stroke: #17212b; stroke-width: 1.1; stroke-dasharray: 4 4; }
+  .t { fill: #17212b; font-size: 13px; }
+  .tb { fill: #17212b; font-size: 13.5px; font-weight: 600; }
+  .ts { fill: #5a6775; font-size: 11.5px; }
+  .tm { fill: #5a6775; font-size: 11.5px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .tc { fill: #0c7a74; font-size: 12px; font-weight: 600; }
+  .ah { fill: #17212b; }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="980" height="540"/>
+<rect class="bx" x="20" y="30" width="90" height="370" rx="4"/>
+<text class="tb" x="65" y="212" text-anchor="middle">Host</text>
+<text class="ts" x="65" y="232" text-anchor="middle">UART or SPI</text>
+<text class="ts" x="155" y="52" text-anchor="middle">layer table</text>
+<path class="ln" d="M110 60 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="172" text-anchor="middle">weights</text>
+<path class="ln" d="M110 180 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="257" text-anchor="middle">parameters</text>
+<path class="ln" d="M110 265 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="347" text-anchor="middle">input</text>
+<path class="ln" d="M110 355 H198" marker-end="url(#a)"/>
+
+<rect class="mem" x="200" y="30" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="56" text-anchor="middle">Layer table</text>
+<text class="tm" x="285" y="76" text-anchor="middle">64 × 320 bit</text>
+
+<rect class="mem" x="200" y="150" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="176" text-anchor="middle">Weights</text>
+<text class="tm" x="285" y="196" text-anchor="middle">16,384 × 64 bit</text>
+
+<rect class="mem" x="200" y="235" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="261" text-anchor="middle">Params (bias, M, S)</text>
+<text class="tm" x="285" y="281" text-anchor="middle">4,096 × 54 bit</text>
+
+<rect class="mem" x="200" y="320" width="170" height="80" rx="4"/>
+<text class="tb" x="285" y="352" text-anchor="middle">Activation buffers</text>
+<text class="tm" x="285" y="374" text-anchor="middle">A–D: 4 × 2,048 × 64 bit</text>
+
+<rect class="bx" x="200" y="440" width="170" height="70" rx="4"/>
+<text class="tb" x="285" y="466" text-anchor="middle">Row unit</text>
+<text class="ts" x="285" y="484" text-anchor="middle">softmax · LayerNorm</text>
+<text class="ts" x="285" y="500" text-anchor="middle">RMSNorm</text>
+<path class="ln" d="M285 402 V438" marker-start="url(#a)" marker-end="url(#a)"/>
+<text class="ts" x="295" y="424">reads a row, writes it back</text>
+
+<rect class="bx" x="450" y="30" width="300" height="60" rx="4"/>
+<text class="tb" x="600" y="56" text-anchor="middle">Front-end FSM</text>
+<text class="ts" x="600" y="76" text-anchor="middle">window address counters, one descriptor per layer</text>
+<path class="ln" d="M370 60 H448" marker-end="url(#a)"/>
+<text class="ts" x="409" y="52" text-anchor="middle">descriptor</text>
+<path class="dl" d="M460 90 V120 H285 V148" marker-end="url(#a)"/>
+<text class="ts" x="372" y="113" text-anchor="middle">read addresses</text>
+<path class="dl" d="M505 90 V148" marker-end="url(#a)"/>
+<text class="ts" x="513" y="124">control; zeroes words outside the image</text>
+
+<rect class="cr" x="450" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="505" y="176" text-anchor="middle">Operand</text>
+<text class="t" x="505" y="194" text-anchor="middle">registers</text>
+<rect class="cr" x="580" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="635" y="176" text-anchor="middle">8 int8</text>
+<text class="t" x="635" y="194" text-anchor="middle">multipliers</text>
+<rect class="cr" x="710" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="765" y="176" text-anchor="middle">Balanced</text>
+<text class="t" x="765" y="194" text-anchor="middle">adder tree</text>
+<rect class="cr" x="840" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="895" y="176" text-anchor="middle">32-bit</text>
+<text class="t" x="895" y="194" text-anchor="middle">accumulator</text>
+<path class="ln" d="M560 180 H578" marker-end="url(#a)"/>
+<path class="ln" d="M690 180 H708" marker-end="url(#a)"/>
+<path class="ln" d="M820 180 H838" marker-end="url(#a)"/>
+<text class="tc" x="635" y="230" text-anchor="middle">MAC pipeline: 8 pairs of inputs per cycle</text>
+
+<path class="ln" d="M370 168 H448" marker-end="url(#a)"/>
+<text class="ts" x="409" y="161" text-anchor="middle">8 weights</text>
+<path class="ln" d="M370 335 H410 V196 H448" marker-end="url(#a)"/>
+<text class="ts" x="418" y="318">8 activations</text>
+
+<path class="ln" d="M370 265 H875"/>
+<path class="ln" d="M875 265 V212" marker-end="url(#a)"/>
+<path class="ln" d="M875 265 V338" marker-end="url(#a)"/>
+<text class="ts" x="867" y="252" text-anchor="end">bias as initial value</text>
+<text class="ts" x="867" y="300" text-anchor="end">M and S per channel</text>
+
+<rect class="cr" x="840" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="895" y="366" text-anchor="middle">× M</text>
+<text class="ts" x="895" y="385" text-anchor="middle">four 9×17</text>
+<rect class="cr" x="710" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="765" y="366" text-anchor="middle">Recombine</text>
+<text class="ts" x="765" y="385" text-anchor="middle">two stages</text>
+<rect class="cr" x="580" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="635" y="366" text-anchor="middle">Round,</text>
+<text class="t" x="635" y="384" text-anchor="middle">shift by S</text>
+<rect class="cr" x="450" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="505" y="366" text-anchor="middle">Clamp to int8</text>
+<text class="ts" x="505" y="385" text-anchor="middle">0..127 with ReLU</text>
+<path class="ln" d="M925 210 V338" marker-end="url(#a)"/>
+<text class="ts" x="932" y="284">hidden</text>
+<text class="ts" x="932" y="299">layer</text>
+<path class="ln" d="M840 370 H822" marker-end="url(#a)"/>
+<path class="ln" d="M710 370 H692" marker-end="url(#a)"/>
+<path class="ln" d="M580 370 H562" marker-end="url(#a)"/>
+<path class="ln" d="M450 375 H372" marker-end="url(#a)"/>
+<text class="ts" x="411" y="392" text-anchor="middle">int8 outputs</text>
+<text class="tc" x="700" y="420" text-anchor="middle">Post pipeline: once per output</text>
+
+<rect class="mem" x="450" y="440" width="170" height="70" rx="4"/>
+<text class="tb" x="535" y="466" text-anchor="middle">Activation tables</text>
+<text class="ts" x="535" y="484" text-anchor="middle">SiLU, GELU, sigmoid, tanh</text>
+<text class="tm" x="535" y="500" text-anchor="middle">8 × 256 × 8 bit</text>
+<path class="ln" d="M480 440 V402" marker-end="url(#a)"/>
+<text class="ts" x="488" y="426">table lookup</text>
+
+<rect class="bx" x="840" y="30" width="110" height="60" rx="4"/>
+<text class="tb" x="895" y="56" text-anchor="middle">Logits, argmax</text>
+<text class="ts" x="895" y="76" text-anchor="middle">to the host</text>
+<path class="ln" d="M895 150 V92" marker-end="url(#a)"/>
+<text class="ts" x="887" y="126" text-anchor="end">last layer</text>
+</svg>

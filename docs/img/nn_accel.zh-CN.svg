@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="nn_accel 内部：主机写入层配置表、权重、参数和输入；前端状态机把每条层描述符变成地址；权重和激活值每周期各 8 个进入四级乘加流水线；累加和经后处理流水线（乘 M、舍入、移位、钳位）写回激活缓冲区；最后一层的累加和作为 logit 输出。">
+<style>
+  svg { color: #17212b; font-family: -apple-system, "Segoe UI", Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  .bg { fill: #ffffff; }
+  .bx { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; }
+  .mem { fill: #eceff8; stroke: #17212b; stroke-width: 1.2; }
+  .cr { fill: #dff1ef; stroke: #0c7a74; stroke-width: 1.4; }
+  .die { fill: none; stroke: #17212b; stroke-width: 2; }
+  .pend { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .stripe { fill: #0c7a74; }
+  .ln { fill: none; stroke: #17212b; stroke-width: 1.2; }
+  .dl { fill: none; stroke: #17212b; stroke-width: 1.1; stroke-dasharray: 4 4; }
+  .t { fill: #17212b; font-size: 13px; }
+  .tb { fill: #17212b; font-size: 13.5px; font-weight: 600; }
+  .ts { fill: #5a6775; font-size: 11.5px; }
+  .tm { fill: #5a6775; font-size: 11.5px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .tc { fill: #0c7a74; font-size: 12px; font-weight: 600; }
+  .ah { fill: #17212b; }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="980" height="540"/>
+<rect class="bx" x="20" y="30" width="90" height="370" rx="4"/>
+<text class="tb" x="65" y="212" text-anchor="middle">主机</text>
+<text class="ts" x="65" y="232" text-anchor="middle">UART 或 SPI</text>
+<text class="ts" x="155" y="52" text-anchor="middle">层配置表</text>
+<path class="ln" d="M110 60 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="172" text-anchor="middle">权重</text>
+<path class="ln" d="M110 180 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="257" text-anchor="middle">参数</text>
+<path class="ln" d="M110 265 H198" marker-end="url(#a)"/>
+<text class="ts" x="155" y="347" text-anchor="middle">输入</text>
+<path class="ln" d="M110 355 H198" marker-end="url(#a)"/>
+
+<rect class="mem" x="200" y="30" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="56" text-anchor="middle">层配置表</text>
+<text class="tm" x="285" y="76" text-anchor="middle">64 × 320 bit</text>
+
+<rect class="mem" x="200" y="150" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="176" text-anchor="middle">权重</text>
+<text class="tm" x="285" y="196" text-anchor="middle">16,384 × 64 bit</text>
+
+<rect class="mem" x="200" y="235" width="170" height="60" rx="4"/>
+<text class="tb" x="285" y="261" text-anchor="middle">参数（偏置、M、S）</text>
+<text class="tm" x="285" y="281" text-anchor="middle">4,096 × 54 bit</text>
+
+<rect class="mem" x="200" y="320" width="170" height="80" rx="4"/>
+<text class="tb" x="285" y="352" text-anchor="middle">激活缓冲区 A B C D</text>
+<text class="tm" x="285" y="374" text-anchor="middle">4 × 2,048 × 64 bit</text>
+
+<rect class="bx" x="200" y="440" width="170" height="70" rx="4"/>
+<text class="tb" x="285" y="466" text-anchor="middle">按行单元</text>
+<text class="ts" x="285" y="484" text-anchor="middle">softmax · LayerNorm</text>
+<text class="ts" x="285" y="500" text-anchor="middle">RMSNorm</text>
+<path class="ln" d="M285 402 V438" marker-start="url(#a)" marker-end="url(#a)"/>
+<text class="ts" x="295" y="424">读一行，写回</text>
+
+<rect class="bx" x="450" y="30" width="300" height="60" rx="4"/>
+<text class="tb" x="600" y="56" text-anchor="middle">前端状态机</text>
+<text class="ts" x="600" y="76" text-anchor="middle">窗口地址计数器，每层读一条描述符</text>
+<path class="ln" d="M370 60 H448" marker-end="url(#a)"/>
+<text class="ts" x="409" y="52" text-anchor="middle">描述符</text>
+<path class="dl" d="M460 90 V120 H285 V148" marker-end="url(#a)"/>
+<text class="ts" x="372" y="113" text-anchor="middle">读地址</text>
+<path class="dl" d="M505 90 V148" marker-end="url(#a)"/>
+<text class="ts" x="513" y="124">控制；图像外的字置零</text>
+
+<rect class="cr" x="450" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="505" y="176" text-anchor="middle">操作数</text>
+<text class="t" x="505" y="194" text-anchor="middle">寄存器</text>
+<rect class="cr" x="580" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="635" y="176" text-anchor="middle">8 个 int8</text>
+<text class="t" x="635" y="194" text-anchor="middle">乘法器</text>
+<rect class="cr" x="710" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="765" y="176" text-anchor="middle">平衡</text>
+<text class="t" x="765" y="194" text-anchor="middle">加法树</text>
+<rect class="cr" x="840" y="150" width="110" height="60" rx="4"/>
+<text class="t" x="895" y="176" text-anchor="middle">32 位</text>
+<text class="t" x="895" y="194" text-anchor="middle">累加器</text>
+<path class="ln" d="M560 180 H578" marker-end="url(#a)"/>
+<path class="ln" d="M690 180 H708" marker-end="url(#a)"/>
+<path class="ln" d="M820 180 H838" marker-end="url(#a)"/>
+<text class="tc" x="635" y="230" text-anchor="middle">乘加流水线：每周期 8 对输入</text>
+
+<path class="ln" d="M370 168 H448" marker-end="url(#a)"/>
+<text class="ts" x="409" y="161" text-anchor="middle">8 个权重</text>
+<path class="ln" d="M370 335 H410 V196 H448" marker-end="url(#a)"/>
+<text class="ts" x="418" y="318">8 个激活值</text>
+
+<path class="ln" d="M370 265 H875"/>
+<path class="ln" d="M875 265 V212" marker-end="url(#a)"/>
+<path class="ln" d="M875 265 V338" marker-end="url(#a)"/>
+<text class="ts" x="867" y="252" text-anchor="end">偏置作初值</text>
+<text class="ts" x="867" y="300" text-anchor="end">每通道的 M、S</text>
+
+<rect class="cr" x="840" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="895" y="366" text-anchor="middle">× M</text>
+<text class="ts" x="895" y="385" text-anchor="middle">四个 9×17 乘法</text>
+<rect class="cr" x="710" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="765" y="366" text-anchor="middle">重组</text>
+<text class="ts" x="765" y="385" text-anchor="middle">两级</text>
+<rect class="cr" x="580" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="635" y="366" text-anchor="middle">舍入</text>
+<text class="t" x="635" y="384" text-anchor="middle">右移 S 位</text>
+<rect class="cr" x="450" y="340" width="110" height="60" rx="4"/>
+<text class="t" x="505" y="366" text-anchor="middle">钳位到 int8</text>
+<text class="ts" x="505" y="385" text-anchor="middle">ReLU 时 0..127</text>
+<path class="ln" d="M925 210 V338" marker-end="url(#a)"/>
+<text class="ts" x="932" y="284">隐藏层</text>
+<text class="ts" x="932" y="299"></text>
+<path class="ln" d="M840 370 H822" marker-end="url(#a)"/>
+<path class="ln" d="M710 370 H692" marker-end="url(#a)"/>
+<path class="ln" d="M580 370 H562" marker-end="url(#a)"/>
+<path class="ln" d="M450 375 H372" marker-end="url(#a)"/>
+<text class="ts" x="411" y="392" text-anchor="middle">int8 写回</text>
+<text class="tc" x="700" y="420" text-anchor="middle">后处理流水线：每个输出一次</text>
+
+<rect class="mem" x="450" y="440" width="170" height="70" rx="4"/>
+<text class="tb" x="535" y="466" text-anchor="middle">激活函数表</text>
+<text class="ts" x="535" y="484" text-anchor="middle">SiLU、GELU、sigmoid、tanh</text>
+<text class="tm" x="535" y="500" text-anchor="middle">8 × 256 × 8 bit</text>
+<path class="ln" d="M480 440 V402" marker-end="url(#a)"/>
+<text class="ts" x="488" y="426">查表替换</text>
+
+<rect class="bx" x="840" y="30" width="110" height="60" rx="4"/>
+<text class="tb" x="895" y="56" text-anchor="middle">logit、argmax</text>
+<text class="ts" x="895" y="76" text-anchor="middle">回主机</text>
+<path class="ln" d="M895 150 V92" marker-end="url(#a)"/>
+<text class="ts" x="887" y="126" text-anchor="end">最后一层</text>
+</svg>
