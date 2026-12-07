@@ -22,6 +22,9 @@
 //             bytes each. Only while idle: a run writes the same memory.
 // miso is 0 where a command has no answer. busy is also a pin.
 //
+// rst_n may fall and rise at any time: it resets at once, and the reset ends
+// two clock edges after it rises, on a clock edge everywhere (rst_s).
+//
 // The logits of the last run are kept in a memory of their own (NET_N_OUT
 // words, flip-flops when that is at most 16).
 module chip_top #(
@@ -43,6 +46,14 @@ module chip_top #(
     localparam logic [7:0] C_WRITE = 8'h01, C_RUN = 8'h02, C_STATUS = 8'h03, C_LOGITS = 8'h04;
 
     // ------------------------------------------------------------ the pins
+    logic [1:0] rst_s;
+    logic       rst_ni;            // the reset everything else uses
+    assign rst_ni = rst_s[1];
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rst_s <= '0;
+        else        rst_s <= {rst_s[0], 1'b1};
+    end
+
     logic [2:0] sclk_s;
     logic [1:0] cs_s, mosi_s;
     logic       rise, fall, sel_n, din;
@@ -76,7 +87,7 @@ module chip_top #(
     assign cfg_addr = addr[LW-1:0];
 
     nn_chip #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS)) u_chip (
-        .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data(sh),
+        .clk, .rst_n(rst_ni), .cfg_we, .cfg_addr, .cfg_data(sh),
         .in_we(1'b0), .in_addr({A_AW{1'b0}}), .in_data({P*8{1'b0}}),
         .wl_wait(), .wl_layer(), .wl_base(), .wl_ready(1'b0), .wl_off({W_AW{1'b0}}),
         .wl_have({20{1'b1}}), .wl_free(),
@@ -113,8 +124,8 @@ module chip_top #(
         endcase
     end
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk or negedge rst_ni) begin
+        if (!rst_ni) begin
             sclk_s     <= '0;
             cs_s       <= '1;
             mosi_s     <= '0;

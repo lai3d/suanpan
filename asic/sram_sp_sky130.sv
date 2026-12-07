@@ -23,6 +23,12 @@
 // Only port 0 (read and write) of the macros is used; port 1 is switched off.
 // The row is selected by chip select, so one row of macros is active a cycle.
 //
+// In synthesis each macro has a clock buffer of its own (u_ck, a cell of the
+// standard-cell library): the layout tool's clock tree otherwise ends in two
+// buffers for all the macros of a chip, each with millimetres of wire, and
+// the clock reaches the macros with an edge of 1.5 ns (2.2 ns at the slow
+// corner; the limit is 0.75). A simulation of this file has no such cell.
+//
 // Simulation only: `mem` is the image a testbench or FILE preloads (weights,
 // parameters, activation tables, constant tensors), copied into the macros'
 // models at 1 time unit. A chip has no such thing: what is not written
@@ -90,6 +96,13 @@ module sram_sp #(
             assign csb = !(row == RW'(r));
             for (genvar c = 0; c < COLS; c++) begin : g_c
                 logic [NM-1:0] wmask;
+`ifdef SYNTHESIS
+                logic mclk;
+                sky130_fd_sc_hd__clkbuf_16 u_ck (.A(clk), .X(mclk));
+`define SRAM_SP_CK mclk
+`else
+`define SRAM_SP_CK clk
+`endif
                 for (genvar j = 0; j < NM; j++) begin : g_m
                     // bits past DW (the last column of a memory whose width
                     // is not a multiple of the macro's) are never written
@@ -104,7 +117,7 @@ module sram_sp #(
 `ifndef SYNTHESIS
                         #(.VERBOSE(0))
 `endif
-                    u (.clk0(clk), .csb0(csb), .web0(!we), .wmask0(wmask),
+                    u (.clk0(`SRAM_SP_CK), .csb0(csb), .web0(!we), .wmask0(wmask),
                        .addr0(maddr), .din0(din[c*MW +: MW]), .dout0(dout[r][c*MW +: MW]),
                        .clk1(1'b0), .csb1(1'b1), .addr1('0), .dout1());
                 end else if (KIND == 1) begin : g_k
@@ -112,7 +125,7 @@ module sram_sp #(
 `ifndef SYNTHESIS
                         #(.VERBOSE(0))
 `endif
-                    u (.clk0(clk), .csb0(csb), .web0(!we), .wmask0(wmask),
+                    u (.clk0(`SRAM_SP_CK), .csb0(csb), .web0(!we), .wmask0(wmask),
                        .addr0(maddr), .din0(din[c*MW +: MW]), .dout0(dout[r][c*MW +: MW]),
                        .clk1(1'b0), .csb1(1'b1), .addr1('0), .dout1());
                 end else begin : g_k
@@ -120,7 +133,7 @@ module sram_sp #(
 `ifndef SYNTHESIS
                         #(.VERBOSE(0))
 `endif
-                    u (.clk0(clk), .csb0(csb), .web0(!we), .wmask0(wmask),
+                    u (.clk0(`SRAM_SP_CK), .csb0(csb), .web0(!we), .wmask0(wmask),
                        .addr0(maddr), .din0(din[c*MW +: MW]), .dout0(dout[r][c*MW +: MW]),
                        .clk1(1'b0), .csb1(1'b1), .addr1('0), .dout1());
                 end

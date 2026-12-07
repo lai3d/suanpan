@@ -1126,17 +1126,18 @@ python asic/sram_plan.py --net build/charlm --ring   # weights outside
 `asic/nn_chip.sv` is `nn_accel` with its memories sized to one compiled
 network and written through ports, `asic/chip_top.sv` puts an SPI slave
 around it, and `make chip` takes that through LibreLane with the macros
-placed by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 10 ns clock:
+placed by hand (`asic/chip_cnn.yaml`). For the MNIST CNN, at a 12.5 ns clock
+(80 MHz), which it meets at every corner:
 
 | | |
 |---|---|
 | Die | 2,290 × 1,980 µm = 4.534 mm² |
 | Signal pins | 7: clock, reset, SPI (clock, select, data in, data out), busy |
 | SRAM macros | 10 (weights 4, parameters 2, two buffers 2 each), 2.28 mm², half the die |
-| Cells | 75,198 without well taps and fill, 0.570 mm²: 5,686 flip-flops, 9,518 timing-repair buffers, 1,014 clock buffers, 6,105 antenna diodes |
-| Wire | 3.41 m |
-| Clock period, typical corner | 7.18 ns (139 MHz), set by a path between flip-flops; the paths out of the memories allow 4.27 ns |
-| Slow / fast corner | 13.67 ns / 4.76 ns |
+| Cells | 73,772 without well taps and fill, 0.566 mm²: 5,688 flip-flops, 9,729 timing-repair buffers, 852 clock buffers, 4,532 antenna diodes |
+| Wire | 3.02 m |
+| Clock | 12.5 ns (80 MHz), met at all nine corners: the worst setup slack is 0.65 ns (slow corner), the worst hold slack 0.17 ns (fast corner) |
+| Longest path, typical / slow / fast corner | 6.25 ns (160 MHz) / 11.07 ns (90 MHz) / 4.23 ns, each between flip-flops; the paths out of the memories would allow 3.91 / 6.16 / 3.21 ns |
 | Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR of the two stream-outs 0, antenna 0 |
 
 The layer table (three entries), the two unused buffers and the ten logits
@@ -1159,7 +1160,7 @@ What it shows:
   buffers, the layer table; the input is a buffer like any other), RUN
   (`tok_pos`, the number of layers), STATUS (busy, finished, the class, the
   cycles the run took) and LOGITS (from an address on, four bytes each,
-  out of a memory that keeps the last run's). It costs 784 flip-flops,
+  out of a memory that keeps the last run's). It costs 786 flip-flops,
   320 of them the register a word is received in and 320 the ten logits.
   `make chip-top-sim CHIP_NET=build/<network>` runs any compiled network
   through it in RTL (in CI for six of the regression networks, one of them
@@ -1195,30 +1196,56 @@ What it shows:
   same and an image takes 8,659 cycles instead of 8,651
   (`make sim MREG=1` runs any network that way; in CI for the regression
   networks, at 8 and 32 lanes). The paths out of the memories now allow
-  4.27 ns, and the clock is 7.18 ns, set by a path between flip-flops. The
-  logic alone reached 6.2 to 6.4 ns; here the die is five times the size,
-  and the flow stops repairing once its 10 ns target is met.
-- **The period is not "10 ns minus the worst slack"** when the worst path
-  has half a period: a slack s there allows 10 - 2 s. `asic/period.sh`
+  3.91 ns at the typical corner, and the longest path there, 6.25 ns, is
+  between flip-flops, as it was for the logic alone (6.2 to 6.4 ns).
+- **The longest path is not "the period minus the worst slack"** when the
+  worst path has half a period: a slack s there allows 12.5 - 2 s.
+  `asic/period.sh`
   sorts the paths by where they start and gives the figures above. An
   earlier version of this table had 9.14 ns for the layout without the
   register, from its worst slack of 0.86 ns; counted properly that was
   8.28 ns.
+- **Timing is met at every corner, at 12.5 ns, not at 10.** The layout
+  before this one was built for 10 ns and reached 13.67 ns at the slow
+  corner: the flow repairs timing from wires estimated out of the
+  placement, and there its estimate said 10 ns was met. Repairing once
+  more after global routing, with that routing's wires, brought a 10 ns
+  layout to 12.5 ns, and still the routed layout's slow corner was
+  2.6 to 2.9 ns slower than the repair believed. So the repair is asked
+  for that much slack and more (3.7 ns, `asic/chip_cnn.yaml`). It cannot
+  do that for a 10 ns clock: by its own estimate it reaches about 8.3 ns,
+  and asked for 7 it ran for an hour without ending. At 12 ns one run
+  passed and the next missed by 0.15 ns on one path; 12.5 ns leaves 0.65.
 - **The slow corner is only half slow.** The PDK has the macros' timing at
   the typical corner alone, so at the slow corner slow cells meet typical
-  memories. It misses 10 ns anyway (between flip-flops; the paths out of
-  the memories would allow 6.57 ns), and there are 15,522 slew and 232
-  capacitance violations there.
-- **Hold time into the macros is not under control.** One path from a
-  flip-flop into a weight macro misses its hold time by 6 ps at the fast
-  corner (fast cells, a typical memory again). Four runs of the flow that
-  differed only in repair settings ended between -0.21 and +0.03 ns on
-  those paths, the worst of them with the largest hold margin (0.3 ns), so
-  what the flow repairs is not what the final analysis sees there. Between
-  flip-flops there is no hold violation at any corner. The ones the flow
-  still lists, nearly all at the slow corner, are on the input pins, whose
-  outside delay is made up; the 53 the earlier layout had from its data pins
-  straight into the macros are gone with those pins.
+  memories, and at the fast corner fast cells do. There are 11,722 slew
+  and 206 capacitance violations at the slow corner (the flow's limit for
+  an edge is 0.75 ns), which the flow reports and does not count as errors.
+- **Each macro has a clock buffer of its own.** The clock tree the flow
+  builds ends, for the ten macros, in two buffers with millimetres of wire
+  each, and the edge that reached a macro took 1.5 ns (2.2 ns at the slow
+  corner). Neither of its options for macros (cluster size, a buffer every
+  500 µm) changed that tree. `asic/sram_sp_sky130.sv` now puts a
+  `clkbuf_16` in front of each macro when synthesized, the tree ends at
+  those, and the edge at a macro is 0.07 ns (0.11). The long wires are
+  still there, in front of the buffers: 0.96 ns there (1.55).
+- **Hold time into the macros is met.** The layout before had one path
+  from a flip-flop into a weight macro 6 ps short at the fast corner, and
+  four runs that differed only in repair settings had ended between -0.21
+  and +0.03 ns there. With the macros' clock buffers and the repair after
+  global routing (asked for 0.2 ns), there is no hold violation at any
+  corner; the worst slack is 0.17 ns.
+- **The inputs are not timed against the clock,** because they have no
+  relation to it (`asic/chip_top.sdc`). The three SPI inputs each go
+  through two flip-flops. The reset did not: it now resets at once,
+  without a clock, and ends on a clock edge, two edges after the pin
+  rises, for every flip-flop together. The testbench gives a reset of
+  8 ns between two rising edges in the middle of a run and checks that
+  busy falls before the next edge, that the status is then empty, and that
+  the same image, sent and run again, gives its class; four faults put
+  into the reset on purpose all fail it. The hold violations the flow used
+  to list on input pins, from an outside delay that was made up, are gone
+  with the made-up delay.
 - **The checks pass with the macros as given.** Layout versus netlist takes
   each macro as a box with pins, so it checks the wiring to the macros, not
   what is inside them. Magic does not know some layers of the SRAM cells
@@ -1227,25 +1254,28 @@ What it shows:
 - **Mapping left 365 cells that nothing reads,** buffers whose input had no
   driver, where the macros' unused port and unconnected data bits were; a
   cleaning pass in `asic/chip_prep.sh` removes them.
-- **Antenna repair needed more than the defaults, twice.** With three
+- **Antenna repair needed more than the defaults, three times.** With three
   iterations and a 10% margin two nets were left over the limit after
   detailed routing (one at 3.3 times it); ten and 20% were enough for the
   block with 649 pins. With the SPI top level one net stayed at 1.88 times
   the limit through all ten iterations, each of which gave it one more
   diode. A diode at every input of the nets longer than 400 µm, placed
-  before routing, leaves none over the limit, for 6,105 diodes instead of
-  about 1,100 (`asic/chip_cnn.yaml`).
+  before routing, left none over the limit, for 6,105 diodes instead of
+  about 1,100. And the timing repair after global routing comes after the
+  antenna repair there and adds buffers: one of its nets was over the
+  limit (1.37 times) until the flow got a second antenna repair behind it
+  (`asic/chip_cnn.yaml`).
 
-What it is not: a chip. It has no pads; timing is not met at the slow
-corner and one hold path fails at the fast one; the SPI protocol has a
-testbench but no host program and no board; and the flow's power figure
-(78 mW; 134 mW for the block with 649 pins) comes from an assumed activity.
+What it is not: a chip. It has no pads; the macros' timing is known at the
+typical corner only; the SPI protocol has a testbench but no host program
+and no board; and the flow's power figure (59 mW at 12.5 ns; 134 mW at
+10 ns for the block with 649 pins) comes from an assumed activity.
 
 ```bash
 make chip-sim N=20       # nn_chip in RTL, through its ports, on the macros' models
 make chip-top-sim N=10   # chip_top in RTL, everything through SPI (CHIP_MACROS=1: on the macros' models)
 make chip-prep           # -> build/chip/chip_top_syn.v, cells and macro instances
-make chip                # place, route, check: about 45 minutes, 6 GB
+make chip                # place, route, check: about an hour, 6 GB
 asic/report.py build/chip/runs/run
 asic/period.sh build/chip/runs/run   # the period, by kind of path
 make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
