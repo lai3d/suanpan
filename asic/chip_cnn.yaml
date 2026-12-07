@@ -3,10 +3,23 @@
 # file next to the prepared netlist and runs the flow there. The macro
 # instances are the ones asic/chip_prep.sh lists in macros.txt; another
 # network has other macros and needs a floorplan of its own.
+# The flow is LibreLane's Classic with one more antenna repair, after the
+# timing repair that follows global routing: that repair adds buffers and
+# wires, and one of them was left over the limit (1.37 times) by the antenna
+# repair that comes before it.
+meta:
+  version: 2
+  flow: Classic
+  substituting_steps:
+    "+OpenROAD.ResizerTimingPostGRT": OpenROAD.RepairAntennas
+
 DESIGN_NAME: chip_top
 VERILOG_FILES: dir::chip_top_syn.v
 SYNTH_ELABORATE_ONLY: true
 CLOCK_PORT: clk
+# the inputs are not timed against clk (see the file)
+PNR_SDC_FILE: dir::chip_top.sdc
+SIGNOFF_SDC_FILE: dir::chip_top.sdc
 RUN_LINTER: false
 # The layout KLayout writes is the one checked. Magic's, read back from the
 # macros' GDS, has several top cells (it does not know some of the SRAM
@@ -67,12 +80,26 @@ DRT_ANTENNA_REPAIR_MARGIN: 20
 RUN_HEURISTIC_DIODE_INSERTION: true
 HEURISTIC_ANTENNA_THRESHOLD: 400
 
-# Hold repair's margins, a little over the defaults (0.1 and 0.05 ns). They
-# do not decide the paths from a flip-flop into a weight macro: over four
-# runs those ended between -0.21 and +0.03 ns at the fast corner, the worst
-# with both margins at 0.3.
+# Hold repair's margins, over the defaults (0.1 and 0.05 ns): with 0.1 after
+# global routing the routed layout's worst hold slack was 6 ps (a flip-flop
+# into a macro of buffer A, fast corner), a tenth of a nanosecond less than
+# the repair saw. With 0.2 it is 0.17 ns.
 PL_RESIZER_HOLD_SLACK_MARGIN: 0.15
-GRT_RESIZER_HOLD_SLACK_MARGIN: 0.1
+GRT_RESIZER_HOLD_SLACK_MARGIN: 0.2
+
+# Timing and slew are repaired once more after global routing, with its
+# wires: before it they are estimated from the placement, and at the slow
+# corner the routed layout was 3.7 ns slower than that estimate said.
+RUN_POST_GRT_DESIGN_REPAIR: true
+RUN_POST_GRT_RESIZER_TIMING: true
+# Even then the routed layout's slow corner is 2.6 to 2.9 ns slower than
+# the repair's own estimate, so the repair is asked for that much slack and
+# more. It can reach about 8.3 ns by its estimate (asked for 7, at a 10 ns
+# clock, it ran for an hour without ending), which is why the clock is
+# 12.5 ns (asic/chip.sh): at 12 ns with 3.2 here, one run met timing by
+# 0.22 ns and the next missed by 0.15 ns on one path.
+PL_RESIZER_SETUP_SLACK_MARGIN: 3.7
+GRT_RESIZER_SETUP_SLACK_MARGIN: 3.7
 
 # One corner at a time in the timing analyses: nine at once were killed for
 # memory in an 8 GB Docker VM, with nothing else running in it.

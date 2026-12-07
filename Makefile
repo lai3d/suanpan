@@ -144,6 +144,8 @@ CHIP_NET ?= build/cnn
 CHIP_OUT := build/chip
 CHIP_NL  ?= $(CHIP_OUT)/chip_top_syn.v
 CHIP_N   ?= 1
+# the clock the layout is built and checked for, in ps: met at every corner
+CHIP_PERIOD ?= 12500
 SPI_HALF ?= 4
 TB_TOP   := tb/tb_chip_top.sv
 chip-sim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
@@ -161,10 +163,10 @@ chip-top-sim: $(CHIP_NET)/weights.hex $(if $(CHIP_MACROS),$(SRAM_MODELS))
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/top_sim.log
 
 chip-prep:
-	NET=$(CHIP_NET) PY=$(PY) asic/chip_prep.sh $(PERIOD)
+	NET=$(CHIP_NET) PY=$(PY) asic/chip_prep.sh $(CHIP_PERIOD)
 
 chip:
-	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(PERIOD) asic/chip.sh
+	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) asic/chip.sh
 
 chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)

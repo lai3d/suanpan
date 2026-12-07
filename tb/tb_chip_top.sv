@@ -43,7 +43,7 @@ module tb_chip_top;
 
     string  mem;
     int     n, half, in_words, n_layers, n_out, errors, logits_seen, words_sent;
-    longint busy_cycles, bytes_sent, status_cycles;
+    longint busy_cycles, bytes_sent, status_cycles, run_cycles;
     time    hp;
 
     always @(posedge clk) if (busy) busy_cycles <= busy_cycles + 1;
@@ -301,12 +301,88 @@ module tb_chip_top;
                      status_cycles, busy_cycles);
         end
 
+        run_cycles = busy_cycles;
+
+        // a reset shorter than a clock period, between two rising edges (8
+        // of the 10 ns: in a netlist it goes through a tree of buffers), in
+        // the middle of a run: busy falls without a clock, the status then
+        // shows no run in progress and none finished, and the last input,
+        // sent and run again, gives its class (the memories keep their
+        // contents through a reset)
+        open_write(4, 0);
+        for (int i = 0; i < in_words; i++) send_word(320'(images[(n - 1)*in_words + i]), P);
+        close_cmd();
+        open_cmd(8'h02);
+        send(tokpos[n - 1][7:0]);
+        send({4'd0, tokpos[n - 1][11:8]});
+        send(8'(n_layers));
+        #hp cs_n = 1;
+        if (busy === 1'b1) begin
+            @(posedge clk);
+            #1 rst_n = 0;
+            #7.5;
+            if (busy !== 1'b0) begin
+                errors++;
+                $display("MISMATCH busy is %b 7.5 ns into a reset", busy);
+            end
+            #0.5 rst_n = 1;
+        end else begin
+            wait (busy === 1'b1);
+            wait (busy === 1'b0);
+            rst_n = 0;
+            repeat (2) @(posedge clk);
+            #3 rst_n = 1;
+        end
+        repeat (8) @(posedge clk);
+        #3;
+        open_cmd(8'h03);
+        spi_byte(8'h00, st);
+        close_cmd();
+        if (st !== 8'h00 || busy !== 1'b0) begin
+            errors++;
+            $display("MISMATCH status %h, busy %b after a reset", st, busy);
+        end
+        open_write(4, 0);
+        for (int i = 0; i < in_words; i++) send_word(320'(images[(n - 1)*in_words + i]), P);
+        close_cmd();
+        open_cmd(8'h02);
+        send(tokpos[n - 1][7:0]);
+        send({4'd0, tokpos[n - 1][11:8]});
+        send(8'(n_layers));
+        close_cmd();
+        wait (busy === 1'b0);
+        repeat (4) @(posedge clk);
+        #3;
+        open_cmd(8'h03);
+        spi_byte(8'h00, st);
+        spi_byte(8'h00, b0);
+        spi_byte(8'h00, b1);
+        close_cmd();
+        if (st !== 8'h02 || {b1[3:0], b0} !== g_class[n - 1]) begin
+            errors++;
+            $display("MISMATCH after a reset: status %h class %0d, expected 02 and %0d",
+                     st, {b1[3:0], b0}, g_class[n - 1]);
+        end
+        // and a reset forgets that a run has finished
+        @(posedge clk);
+        #1 rst_n = 0;
+        #8 rst_n = 1;
+        repeat (8) @(posedge clk);
+        #3;
+        open_cmd(8'h03);
+        spi_byte(8'h00, st);
+        close_cmd();
+        if (st !== 8'h00) begin
+            errors++;
+            $display("MISMATCH status %h after a reset, expected 00", st);
+        end
+
         $display("--------------------------------------------------");
         $display("network           : %0s (%0d layers)", mem, n_layers);
         $display("images run        : %0d", n);
         $display("logits checked    : %0d (expected %0d)", logits_seen, n * n_out);
         $display("mismatches        : %0d", errors);
-        $display("cycles / inference: %0d (compute only)", busy_cycles / longint'(n));
+        $display("cycles / inference: %0d (compute only)", run_cycles / longint'(n));
         $display("sent over SPI     : %0d words, %0d bytes, SPI clock = clk / %0d",
                  words_sent, bytes_sent, 2 * half);
         if (errors == 0 && logits_seen == n * n_out) $display("RESULT: PASS");
