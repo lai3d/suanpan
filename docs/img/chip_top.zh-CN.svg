@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 330" width="980" height="330" role="img" aria-label="芯片有七个信号引脚：clk、rst_n、sclk、cs_n、mosi、miso、busy。内部是一个有四条命令的 SPI 从机，它驱动 nn_accel 的逻辑，存储器是十个 SRAM 宏；上一次运行的 logit 存在触发器里，供主机读出。">
+<style>
+  svg { color: #17212b; font-family: -apple-system, "Segoe UI", Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  .bg { fill: #ffffff; }
+  .bx { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; }
+  .mem { fill: #eceff8; stroke: #17212b; stroke-width: 1.2; }
+  .cr { fill: #dff1ef; stroke: #0c7a74; stroke-width: 1.4; }
+  .die { fill: none; stroke: #17212b; stroke-width: 2; }
+  .pend { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .stripe { fill: #0c7a74; }
+  .ln { fill: none; stroke: #17212b; stroke-width: 1.2; }
+  .dl { fill: none; stroke: #17212b; stroke-width: 1.1; stroke-dasharray: 4 4; }
+  .t { fill: #17212b; font-size: 13px; }
+  .tb { fill: #17212b; font-size: 13.5px; font-weight: 600; }
+  .ts { fill: #5a6775; font-size: 11.5px; }
+  .tm { fill: #5a6775; font-size: 11.5px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .tc { fill: #0c7a74; font-size: 12px; font-weight: 600; }
+  .ah { fill: #17212b; }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="980" height="330"/>
+<rect class="bx" x="20" y="60" width="100" height="220" rx="4"/>
+<text class="tb" x="70" y="166" text-anchor="middle">主机</text>
+<text class="ts" x="70" y="186" text-anchor="middle">7 根信号线</text>
+
+<path class="ln" d="M120 80 H258" marker-end="url(#a)"/><text class="tm" x="189" y="74" text-anchor="middle">clk</text>
+<path class="ln" d="M120 112 H258" marker-end="url(#a)"/><text class="tm" x="189" y="106" text-anchor="middle">rst_n</text>
+<path class="ln" d="M120 144 H258" marker-end="url(#a)"/><text class="tm" x="189" y="138" text-anchor="middle">sclk</text>
+<path class="ln" d="M120 176 H258" marker-end="url(#a)"/><text class="tm" x="189" y="170" text-anchor="middle">cs_n</text>
+<path class="ln" d="M120 208 H258" marker-end="url(#a)"/><text class="tm" x="189" y="202" text-anchor="middle">mosi</text>
+<path class="ln" d="M260 240 H122" marker-end="url(#a)"/><text class="tm" x="189" y="234" text-anchor="middle">miso</text>
+<path class="ln" d="M260 272 H122" marker-end="url(#a)"/><text class="tm" x="189" y="266" text-anchor="middle">busy</text>
+
+<rect class="die" x="260" y="30" width="700" height="280" rx="6"/>
+<text class="ts" x="948" y="52" text-anchor="end">芯片边界 · SKY130，按 MNIST CNN 定大小</text>
+
+<rect class="bx" x="290" y="70" width="170" height="210" rx="4"/>
+<text class="tb" x="375" y="100" text-anchor="middle">SPI 从机</text>
+<text class="ts" x="375" y="120" text-anchor="middle">模式 0，由 clk 采样</text>
+<text class="tm" x="375" y="158" text-anchor="middle">01 WRITE</text>
+<text class="tm" x="375" y="182" text-anchor="middle">02 RUN</text>
+<text class="tm" x="375" y="206" text-anchor="middle">03 STATUS</text>
+<text class="tm" x="375" y="230" text-anchor="middle">04 LOGITS</text>
+
+<rect class="cr" x="540" y="70" width="170" height="120" rx="4"/>
+<text class="tb" x="625" y="112" text-anchor="middle">nn_accel 逻辑</text>
+<text class="ts" x="625" y="134" text-anchor="middle">整个加速器</text>
+<text class="ts" x="625" y="152" text-anchor="middle">8 条通道</text>
+
+<rect class="mem" x="770" y="70" width="160" height="120" rx="4"/>
+<text class="tb" x="850" y="112" text-anchor="middle">10 个 SRAM 宏</text>
+<text class="ts" x="850" y="134" text-anchor="middle">加速器的存储器</text>
+<text class="ts" x="850" y="152" text-anchor="middle">没有预加载</text>
+
+<rect class="mem" x="540" y="220" width="170" height="60" rx="4"/>
+<text class="tb" x="625" y="246" text-anchor="middle">logit 存储</text>
+<text class="ts" x="625" y="266" text-anchor="middle">上一次运行的结果，触发器</text>
+
+<path class="ln" d="M460 110 H538" marker-end="url(#a)"/>
+<text class="ts" x="499" y="102" text-anchor="middle">写入、启动</text>
+<path class="ln" d="M540 160 H462" marker-end="url(#a)"/>
+<text class="ts" x="499" y="152" text-anchor="middle">状态、类别</text>
+<path class="ln" d="M712 130 H768" marker-start="url(#a)" marker-end="url(#a)"/>
+<path class="ln" d="M625 190 V218" marker-end="url(#a)"/>
+<path class="ln" d="M540 250 H462" marker-end="url(#a)"/>
+<text class="ts" x="499" y="242" text-anchor="middle">读出</text>
+</svg>

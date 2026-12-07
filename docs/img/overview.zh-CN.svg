@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 440" width="980" height="440" role="img" aria-label="训练好的网络经编译器变成层配置表和存储镜像，送到 RTL 仿真、两块 FPGA 板、SKY130 芯片和显卡；前四个使用同一份 nn_accel RTL。">
+<style>
+  svg { color: #17212b; font-family: -apple-system, "Segoe UI", Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  .bg { fill: #ffffff; }
+  .bx { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; }
+  .mem { fill: #eceff8; stroke: #17212b; stroke-width: 1.2; }
+  .cr { fill: #dff1ef; stroke: #0c7a74; stroke-width: 1.4; }
+  .die { fill: none; stroke: #17212b; stroke-width: 2; }
+  .pend { fill: #ffffff; stroke: #17212b; stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .stripe { fill: #0c7a74; }
+  .ln { fill: none; stroke: #17212b; stroke-width: 1.2; }
+  .dl { fill: none; stroke: #17212b; stroke-width: 1.1; stroke-dasharray: 4 4; }
+  .t { fill: #17212b; font-size: 13px; }
+  .tb { fill: #17212b; font-size: 13.5px; font-weight: 600; }
+  .ts { fill: #5a6775; font-size: 11.5px; }
+  .tm { fill: #5a6775; font-size: 11.5px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .tc { fill: #0c7a74; font-size: 12px; font-weight: 600; }
+  .ah { fill: #17212b; }
+</style>
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker>
+</defs>
+<rect class="bg" x="0" y="0" width="980" height="440"/>
+<rect class="bx" x="20" y="170" width="130" height="70" rx="4"/>
+<text class="tb" x="85" y="200" text-anchor="middle">训练好的网络</text>
+<text class="ts" x="85" y="220" text-anchor="middle">PyTorch → ONNX</text>
+
+<rect class="bx" x="190" y="150" width="170" height="110" rx="4"/>
+<text class="tb" x="275" y="182" text-anchor="middle">编译器 nnc</text>
+<text class="ts" x="275" y="204" text-anchor="middle">改写算子</text>
+<text class="ts" x="275" y="222" text-anchor="middle">量化到 INT8 / INT4</text>
+<text class="ts" x="275" y="240" text-anchor="middle">整数黄金模型</text>
+
+<rect class="mem" x="400" y="170" width="180" height="70" rx="4"/>
+<text class="tb" x="490" y="200" text-anchor="middle">层配置表 + 存储镜像</text>
+<text class="ts" x="490" y="220" text-anchor="middle">权重、参数、查找表</text>
+
+<path class="ln" d="M150 205 H188" marker-end="url(#a)"/>
+<path class="ln" d="M360 205 H398" marker-end="url(#a)"/>
+<path class="ln" d="M580 205 H615"/>
+<path class="ln" d="M615 52 V388"/>
+<path class="ln" d="M615 52 H648" marker-end="url(#a)"/>
+<path class="ln" d="M615 136 H648" marker-end="url(#a)"/>
+<path class="ln" d="M615 220 H648" marker-end="url(#a)"/>
+<path class="ln" d="M615 304 H648" marker-end="url(#a)"/>
+<path class="ln" d="M615 388 H648" marker-end="url(#a)"/>
+
+<rect class="bx" x="650" y="20" width="310" height="64" rx="4"/>
+<rect class="stripe" x="650" y="20" width="6" height="64"/>
+<text class="tb" x="672" y="46">RTL 仿真</text>
+<text class="ts" x="672" y="67">回归网络的每个 logit 逐位一致</text>
+
+<rect class="bx" x="650" y="104" width="310" height="64" rx="4"/>
+<rect class="stripe" x="650" y="104" width="6" height="64"/>
+<text class="tb" x="672" y="130">FPGA · Tang Nano 20K</text>
+<text class="ts" x="672" y="151">54 MHz，权重在 SDRAM，已上板</text>
+
+<rect class="pend" x="650" y="188" width="310" height="64" rx="4"/>
+<rect class="stripe" x="650" y="188" width="6" height="64"/>
+<text class="tb" x="672" y="214">FPGA · Tang Mega 138K Pro</text>
+<text class="ts" x="672" y="235">DDR3 取权重、32 条通道：只在仿真里，还没有板子</text>
+
+<rect class="bx" x="650" y="272" width="310" height="64" rx="4"/>
+<rect class="stripe" x="650" y="272" width="6" height="64"/>
+<text class="tb" x="672" y="298">芯片 · SKY130</text>
+<text class="ts" x="672" y="319">SPI 接口加 SRAM 宏，版图完成，未流片</text>
+
+<rect class="bx" x="650" y="356" width="310" height="64" rx="4"/>
+<text class="tb" x="672" y="382">显卡执行器 · Vulkan</text>
+<text class="ts" x="672" y="403">一次 dispatch 执行一条层描述符</text>
+
+<rect class="stripe" x="190" y="300" width="6" height="16"/>
+<text class="ts" x="204" y="313">色条：使用同一份 nn_accel RTL</text>
+</svg>
