@@ -7,8 +7,8 @@
 # that file's die was.
 # The flow is LibreLane's Chip (Classic, with a pad ring after the
 # floorplan, no pin placement, and steps for a seal ring, fill and density
-# that do nothing for this PDK), with the second antenna repair of
-# chip_cnn.yaml.
+# that do nothing for this PDK: asic/finish.sh adds those afterwards), with
+# the second antenna repair of chip_cnn.yaml.
 meta:
   version: 2
   flow: Chip

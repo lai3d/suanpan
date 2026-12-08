@@ -1,0 +1,52 @@
+# The fill against the layout it was made for (KLayout DRC):
+#   klayout -b -zz -r asic/finish_fill.drc -rd input=<gds> -rd top=<cell> -rd report=<lyrdb>
+# The PDK's deck (sky130A_mr.drc) reads no fill layer but poly's: a die whose
+# fill was moved a micron into the wiring passed it with no error. So this
+# checks, layer by layer, that no fill shape touches a drawn one or comes
+# nearer than the layer's own spacing, that fill shapes keep that spacing
+# among themselves, and that poly fill and diffusion fill make no
+# transistor with drawn or filled diffusion and poly.
+# Fill is datatype 99 of the layer; drawn is every other datatype that is
+# geometry of that layer (20 drawing, 16 pin, 13 resistor, 98).
+source($input, $top)
+report("fill against the layout", $report)
+tiles(400.um)
+tile_borders(4.um)
+threads(($threads || "4").to_i)
+
+def drawn(layer, types)
+  types.map { |t| input(layer, t) }.reduce { |a, b| a + b }
+end
+
+metal = [20, 16, 13, 98]
+# name, GDS layer, drawn datatypes, spacing (um)
+layers = [
+  ["fom",  65, [20, 44, 13, 98], 0.27],
+  ["poly", 66, [20, 16, 13, 98], 0.21],
+  ["li",   67, metal, 0.17],
+  ["met1", 68, metal, 0.14],
+  ["met2", 69, metal, 0.14],
+  ["met3", 70, metal, 0.30],
+  ["met4", 71, metal, 0.30],
+  ["met5", 72, metal, 1.60],
+]
+fills = {}
+draws = {}
+layers.each do |name, layer, types, space|
+  fill = input(layer, 99)
+  draw = drawn(layer, types)
+  fills[name] = fill
+  draws[name] = draw
+  (fill & draw).output("#{name}.touch", "#{name} fill on drawn #{name}")
+  fill.separation(draw, space.um, euclidian).output(
+    "#{name}.near", "#{name} fill nearer than #{space} um to drawn #{name}")
+  fill.space(space.um, euclidian).output(
+    "#{name}.space", "#{name} fill shapes nearer than #{space} um to each other")
+end
+# poly over diffusion is a transistor (poly to diffusion: 0.075 um)
+(fills["poly"] & (draws["fom"] + fills["fom"])).output("poly.gate", "poly fill on diffusion")
+(fills["fom"] & draws["poly"]).output("fom.gate", "diffusion fill under drawn poly")
+fills["poly"].separation(draws["fom"] + fills["fom"], 0.075.um, euclidian).output(
+  "poly.fom", "poly fill nearer than 0.075 um to diffusion")
+fills["fom"].separation(draws["poly"], 0.075.um, euclidian).output(
+  "fom.poly", "diffusion fill nearer than 0.075 um to drawn poly")

@@ -636,7 +636,13 @@ make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
 - **时钟从一条边的中间进来。** 它的线网从焊盘直接走到核心中间的时钟树根，中间什么也没有，焊盘本身在慢工艺角要 2.4 ns；这两段对所有触发器都是公共的。输出经过焊盘，带一个假定的 10 pF 负载，可以比出发的那个周期多用一个周期，SPI 协议留了这个时间（`asic/chip_pads.sdc`）。
 - **容器按旧长度读了一个文件，白跑了一次。** 流程在 Docker 里跑，用的是主机上的一个目录。有一次，一个刚被更长内容覆盖的配置文件被它按旧长度读了进去，末尾的设置（包括电源环）无声无息地没了。现在 `asic/chip.sh` 在开始之前先比较容器看到的和实际的是否一致。
 
-它仍然不是什么：不是一份可以交给晶圆厂的设计。没有密封环，也没有金属填充（流程里做这两件事的步骤对这个 PDK 什么都不做）；芯片尺寸没有对上任何一家共享流片的框架；静电放电和闩锁除了原样使用 PDK 的焊盘之外没有审查过；焊盘和宏的时序都是 PDK 的模型（宏的只有典型工艺角）；没有封装，没有板子，也没有测试方案。
+**密封环和填充，以及还不合格的密度。** 流程里做密封环、填充和密度检查的步骤对这个 PDK 什么都不做，但 PDK 自带前两者的生成器和第三者的检查器，`make chip-finish` 在完成的版图上运行它们（`asic/finish.sh`，半小时）。结果 `chip_die.gds` 是上面那份版图原样放进一圈密封环里，并在扩散层、多晶硅、局部互连和五层金属上加了填充：2,843 × 2,536 µm = 7.210 mm²。
+
+- **两个工具在有洞的结果上报了成功。** 填充生成器的并行模式给每个 700 µm 的分块同时启动一个 Magic，而且不看它们怎么结束：二十个里有三个因内存被杀，它们的分块写成了空的，它照样打印 "Done!"。`asic/finish_fill.sh` 每次只运行几个分块，遇到没有填充的分块就停。另外，PDK 的规则文件在完成的芯片上找不到任何违规，但它除了多晶硅之外不读任何填充层：把填充挪动一微米压到走线上，它同样一条也找不到。`asic/finish_fill.drc` 拿填充和版图对照检查（填充图形不压在已画的图形上，间距不小于该层的间距，填充不构成晶体管）；它在那份挪过的版图上找到 266 万处违规，在真实的版图上是 0 处。
+- **整片芯片上每一层的密度都在检查器的限值之内；按 700 µm 的窗口看则不是。** 八层各 957 个窗口里有 494 个超限：扩散层过低 74 个（最低 30%，要求 33%：在存储器宏上方，宏自己的扩散层只有 18%，而且不接受填充），局部互连过高 98 个（65%，要求不超过 60%：这是单元自身的，还没有任何填充），金属 2 过低 179 个（26%，要求 35%：单元之间走线占 10%，只留得下 17% 的填充），金属 3 过低 63 个，金属 5 过低 80 个。这些都没有修。局部互连和金属 2 是已布局单元的属性，需要的是另一份版图，而不是更多填充。
+- **填充没有进入其他任何检查。** 寄生提取、LVS 和时序都是加填充之前那份版图的；填充会给它旁边的每条线增加电容。
+
+它仍然不是什么：不是一份可以交给晶圆厂的设计。如上所述，它的密度在窗口里通不过 PDK 的检查；芯片尺寸没有对上任何一家共享流片的框架；静电放电和闩锁除了原样使用 PDK 的焊盘之外没有审查过；焊盘和宏的时序都是 PDK 的模型（宏的只有典型工艺角）；没有封装，没有板子，也没有测试方案。
 
 ```bash
 make chip-pads-sim N=2   # RTL 的 chip_pads，用焊盘的模型
@@ -644,6 +650,7 @@ make chip-pads           # 布局、布线、检查：约一个半小时，7 GB
 asic/report.py build/chip/runs/pads
 asic/period.sh build/chip/runs/pads
 make chip-pads-gatesim CHIP_N=2   # 布线后的网表，经过焊盘
+make chip-finish         # 密封环、填充和对它们的检查：半小时
 ```
 
 ## 架构
@@ -693,7 +700,7 @@ make chip-pads-gatesim CHIP_N=2   # 布线后的网表，经过焊盘
 - `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）。
 - `tools/host.py`：串口接口的主机端。
 - `tools/spi_host.py`：芯片 SPI 接口的主机端，可接仿真或板子（`fpga/uart_spi.sv` 是 UART 转 SPI 的桥；`fpga/tangnano20k/chip_board.sv` 是芯片顶层在板上的封装）。
-- `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果；`sram_sp_sky130.sv` 是用 PDK 的 SRAM 宏搭出来的存储器，`sram_plan.py` 列出宏和它们的面积；`nn_chip.sv`、`chip_top.sv`（包在它外面的 SPI 从机）、`chip_prep.sh`、`chip.sh` 和 `chip_cnn.yaml` 把逻辑和一个网络的宏放进同一份版图；`chip_pads.sv`、`pads_prep.sh`、`chip_cnn_pads.yaml`、`pad_cfg.tcl` 和 `pdn_cfg.tcl` 再给它加上一圈焊盘。
+- `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果；`sram_sp_sky130.sv` 是用 PDK 的 SRAM 宏搭出来的存储器，`sram_plan.py` 列出宏和它们的面积；`nn_chip.sv`、`chip_top.sv`（包在它外面的 SPI 从机）、`chip_prep.sh`、`chip.sh` 和 `chip_cnn.yaml` 把逻辑和一个网络的宏放进同一份版图；`chip_pads.sv`、`pads_prep.sh`、`chip_cnn_pads.yaml`、`pad_cfg.tcl` 和 `pdn_cfg.tcl` 再给它加上一圈焊盘；`finish.sh`（`finish_fill.sh`、`finish_gds.py`、`finish_fill.drc`、`finish_report.py`）加上密封环和填充并检查它们。
 - `tools/diagrams.py`：生成 `docs/img/` 里的框图，中英文各一套。
 - `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
 

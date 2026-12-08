@@ -1434,8 +1434,41 @@ What it took, and what it shows:
   gone without a message. `asic/chip.sh` now compares what the container
   sees with what is there before it starts.
 
-What it still is not: a design ready for a wafer. There is no seal ring
-and no metal fill (the flow's steps for them do nothing for this PDK), the
+**A seal ring and fill, and a density that is not yet right.** The flow's
+steps for a seal ring, fill and density do nothing for this PDK, but the
+PDK has generators for the first two and a checker for the third, and
+`make chip-finish` runs them on the finished layout (`asic/finish.sh`, half
+an hour). The result, `chip_die.gds`, is the layout above unchanged inside
+a ring, with fill on diffusion, poly, local interconnect and the five
+metals: 2,843 × 2,536 µm = 7.210 mm².
+
+- **Two tools reported success over a hole.** The fill generator's
+  parallel mode starts one Magic for each 700 µm tile at once and does not
+  look at how they end: three of the twenty were killed for memory, their
+  tiles were written empty, and it printed "Done!". `asic/finish_fill.sh`
+  runs its scripts a few tiles at a time and stops at a tile without fill.
+  And the PDK's rule deck, which finds no violation in the finished die,
+  reads no fill layer but poly's: it finds none either in a die whose fill
+  was moved a micron into the wiring. `asic/finish_fill.drc` checks the
+  fill against the layout (no fill shape on a drawn one or nearer than the
+  layer's spacing, no transistor made of fill); it finds 2.66 million
+  violations in that die and none in the real one.
+- **Over the whole die every layer's density is inside the checker's
+  limits; in 700 µm windows it is not.** Of 957 windows on each of eight
+  layers, 494 are outside: diffusion too low in 74 (30% at the least, for
+  33%: over the memory macros, whose diffusion is 18% and which take no
+  fill), local interconnect too high in 98 (65%, for 60%: that is the
+  cells' own, before any fill), metal 2 too low in 179 (26%, for 35%:
+  among the cells the wires are 10% and leave room for 17% of fill),
+  metal 3 in 63 and metal 5 in 80. None of that is repaired. The local
+  interconnect and metal 2 are properties of the placed cells, so they
+  need another layout, not more fill.
+- **The fill is in no other check.** Extraction, LVS and timing are those
+  of the layout before it; fill adds capacitance to every wire it lies
+  beside.
+
+What it still is not: a design ready for a wafer. Its density fails the
+PDK's check in windows, as above, the
 die matches no shuttle's frame, electrostatic discharge and latch-up have
 not been reviewed beyond using the PDK's pads as they are, the pads' and
 the macros' timing is the PDK's models (the macros' at the typical corner
@@ -1447,6 +1480,7 @@ make chip-pads           # place, route, check: about an hour and a half, 7 GB
 asic/report.py build/chip/runs/pads
 asic/period.sh build/chip/runs/pads
 make chip-pads-gatesim CHIP_N=2   # the routed netlist, through the pads
+make chip-finish         # seal ring, fill and their checks: half an hour
 ```
 
 ## Architecture
@@ -1600,7 +1634,9 @@ outputs are written a word at a time, so their channel count is a multiple of
   `nn_chip.sv`, `chip_top.sv` (the SPI slave around it), `chip_prep.sh`,
   `chip.sh` and `chip_cnn.yaml` lay out the logic together with the macros
   of one network; `chip_pads.sv`, `pads_prep.sh`, `chip_cnn_pads.yaml`,
-  `pad_cfg.tcl` and `pdn_cfg.tcl` put that in a ring of pads.
+  `pad_cfg.tcl` and `pdn_cfg.tcl` put that in a ring of pads; `finish.sh`
+  (`finish_fill.sh`, `finish_gds.py`, `finish_fill.drc`, `finish_report.py`)
+  adds the seal ring and the fill and checks them.
 - `tools/diagrams.py` — writes the block diagrams in `docs/img/`, in English
   and Chinese.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
