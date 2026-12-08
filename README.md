@@ -1177,6 +1177,21 @@ What it shows:
   at 32 lanes too);
   of 36 faults put into it on purpose 33 fail, and the other three need a
   network with more than 256 outputs or a `tok_pos` of 256 or more.
+- **The host program is tested on the simulated chip.** `tools/spi_host.py`
+  is the other side of those four commands: it loads a compiled network,
+  runs its test inputs and compares every logit with the golden model,
+  waiting for a run by asking for the status, so it needs the four SPI
+  wires and not the busy pin. With no chip to talk to, its one transport
+  is the simulation: `make chip-host-sim` starts `chip_top` under Icarus
+  with its SPI pins driven by the bytes the program sends through a pair
+  of named pipes (`tb/tb_spi_bridge.sv`), so the program that would drive
+  a chip is the one that passes (in CI for five of the regression
+  networks). Of 23 faults put into the program 21 fail there; the other
+  two (the high byte of `tok_pos`, a constant tensor that does not start
+  at address 0) need a network nobody has compiled and fail
+  `make test-spi-host`, which checks the bytes sent without any chip. A
+  transport for real hardware is one class with one method, and does not
+  exist.
 - **The wire, not the arithmetic, now sets the rate.** At the fastest SPI
   clock the MNIST CNN's 7,410 bytes load in 474,000 cycles, once; an image
   is 1,572 bytes, 100,600 cycles to send, for 8,659 cycles of work and
@@ -1278,13 +1293,14 @@ What it shows:
 
 What it is not: a chip. This layout has no pads (the next section's has);
 the macros' timing is known at the
-typical corner only; the SPI protocol has a testbench but no host program
+typical corner only; the SPI protocol has a host program that has only met the simulation,
 and no board; and the flow's power figure (59 mW at 12.5 ns; 134 mW at
 10 ns for the block with 649 pins) comes from an assumed activity.
 
 ```bash
 make chip-sim N=20       # nn_chip in RTL, through its ports, on the macros' models
 make chip-top-sim N=10   # chip_top in RTL, everything through SPI (CHIP_MACROS=1: on the macros' models)
+make chip-host-sim N=10  # the same, with tools/spi_host.py as the SPI host
 make chip-prep           # -> build/chip/chip_top_syn.v, cells and macro instances
 make chip                # place, route, check: about an hour, 6 GB
 asic/report.py build/chip/runs/run
@@ -1548,6 +1564,7 @@ outputs are written a word at a time, so their channel count is a multiple of
   models; `ddr3_fetch.sv`, the weight fetcher for the next board's DDR3
   (with `tb/ddr3_model.sv`).
 - `tools/host.py` — host side of the UART interface.
+- `tools/spi_host.py` — host side of the chip's SPI interface (simulation only).
 - `asic/` — physical design of the logic on SKY130: `prep.sh` separates
   the logic from its memories and maps it, `run.sh` and `config.yaml` run
   LibreLane, `nn_accel_wrap.sv` attaches the memories again for simulation,

@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-host-sim test-spi-host clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -161,6 +161,19 @@ chip-top-sim: $(CHIP_NET)/weights.hex $(if $(CHIP_MACROS),$(SRAM_MODELS))
 	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb_top.vvp +MEM=$(CHIP_NET) +N=$(N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/top_sim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/top_sim.log
+
+# The SPI host program (tools/spi_host.py) on chip_top: the simulation's SPI
+# pins are driven by the program, which loads the network, runs N inputs and
+# checks every logit. HOST_FLAGS: more of the program's options.
+chip-host-sim: $(CHIP_NET)/weights.hex
+	@mkdir -p $(CHIP_OUT)
+	iverilog -g2012 -I$(CHIP_NET) -o $(CHIP_OUT)/tb_spi.vvp rtl/sram_sp.sv \
+	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv tb/tb_spi_bridge.sv 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	$(PY) tools/spi_host.py --sim $(CHIP_OUT)/tb_spi.vvp --mem $(CHIP_NET) --n $(N) --spi-half $(SPI_HALF) $(HOST_FLAGS) run
+
+# The program's framing without a chip or a simulation.
+test-spi-host:
+	$(PY) tests/test_spi_host.py
 
 chip-prep:
 	NET=$(CHIP_NET) PY=$(PY) asic/chip_prep.sh $(CHIP_PERIOD)

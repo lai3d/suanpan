@@ -474,3 +474,12 @@ jobs:
           done
           make chip-top-sim PY=python CHIP_NET=build/lmtest N=20
           make chip-top-sim PY=python CHIP_NET=build/lmptest N=4 SPI_HALF=7
+
+      - name: The SPI host program (tools/spi_host.py) on chip_top (Icarus)
+        run: |
+          make test-spi-host PY=python
+          for t in normtest vittest w4test restest-p32; do
+            make chip-host-sim PY=python CHIP_NET=build/$t N=3
+          done
+          make chip-host-sim PY=python CHIP_NET=build/lmtest N=20 SPI_HALF=7
+          make chip-host-sim PY=python CHIP_NET=build/vittest N=2 HOST_FLAGS="--chunk 100"
