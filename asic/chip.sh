@@ -8,8 +8,12 @@
 #   TAG=<name>            run directory build/chip/runs/<name> (default: run)
 #   FROM=<step>           continue that run from a step (Magic.WriteLEF ...),
 #                         with the netlist as it is
+#   PADS=1                chip_pads instead: chip_top in its ring of pads
+#                         (asic/pads_prep.sh, asic/chip_cnn_pads.yaml), in
+#                         build/chip/runs/pads
 set -e
 IMAGE=${IMAGE:-ghcr.io/librelane/librelane:3.0.17}
+TAG=${TAG:-${PADS:+pads}}
 TAG=${TAG:-run}
 OUT=build/chip
 PERIOD=${PERIOD:-12500}
@@ -18,10 +22,28 @@ if [ -n "$FROM" ]; then
 else
     HOW=--overwrite
     [ -n "$SKIP_PREP" ] || NET=${NET:-build/cnn} asic/chip_prep.sh $PERIOD
+    [ -z "$PADS" ] || asic/pads_prep.sh
 fi
-cp ${CONFIG:-asic/chip_cnn.yaml} $OUT/config.yaml
-cp asic/chip_top.sdc $OUT/chip_top.sdc
+rm -f $OUT/config.yaml
+if [ -n "$PADS" ]; then
+    cp ${CONFIG:-asic/chip_cnn_pads.yaml} $OUT/config.yaml
+    (cd $OUT && rm -f pad_cfg.tcl pdn_cfg.tcl pads_supply.lib chip_pads.sdc)
+    cp asic/pad_cfg.tcl asic/pdn_cfg.tcl asic/pads_supply.lib asic/chip_pads.sdc $OUT/
+else
+    cp ${CONFIG:-asic/chip_cnn.yaml} $OUT/config.yaml
+    cp asic/chip_top.sdc $OUT/chip_top.sdc
+fi
 mkdir -p "$HOME/.ciel"
+# Docker Desktop has shown the container a file that was just overwritten at
+# its old length: a longer config.yaml lost its last settings, without a
+# word. So what the container reads is compared with what is here.
+SUM="cat config.yaml *.sdc *.tcl 2>/dev/null | cksum"
+[ "$(cd $OUT && eval "$SUM")" = "$(docker run --rm -v "$PWD/$OUT":/work -w /work $IMAGE sh -c "$SUM")" ] ||
+    { echo "the container does not see $OUT as it is: restart Docker Desktop"; exit 1; }
 docker run --rm -v "$PWD/$OUT":/work -v "$HOME/.ciel":/root/.ciel -w /work \
     $IMAGE librelane --run-tag $TAG $HOW \
     -c CLOCK_PERIOD=$(echo "scale=3; $PERIOD / 1000" | bc) "$@" config.yaml
+NL=$OUT/runs/$TAG/final/nl/chip_pads.nl.v
+if [ -n "$PADS" ] && [ -f $NL ]; then
+    python3 asic/pads_check.py $NL
+fi

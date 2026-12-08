@@ -1276,7 +1276,8 @@ What it shows:
   limit (1.37 times) until the flow got a second antenna repair behind it
   (`asic/chip_cnn.yaml`).
 
-What it is not: a chip. It has no pads; the macros' timing is known at the
+What it is not: a chip. This layout has no pads (the next section's has);
+the macros' timing is known at the
 typical corner only; the SPI protocol has a testbench but no host program
 and no board; and the flow's power figure (59 mW at 12.5 ns; 134 mW at
 10 ns for the block with 649 pins) comes from an assumed activity.
@@ -1289,6 +1290,122 @@ make chip                # place, route, check: about an hour, 6 GB
 asic/report.py build/chip/runs/run
 asic/period.sh build/chip/runs/run   # the period, by kind of path
 make chip-gatesim CHIP_NL=build/chip/runs/run/final/nl/chip_top.nl.v CHIP_N=2
+```
+
+### The same layout in a ring of pads
+
+`asic/chip_pads.sv` puts `chip_top` inside a ring of the PDK's I/O cells
+(`sky130_fd_io`, in the `sky130_ef_io` wrappers Caravel uses), and
+`make chip-pads` lays that out (`asic/chip_cnn_pads.yaml`, LibreLane's
+`Chip` flow). The core is the layout above, moved, with a supply ring round
+it:
+
+| | |
+|---|---|
+| Die | 2,831 × 2,524 µm = 7.145 mm² (the layout above was 4.534 mm²: the pads and the supply ring add 2.61 mm²) |
+| Pads | 21: 7 signal, 14 supply (the core's 1.8 V and its ground on each of the four sides, the pads' supply and ground twice, the analog pair once), with 4 corners and 411 fillers between them |
+| Cells | 74,168 without well taps and fill, 0.733 mm²: 5,688 flip-flops, 9,602 timing-repair buffers, 973 clock buffers, 4,860 antenna diodes |
+| Wire | 3.12 m |
+| Clock | 12.5 ns (80 MHz) at the clock's bond pad, met at all nine corners: the worst setup slack is 0.61 ns (slow corner), the worst hold slack 0.15 ns (fast corner) |
+| Longest path, typical / slow / fast corner | 5.97 ns / 10.71 ns between flip-flops, 4.62 ns out of a memory |
+| Supply | the worst drop in the core's grid is 0.94 mV at the flow's 66.9 mW |
+| Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR 0, antenna 0, illegal overlaps 0 |
+
+The routed netlist gives the golden logits on two images through the pads'
+own models (`make chip-pads-gatesim`), and so does the RTL
+(`make chip-pads-sim`).
+
+What it took, and what it shows:
+
+- **A signal pad is configured by its pins, for good.** The PDK's general
+  pad (`gpiov2`) has twenty of them. An input has its output driver off
+  (`DM` = 001), an output is push-pull with its input buffer off (110).
+  The pins in the core's supply get their constant from a tie cell per
+  pad; the five that live in the pads' own 3.3 V supply are tied by the
+  pad's own tie outputs, so the pads are on whenever their supply is, and
+  there is no power-on reset. Of 19 faults put into the ring on purpose
+  8 fail (a wrong mode, a driver left on or off, an enable tied the wrong
+  way, two pads' signals swapped). One changes nothing: an input pad's
+  output enable, which its mode overrides. The other ten are pins the
+  PDK's functional model does not act on as the pads are set (the input
+  buffer's kind and trip point, the slew rate, the hold override, the
+  analog switch and its enables, the input that says the core's supply is
+  there, and the pads' supply itself: the model works with it
+  disconnected), so those are as the PDK's documentation and Caravel have
+  them, and no simulation here says more.
+- **The supply has to be brought in by hand.** The PDK's configuration for
+  the flow names no pad library, so the sites, corners, fillers, timing
+  models and layouts are all in `asic/chip_cnn_pads.yaml`. A ring of two
+  10 µm conductors round the core takes the supply from eight pads to the
+  grid. Each of those pads has two 24 µm pins in metal 3 at its inner
+  edge, and the flow joins a pin to the ring only if it is told that
+  metal 3 may connect to the ring's layers (`asic/pdn_cfg.tcl`); without
+  that it joined nothing, or the wrong pins.
+- **A grid stripe over a pad's pin became a short the netlist check cannot
+  see.** Where a vertical stripe of the grid crossed a pad's strap of the
+  same net, the flow lengthened the stripe to cover the strap: out of the
+  ring and 40 µm into the pad, over the metal 4 that is there. Layout
+  versus netlist takes a pad as a box and passed. Magic's extraction
+  reported it, as 2,105 illegal overlaps. Each of the eight pads is now
+  centred on a stripe of its own net, which then runs between the two
+  pins, and the grid step fails if any stripe leaves the ring
+  (`asic/pdn_cfg.tcl`; a pad moved by 30 µm is caught).
+- **The pads' own views needed three repairs.** Magic stops at a cell of
+  the PDK's I/O layout that no pad here uses, so the cells that are used
+  are collected into one file (`asic/pads_gds.py`). The supply pads'
+  abstract has metal 3 and 4 that overhangs the cell by 11 µm, onto the
+  same buses of its neighbour, as an obstruction: 56 illegal overlaps,
+  until the overhang is left out of the abstract (`asic/pads_prep.sh`).
+  And Magic's design rules are for the core's 1.8 V devices: inside the
+  pads it finds 447,258 errors, so it takes the pads as boxes, and KLayout
+  checks the whole layout, pads included, with none.
+- **Two unused nets changed the placement of 58,000 cells.** The ring has
+  two analog buses that nothing here uses. As signal nets round the whole
+  die they went into the placer's estimate of routing congestion, which
+  spreads a net over its bounding box, and put every tile under a pad
+  just over its capacity. The placer then inflated cells for 12 passes
+  where the same core without pads takes 7; the wires were 13% longer,
+  the slow corner missed the period by 0.35 ns and the fast corner had
+  hold violations of 0.20 ns. Typed as supplies (`asic/pad_cfg.tcl`),
+  which the estimate leaves out, the two nets are out of it and the
+  placement is the one the core had: 7 passes, and the slacks in the
+  table. Switching that estimate off instead gave shorter wires still
+  (2.84 m) and one net that a later repair step rerouted over 853 µm
+  between two cells 160 µm apart, which alone missed the period by
+  0.69 ns.
+- **Nothing but a pad may sit on a pad's nets,** and nothing checks that.
+  The bond pad nets and each pad's two tie nets are in the pads' supply; a
+  repair buffer or an antenna diode there is a 1.8 V cell on a 3.3 V net,
+  in the netlist as well as in the layout, so layout versus netlist
+  agrees with it. The flow is told to leave those 21 nets alone, and
+  `asic/pads_check.py` reads the routed netlist to see that it did (a
+  buffer or a diode added to a copy is reported).
+- **The clock comes in at the middle of a side.** Its net runs from the
+  pad to the roots of the clock trees in the middle of the core with
+  nothing in between, and the pad itself takes 2.4 ns at the slow corner;
+  both are common to every flip-flop. The outputs go out through a pad
+  into an assumed 10 pF and may take a period more than the one they
+  start in, which the SPI protocol gives them (`asic/chip_pads.sdc`).
+- **A file the container read at its old length cost a run.** The flow
+  runs in Docker on a directory of the host. Once it read a configuration
+  file that had just been overwritten with a longer one at the old
+  length, and the settings at its end, the supply ring among them, were
+  gone without a message. `asic/chip.sh` now compares what the container
+  sees with what is there before it starts.
+
+What it still is not: a design ready for a wafer. There is no seal ring
+and no metal fill (the flow's steps for them do nothing for this PDK), the
+die matches no shuttle's frame, electrostatic discharge and latch-up have
+not been reviewed beyond using the PDK's pads as they are, the pads' and
+the macros' timing is the PDK's models (the macros' at the typical corner
+only), and there is no package, no board and no test plan.
+
+```bash
+make chip-pads-sim N=2   # chip_pads in RTL on the pads' models
+make chip-pads           # place, route, check: about an hour and a half, 7 GB
+asic/report.py build/chip/runs/pads
+asic/period.sh build/chip/runs/pads
+make chip-pads-gatesim CHIP_N=2   # the routed netlist, through the pads
 ```
 
 ## Architecture
@@ -1438,7 +1555,8 @@ outputs are written a word at a time, so their channel count is a multiple of
   the PDK's SRAM macros and `sram_plan.py` lists the macros and their area;
   `nn_chip.sv`, `chip_top.sv` (the SPI slave around it), `chip_prep.sh`,
   `chip.sh` and `chip_cnn.yaml` lay out the logic together with the macros
-  of one network.
+  of one network; `chip_pads.sv`, `pads_prep.sh`, `chip_cnn_pads.yaml`,
+  `pad_cfg.tcl` and `pdn_cfg.tcl` put that in a ring of pads.
 - `tools/diagrams.py` — writes the block diagrams in `docs/img/`, in English
   and Chinese.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
