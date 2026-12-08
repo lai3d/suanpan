@@ -182,7 +182,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all five together
+      # the same release as the verify job; bump all six together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -268,7 +268,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all five together
+      # the same release as the verify job; bump all six together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -322,7 +322,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all five together
+      # the same release as the verify job; bump all six together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -395,7 +395,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # the same release as the verify job; bump all five together
+      # the same release as the verify job; bump all six together
       - uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           version: '2026-12-02'
@@ -466,6 +466,48 @@ jobs:
           make sim-full PY=python MEM=build/normtest N_FULL=200 MREG=1 WEXT=1 VOBJ=build/obj_mregw
           make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1 MREG=1
           make sim PY=python MEM=build/normtest N=20 LOAD=1 MREG=1
+
+  # its own job: with these steps lanes32 reached the 45 minutes on a slow
+  # runner
+  chip:
+    name: The chip's top level through SPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # the same release as the verify job; bump all six together
+      - uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          version: '2026-12-02'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tool versions
+        run: |
+          iverilog -V | head -1
+          verilator --version
+          yosys -V
+
+      - name: Cache MNIST
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: mnist-v1
+
+      - name: The networks
+        run: |
+          for t in restest normtest vittest w4test lmtest; do
+            make $t PY=python
+          done
+          make restest PY=python LANES=32
 
       - name: The chip's top level (asic/chip_top.sv), everything through SPI (Icarus)
         run: |
