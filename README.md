@@ -1189,9 +1189,31 @@ What it shows:
   networks). Of 23 faults put into the program 21 fail there; the other
   two (the high byte of `tok_pos`, a constant tensor that does not start
   at address 0) need a network nobody has compiled and fail
-  `make test-spi-host`, which checks the bytes sent without any chip. A
-  transport for real hardware is one class with one method, and does not
-  exist.
+  `make test-spi-host`, which checks the bytes sent without any chip.
+- **The same program runs the design on the board.** `make chip-board`
+  builds `chip_top` for the Tang Nano 20K with every memory in block RAM
+  and nothing preloaded, its seven pins internal nets behind a UART to SPI
+  bridge (`fpga/uart_spi.sv`, 3 Mbaud on the board's USB serial port; one
+  frame is one SPI command). `tools/spi_host.py --port <device> run`
+  then loads the network and runs it through the four SPI commands: all
+  10,000 MNIST test images give the golden model's 100,000 logits, in
+  8,659 cycles each as in simulation, and four regression networks (a
+  decoder with KV caches, a small vision transformer, LayerNorm, 4-bit
+  weights) give theirs on 200 inputs each. The CNN takes 8,444 LUT4 (40%)
+  and 12 block RAMs. The clock is 27 MHz: at 54 the CNN passes timing and
+  the others pass or fail with the placement, because the tool times the
+  bridge's reset through the chip's reset synchronizer into every
+  flip-flop as one path, and the serial port sets the rate anyway (three
+  minutes for the 10,000 images at either clock, 1,635 bytes and several
+  round trips over USB each). Of 23
+  faults put into the bridge 19 fail `make chip-board-sim`, the same
+  design in RTL with the program's serial port on the simulation's UART
+  pins (in CI for four regression networks); the other four move an edge
+  inside the margin the chip leaves by sampling SPI with its own clock.
+  This is the SPI protocol and its host on real hardware, not the chip:
+  the logic is the FPGA's, the memories are block RAM, and the SPI wires
+  never leave the device. Icarus stops with an internal error on the
+  synthesized netlist, so this build has no gate-level simulation.
 - **The wire, not the arithmetic, now sets the rate.** At the fastest SPI
   clock the MNIST CNN's 7,410 bytes load in 474,000 cycles, once; an image
   is 1,572 bytes, 100,600 cycles to send, for 8,659 cycles of work and
@@ -1293,14 +1315,17 @@ What it shows:
 
 What it is not: a chip. This layout has no pads (the next section's has);
 the macros' timing is known at the
-typical corner only; the SPI protocol has a host program that has only met the simulation,
-and no board; and the flow's power figure (59 mW at 12.5 ns; 134 mW at
+typical corner only; the SPI protocol and its host program have run on an
+FPGA, with no wire between them, and there is no board for the chip; and the flow's power figure (59 mW at 12.5 ns; 134 mW at
 10 ns for the block with 649 pins) comes from an assumed activity.
 
 ```bash
 make chip-sim N=20       # nn_chip in RTL, through its ports, on the macros' models
 make chip-top-sim N=10   # chip_top in RTL, everything through SPI (CHIP_MACROS=1: on the macros' models)
 make chip-host-sim N=10  # the same, with tools/spi_host.py as the SPI host
+make chip-board-sim N=10 # chip_top behind the board's UART to SPI bridge, in RTL
+make chip-board          # the bitstream for the Tang Nano 20K (OSS CAD Suite)
+make chip-board-load     # then: tools/spi_host.py --port <device> --mem build/cnn run
 make chip-prep           # -> build/chip/chip_top_syn.v, cells and macro instances
 make chip                # place, route, check: about an hour, 6 GB
 asic/report.py build/chip/runs/run
@@ -1564,7 +1589,9 @@ outputs are written a word at a time, so their channel count is a multiple of
   models; `ddr3_fetch.sv`, the weight fetcher for the next board's DDR3
   (with `tb/ddr3_model.sv`).
 - `tools/host.py` — host side of the UART interface.
-- `tools/spi_host.py` — host side of the chip's SPI interface (simulation only).
+- `tools/spi_host.py` — host side of the chip's SPI interface, on a
+  simulation or on the board (`fpga/uart_spi.sv`, the UART to SPI bridge;
+  `fpga/tangnano20k/chip_board.sv`, the chip's top level on the board).
 - `asic/` — physical design of the logic on SKY130: `prep.sh` separates
   the logic from its memories and maps it, `run.sh` and `config.yaml` run
   LibreLane, `nn_accel_wrap.sv` attaches the memories again for simulation,

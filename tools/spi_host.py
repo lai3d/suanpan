@@ -1,6 +1,8 @@
 """Host side of the chip's SPI interface (asic/chip_top.sv).
 
     python tools/spi_host.py --sim build/chip/tb_spi.vvp --mem build/cnn run [--n 10]
+    python tools/spi_host.py --port /dev/tty.usbserial-XXXX --mem build/cnn run
+    python tools/spi_host.py --port /dev/tty.usbserial-XXXX ping     # the bridge alone
     python tools/spi_host.py --mem build/cnn frames      # no chip: what would be sent
 
 `run` loads a compiled network into the chip (weights, layer table,
@@ -22,11 +24,23 @@ P is the network's MAC lanes (meta.hex's fifth word). The host needs the
 four SPI wires only: it waits for a run by asking for the status, not by
 the busy pin.
 
-There is no chip. The one transport is `--sim`: the simulation
-tb/tb_spi_bridge.sv (`make chip-host-sim` builds and runs it), where
-chip_top's pins are driven by the bytes this program sends through a pair of
-named pipes. A transport for real hardware is a class with `xfer`, like
-`SimChip` below.
+There is no chip. Three things stand in for one:
+    --sim <vvp>        tb/tb_spi_bridge.sv (`make chip-host-sim`): chip_top in
+                       simulation, its SPI pins driven by the bytes this
+                       program sends through a pair of named pipes.
+    --port <device>    a Tang Nano 20K with chip_top and a UART to SPI bridge
+                       (fpga/tangnano20k/chip_board.sv, `make chip-board`),
+                       through the board's USB serial port.
+    --board-sim <vvp>  that board in simulation (tb/tb_chip_board.sv,
+                       `make chip-board-sim`), the pipes being its serial port.
+The bridge's frames (fpga/uart_spi.sv), lengths little-endian:
+    'P'                           -> 'K'
+    'X' w (2) r (2) + w bytes     -> r bytes: one SPI command, the w bytes
+                                     out, then r bytes read
+    'B'                           -> 1 byte, bit 0 the busy pin
+    'R'                           -> 'K' after a reset of the chip
+A transport is a class with `xfer(tx, nread)`: one command, the bytes of
+`tx` sent, then `nread` bytes read and returned.
 """
 import argparse
 import os
@@ -97,24 +111,25 @@ class Recorder:
     def __init__(self):
         self.sent = []
 
-    def xfer(self, tx):
-        self.sent.append(bytes(tx))
-        return bytes(len(tx))
+    def xfer(self, tx, nread=0):
+        self.sent.append(bytes(tx) + bytes(nread))
+        return bytes(nread)
 
     def close(self):
         pass
 
 
-class SimChip:
-    """tb/tb_spi_bridge.sv under vvp, through two named pipes."""
+class Pipes:
+    """A simulation under vvp that takes requests and gives answers, a line
+    each, through two named pipes."""
 
-    def __init__(self, vvp, spi_half=4, vcd=False):
+    def __init__(self, vvp, plusargs):
         self.dir = tempfile.mkdtemp(prefix="suanpan-spi-")
         cmd, rsp = os.path.join(self.dir, "cmd"), os.path.join(self.dir, "rsp")
         os.mkfifo(cmd)
         os.mkfifo(rsp)
-        args = ["vvp", "-n", str(vvp), f"+CMD={cmd}", f"+RSP={rsp}", f"+SPI_HALF={spi_half}"]
-        self.proc = subprocess.Popen(args + (["+VCD"] if vcd else []), stdout=subprocess.PIPE,
+        args = ["vvp", "-n", str(vvp), f"+CMD={cmd}", f"+RSP={rsp}"] + plusargs
+        self.proc = subprocess.Popen(args, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True)
         # read-write, so that neither open waits for a simulation that has died
         self.w = os.open(cmd, os.O_RDWR | os.O_NONBLOCK)
@@ -141,24 +156,6 @@ class SimChip:
         answer, _, self.buf = self.buf.partition(b"\n")
         return answer.decode()
 
-    def xfer(self, tx):
-        answer = bytes.fromhex(self._ask(f"x {len(tx)} " + bytes(tx).hex(" ")))
-        if len(answer) != len(tx):
-            raise HostError(f"{len(answer)} bytes back for {len(tx)} sent")
-        return answer
-
-    def busy_pin(self):
-        return self._ask("b") == "1"
-
-    def busy_cycles(self):
-        return int(self._ask("c"))
-
-    def wait(self, clocks):
-        self._ask(f"w {clocks}")
-
-    def reset(self):
-        self._ask("r")
-
     def close(self):
         if self.proc.poll() is None:
             os.write(self.w, b"q\n")
@@ -173,6 +170,106 @@ class SimChip:
         os.rmdir(self.dir)
 
 
+class SimChip(Pipes):
+    """tb/tb_spi_bridge.sv: chip_top's SPI pins."""
+
+    def __init__(self, vvp, spi_half=4, vcd=False):
+        super().__init__(vvp, [f"+SPI_HALF={spi_half}"] + (["+VCD"] if vcd else []))
+
+    def xfer(self, tx, nread=0):
+        n = len(tx) + nread
+        answer = bytes.fromhex(self._ask(f"x {n} " + (bytes(tx) + bytes(nread)).hex(" ")))
+        if len(answer) != n:
+            raise HostError(f"{len(answer)} bytes back for {n} sent")
+        return answer[len(tx):]
+
+    def busy_pin(self):
+        return self._ask("b") == "1"
+
+    def busy_cycles(self):
+        return int(self._ask("c"))
+
+    def wait(self, clocks):
+        self._ask(f"w {clocks}")
+
+    def reset(self):
+        self._ask("r")
+
+
+class SimSerial(Pipes):
+    """tb/tb_chip_board.sv: the board's serial port, as far as UartBridge
+    uses one."""
+
+    def __init__(self, vvp, vcd=False):
+        super().__init__(vvp, ["+VCD"] if vcd else [])
+
+    def write(self, data):
+        for i in range(0, len(data), 1024):
+            part = bytes(data[i:i + 1024])
+            self._ask(f"t {len(part)} " + part.hex(" "))
+
+    def read(self, n):
+        return bytes.fromhex(self._ask(f"r {n}"))
+
+
+class UartBridge:
+    """fpga/uart_spi.sv behind a serial port (pyserial's, or SimSerial)."""
+
+    def __init__(self, serial):
+        self.serial = serial
+
+    def _get(self, n, what):
+        answer = self.serial.read(n)
+        if len(answer) != n:
+            raise HostError(f"{what}: {len(answer)} of {n} bytes came back")
+        return answer
+
+    def ping(self):
+        self.serial.write(b"P")
+        return self.serial.read(1) == b"K"
+
+    def xfer(self, tx, nread=0):
+        if len(tx) > 0xffff or nread > 0xffff:
+            raise HostError("a command of more than 65,535 bytes")
+        self.serial.write(b"X" + len(tx).to_bytes(2, "little") + nread.to_bytes(2, "little")
+                          + bytes(tx))
+        return self._get(nread, "an SPI command") if nread else b""
+
+    def busy_pin(self):
+        self.serial.write(b"B")
+        return bool(self._get(1, "the busy pin")[0] & 1)
+
+    def reset(self):
+        self.serial.write(b"R")
+        if self._get(1, "a reset") != b"K":
+            raise HostError("a reset was not answered with K")
+
+    def check(self):
+        """The bridge's own commands, and a frame given up half way: the
+        bridge must end it and answer the next one. Returns what failed."""
+        bad = []
+        if not self.ping():
+            return ["no answer to P"]
+        self.reset()
+        if self.busy_pin():
+            bad.append("busy after a reset")
+        st = self.xfer(bytes([C_STATUS]), 300)[0]     # a length past one byte
+        if st != 0:
+            bad.append(f"status {st:02x} after a reset")
+        self.serial.write(b"X" + bytes(4))        # nothing to send, nothing to read
+        if not self.ping():
+            bad.append("no answer after an empty frame")
+        self.serial.write(b"X" + bytes([4, 0, 0, 0, C_STATUS]))    # 1 byte of 4
+        if self.serial.read(1):
+            bad.append("an answer to a frame that asks for none")
+        if not self.ping():
+            bad.append("no answer after a frame given up")
+        return bad
+
+    def close(self):
+        self.serial.close()
+
+
 class Chip:
     """The four commands, and a network loaded and run with them."""
 
@@ -180,10 +277,11 @@ class Chip:
         self.port, self.lanes, self.chunk, self.polls = port, lanes, chunk, polls
         self.bytes_sent = 0
         self.words_sent = 0
+        self.started = None            # called after each RUN command
 
-    def _xfer(self, tx):
-        self.bytes_sent += len(tx)
-        return self.port.xfer(tx)
+    def _xfer(self, tx, nread=0):
+        self.bytes_sent += len(tx) + nread
+        return self.port.xfer(tx, nread)
 
     def write(self, sel, addr, words, word_bytes):
         """Words into a memory from an address on, in commands of at most
@@ -207,12 +305,12 @@ class Chip:
 
     def status(self):
         """(status, class, busy cycles of the last run)."""
-        r = self._xfer(bytes([C_STATUS]) + bytes(7))
-        return r[1], int.from_bytes(r[2:4], "little") & 0xfff, int.from_bytes(r[4:8], "little")
+        r = self._xfer(bytes([C_STATUS]), 7)
+        return r[0], int.from_bytes(r[1:3], "little") & 0xfff, int.from_bytes(r[3:7], "little")
 
     def logits(self, n, addr=0):
-        r = self._xfer(bytes([C_LOGITS, addr & 255, addr >> 8]) + bytes(4 * n))
-        return [int.from_bytes(r[3 + 4 * i:7 + 4 * i], "little", signed=True) for i in range(n)]
+        r = self._xfer(bytes([C_LOGITS, addr & 255, addr >> 8]), 4 * n)
+        return [int.from_bytes(r[4 * i:4 * i + 4], "little", signed=True) for i in range(n)]
 
     def wait_done(self):
         """Ask for the status until the run has finished, `polls` times at
@@ -243,6 +341,8 @@ class Chip:
         """One input through the network: (class, logits, busy cycles)."""
         self.write(SEL_BUF, 0, words, self.lanes)
         self.start(n_layers, tok_pos)
+        if self.started:
+            self.started()
         st, cls, cycles = self.wait_done()
         return cls, self.logits(n_out), cycles
 
@@ -268,6 +368,11 @@ def cmd_run(args, port):
     sim = hasattr(port, "busy_cycles")
     if sim:
         port.busy_cycles()
+    # The simulated board is slow enough for its busy pin to be seen high
+    # through the bridge; on the real one the run is over before the answer.
+    pins = []
+    if isinstance(getattr(port, "serial", None), SimSerial):
+        chip.started = lambda: pins.append(port.busy_pin())
     for i in range(n):
         cls, logits, cycles = chip.infer(images[i * in_words:(i + 1) * in_words],
                                          n_layers, n_out, pos[i])
@@ -280,11 +385,20 @@ def cmd_run(args, port):
                 errors += 1
                 if errors < 10:
                     print(f"MISMATCH input {i} logit {k}: chip {a}  golden {b}")
+        if pins and (not pins.pop() and cycles > 500 or port.busy_pin()):
+            errors += 1
+            print(f"MISMATCH input {i}: the busy pin through the bridge")
         if sim:
             seen = port.busy_cycles()
             if seen != cycles:
                 errors += 1
                 print(f"MISMATCH input {i} cycles: status {cycles}  busy pin {seen}")
+    if n and hasattr(port, "reset"):
+        port.reset()                   # the last run's done bit must go
+        st = chip.status()[0]
+        if st:
+            errors += 1
+            print(f"MISMATCH status {st:02x} after a reset")
     print(f"network           : {mem} ({n_layers} layers, {chip.lanes} lanes)")
     print(f"inputs run        : {n}")
     print(f"logits checked    : {n * n_out}")
@@ -318,25 +432,50 @@ def cmd_frames(args, port):
     return 0
 
 
+def open_port(args):
+    if args.sim:
+        return SimChip(args.sim, args.spi_half, args.vcd)
+    if args.board_sim:
+        return UartBridge(SimSerial(args.board_sim, args.vcd))
+    if args.port:
+        import serial                  # pyserial; only needed with a board
+        port = serial.Serial(args.port, args.baud, timeout=args.timeout)
+        port.reset_input_buffer()
+        return UartBridge(port)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["run", "frames"])
+    ap.add_argument("command", choices=["run", "frames", "ping"])
     ap.add_argument("--mem", type=Path, default=Path("build/cnn"), help="the compiled network")
     ap.add_argument("--n", type=int, default=10, help="inputs to run")
     ap.add_argument("--sim", type=Path, help="tb_spi_bridge compiled by iverilog (a .vvp)")
+    ap.add_argument("--board-sim", type=Path, help="tb_chip_board compiled by iverilog")
+    ap.add_argument("--port", help="the board's serial port")
+    ap.add_argument("--baud", type=int, default=3_000_000)
+    ap.add_argument("--timeout", type=float, default=2.0, help="serial port: seconds for an answer")
     ap.add_argument("--spi-half", type=int, default=4,
-                    help="simulation: half an SPI clock period in clk periods")
+                    help="--sim: half an SPI clock period in clk periods")
     ap.add_argument("--chunk", type=int, default=4096, help="most data bytes in one WRITE")
     ap.add_argument("--polls", type=int, default=20000,
                     help="most STATUS commands to wait for a run (8 bytes each)")
-    ap.add_argument("--vcd", action="store_true", help="simulation: dump build/tb_spi_bridge.vcd")
+    ap.add_argument("--vcd", action="store_true", help="simulations: dump a .vcd in build/")
     args = ap.parse_args()
     if args.command == "frames":
         return cmd_frames(args, Recorder())
-    if not args.sim:
-        ap.error("run needs a transport: --sim <vvp> is the only one there is")
-    port = SimChip(args.sim, args.spi_half, args.vcd)
+    port = open_port(args)
+    if port is None:
+        ap.error("this needs a chip: --sim <vvp>, --board-sim <vvp> or --port <device>")
     try:
+        if args.command == "ping":
+            if not hasattr(port, "ping"):
+                ap.error("ping is the bridge's: --port or --board-sim")
+            bad = port.check()
+            print("ping:", "ok" if not bad else "FAILED: " + ", ".join(bad))
+            return 0 if not bad else 1
+        if hasattr(port, "reset"):
+            port.reset()               # a chip that is in the middle of a run
         return cmd_run(args, port)
     except HostError as e:
         print(f"error: {e}")

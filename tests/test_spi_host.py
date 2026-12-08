@@ -77,23 +77,24 @@ def test_run_and_answers():
     assert port.sent == [bytes([2, 0xa5, 0x02, 33])]
 
     class Answers(sh.Recorder):
-        def xfer(self, tx):
-            self.sent.append(bytes(tx))
+        def xfer(self, tx, nread=0):
+            self.sent.append((bytes(tx), nread))
             if tx[0] == sh.C_STATUS:
-                return bytes([0, 2, 0x34, 0xf2, 0x78, 0x56, 0x34, 0x12])
-            return bytes(3) + bytes([0xfe, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x40])
+                return bytes([2, 0x34, 0xf2, 0x78, 0x56, 0x34, 0x12])
+            return bytes([0xfe, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x40])
 
     chip = sh.Chip(Answers())
     assert chip.status() == (2, 0x234, 0x12345678)
+    assert chip.port.sent[-1] == (bytes([3]), 7)
     assert chip.logits(2, addr=0x105) == [-2, 1 << 30]
-    assert chip.port.sent[-1][:3] == bytes([4, 0x05, 0x01]) and len(chip.port.sent[-1]) == 11
+    assert chip.port.sent[-1] == (bytes([4, 0x05, 0x01]), 8)
 
 
 def test_wait_gives_up():
     class Busy(sh.Recorder):
-        def xfer(self, tx):
+        def xfer(self, tx, nread=0):
             self.sent.append(bytes(tx))
-            return bytes([0, 1]) + bytes(6)
+            return bytes([1]) + bytes(6)
 
     chip = sh.Chip(Busy(), polls=5)
     try:
@@ -102,6 +103,46 @@ def test_wait_gives_up():
         assert len(chip.port.sent) == 5
         return
     assert False, "a run that never ends must be given up"
+
+
+class Wire:
+    """A serial port that keeps what is written and answers from a list."""
+
+    def __init__(self, answers=b""):
+        self.out, self.answers = b"", answers
+
+    def write(self, data):
+        self.out += bytes(data)
+
+    def read(self, n):
+        got, self.answers = self.answers[:n], self.answers[n:]
+        return got
+
+
+def test_bridge_frames():
+    """The UART bridge's frames (fpga/uart_spi.sv), lengths past a byte."""
+    wire = Wire(bytes([0x11, 0x22, 0x33]))
+    port = sh.UartBridge(wire)
+    assert port.xfer(bytes([4, 5, 1]), 3) == bytes([0x11, 0x22, 0x33])
+    assert wire.out == b"X" + bytes([3, 0, 3, 0, 4, 5, 1])
+    wire.out = b""
+    assert port.xfer(bytes(300)) == b""
+    assert wire.out == b"X" + bytes([0x2c, 0x01, 0, 0]) + bytes(300)
+    wire.out, wire.answers = b"", bytes(0x1234)
+    assert len(port.xfer(bytes([3]), 0x1234)) == 0x1234
+    assert wire.out == b"X" + bytes([1, 0, 0x34, 0x12, 3])
+    # an answer that stops short is an error, not a short result
+    wire.answers = bytes(2)
+    try:
+        port.xfer(bytes([3]), 7)
+    except sh.HostError:
+        pass
+    else:
+        assert False, "a short answer must be refused"
+    wire.out, wire.answers = b"", b"K" + bytes([1]) + b"K"
+    assert port.ping() and port.busy_pin()
+    port.reset()
+    assert wire.out == b"PBR"
 
 
 if __name__ == "__main__":
