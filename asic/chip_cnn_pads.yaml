@@ -1,0 +1,183 @@
+# LibreLane configuration for chip_pads sized to the MNIST CNN (build/cnn):
+# chip_top's layout of asic/chip_cnn.yaml inside a ring of pads. asic/chip.sh
+# with PADS=1 copies this file next to the netlist that asic/pads_prep.sh
+# wrote and runs the flow there. Everything about the core is as in
+# chip_cnn.yaml, where the reasons are; its floorplan is moved by
+# (270.48, 272), a whole number of placement sites, so the core is where
+# that file's die was.
+# The flow is LibreLane's Chip (Classic, with a pad ring after the
+# floorplan, no pin placement, and steps for a seal ring, fill and density
+# that do nothing for this PDK), with the second antenna repair of
+# chip_cnn.yaml.
+meta:
+  version: 2
+  flow: Chip
+  substituting_steps:
+    "+OpenROAD.ResizerTimingPostGRT": OpenROAD.RepairAntennas
+
+DESIGN_NAME: chip_pads
+VERILOG_FILES: dir::chip_pads_syn.v
+SYNTH_ELABORATE_ONLY: true
+CLOCK_PORT: clk_pad
+# the inputs are not timed against clk (see the file)
+PNR_SDC_FILE: dir::chip_pads.sdc
+SIGNOFF_SDC_FILE: dir::chip_pads.sdc
+RUN_LINTER: false
+# The layout KLayout writes is the one checked. Magic's, read back from the
+# macros' GDS, has several top cells (it does not know some of the SRAM
+# cells' layers), and KLayout's DRC and rendering stop at that.
+PRIMARY_GDSII_STREAMOUT_TOOL: klayout
+
+# Floorplan (um). From the die's edge inwards: the pads (198 deep, the
+# signal pads 211), 31 um for the wires out of them, the core ring (two
+# rings of 10 um), and the core, which is chip_cnn.yaml's die less its
+# margins. The macros are where they were, seen from the core.
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 2831, 2524]
+CORE_AREA: [276.0, 282.88, 2554.84, 2238.56]
+PL_TARGET_DENSITY_PCT: 40
+
+VDD_NETS: [vccd1]
+GND_NETS: [vssd1]
+PDN_MACRO_CONNECTIONS: ["u_.* vccd1 vssd1 vccd1 vssd1"]
+
+MACROS:
+  sky130_sram_2kbyte_1rw1r_32x512_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef]
+    vh: [dir::macros/sky130_sram_2kbyte_1rw1r_32x512_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib]
+    instances:
+      u_wmem_r0_c0: {location: [330.48, 332.00], orientation: FS}
+      u_wmem_r0_c1: {location: [1073.48, 332.00], orientation: FS}
+      u_wmem_r1_c0: {location: [1816.48, 332.00], orientation: FS}
+      u_wmem_r1_c1: {location: [330.48, 832.00], orientation: FS}
+  sky130_sram_1kbyte_1rw1r_32x256_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef]
+    vh: [dir::macros/sky130_sram_1kbyte_1rw1r_32x256_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib]
+    instances:
+      u_bmem_r0_c0: {location: [2020.48, 832.00], orientation: N}
+      u_bmem_r0_c1: {location: [2020.48, 1312.00], orientation: N}
+      u_bufa_r0_c0: {location: [330.48, 1794.00], orientation: N}
+      u_bufa_r0_c1: {location: [905.48, 1794.00], orientation: N}
+      u_bufb_r0_c0: {location: [1480.48, 1794.00], orientation: N}
+      u_bufb_r0_c1: {location: [2020.48, 1794.00], orientation: N}
+
+# Antenna repair: with the defaults (3 iterations, 10% margin) two nets were
+# left over the limit after detailed routing; and with these alone one net
+# of chip_top stayed at 1.88 times the limit through all ten iterations,
+# each of which gave it one more diode. So nets longer than 400 um get a
+# diode at every input before routing (at 200 um that is 18,500 diodes
+# instead of 6,100, for the same result).
+GRT_ANTENNA_REPAIR_ITERS: 10
+GRT_ANTENNA_REPAIR_MARGIN: 20
+DRT_ANTENNA_REPAIR_ITERS: 10
+DRT_ANTENNA_REPAIR_MARGIN: 20
+RUN_HEURISTIC_DIODE_INSERTION: true
+HEURISTIC_ANTENNA_THRESHOLD: 400
+
+# Hold repair's margins, over the defaults (0.1 and 0.05 ns): with 0.1 after
+# global routing the routed layout's worst hold slack was 6 ps (a flip-flop
+# into a macro of buffer A, fast corner), a tenth of a nanosecond less than
+# the repair saw. With 0.2 it is 0.17 ns.
+PL_RESIZER_HOLD_SLACK_MARGIN: 0.15
+GRT_RESIZER_HOLD_SLACK_MARGIN: 0.2
+
+# Timing and slew are repaired once more after global routing, with its
+# wires: before it they are estimated from the placement, and at the slow
+# corner the routed layout was 3.7 ns slower than that estimate said.
+RUN_POST_GRT_DESIGN_REPAIR: true
+RUN_POST_GRT_RESIZER_TIMING: true
+# Even then the routed layout's slow corner is 2.6 to 2.9 ns slower than
+# the repair's own estimate, so the repair is asked for that much slack and
+# more. It can reach about 8.3 ns by its estimate (asked for 7, at a 10 ns
+# clock, it ran for an hour without ending), which is why the clock is
+# 12.5 ns (asic/chip.sh): at 12 ns with 3.2 here, one run met timing by
+# 0.22 ns and the next missed by 0.15 ns on one path.
+PL_RESIZER_SETUP_SLACK_MARGIN: 3.7
+GRT_RESIZER_SETUP_SLACK_MARGIN: 3.7
+
+# ---------------------------------------------------------------- the pads
+# asic/pad_cfg.tcl places them: "<instance> <um along the side>", from the
+# left or from the bottom. A vccd or vssd pad is centred on a stripe of the
+# power grid of its own net, so that the stripe runs between the pad's two
+# metal 3 pins and not over one (asic/pdn_cfg.tcl, which fails the step
+# otherwise). The stripes are 153.6 um apart from x = 292.32 (vccd1) and
+# 295.62 (vssd1), and 153.18 um apart from y = 299.53 and 302.83; a pad's
+# centre is 37.5 um from its edge. conn_* are the fillers that join VCCHIB
+# to vccd and VSWITCH to vddio.
+# The clock's pad is in the middle of its side: its net goes to the roots
+# of the clock trees in the middle of the core, with nothing in between.
+PAD_CFG: dir::pad_cfg.tcl
+PAD_SOUTH: [io_rst_n 400, conn_s 700, pwr_vccd_s 869, pwr_vssd_s 1180, io_clk 1330, pwr_vddio_s 1500, pwr_vssio_s 1900]
+PAD_EAST: [io_busy 500, conn_e 700, pwr_vdda_e 900, pwr_vssa_e 1100, pwr_vccd_e 1641, pwr_vssd_e 1950]
+PAD_NORTH: [conn_n 400, pwr_vddio_n 700, pwr_vssio_n 1000, pwr_vccd_n 1791, pwr_vssd_n 2101]
+PAD_WEST: [io_sclk 500, io_cs_n 700, io_mosi 900, io_miso 1100, conn_w 1300, pwr_vccd_w 1487, pwr_vssd_w 1797]
+# The PDK's LibreLane configuration names no pad library, so everything
+# about it is here. asic/pads_prep.sh writes the files under pads/.
+PAD_LEFS:
+  - dir::pads/sky130_ef_io.lef
+  - pdk_dir::libs.ref/sky130_fd_io/lef/sky130_fd_io.lef
+PAD_GDS: [dir::pads/pads.gds]
+PAD_VERILOG_MODELS: [dir::pads/pads_bb.v]
+PAD_LIBS:
+  "*_tt_025C_1v80": [pdk_dir::libs.ref/sky130_fd_io/lib/sky130_ef_io__gpiov2_pad_wrapped_tt_tt_025C_1v80_3v30.lib, dir::pads_supply.lib]
+  "*_ss_100C_1v60": [pdk_dir::libs.ref/sky130_fd_io/lib/sky130_ef_io__gpiov2_pad_wrapped_ss_ss_100C_1v60_3v00.lib, dir::pads_supply.lib]
+  "*_ff_n40C_1v95": [pdk_dir::libs.ref/sky130_fd_io/lib/sky130_ef_io__gpiov2_pad_wrapped_ff_ff_n40C_1v95_5v50.lib, dir::pads_supply.lib]
+PAD_CORNER: [sky130_ef_io__corner_pad]
+PAD_FILLERS: [sky130_ef_io__com_bus_slice_20um, sky130_ef_io__com_bus_slice_10um, sky130_ef_io__com_bus_slice_5um, sky130_ef_io__com_bus_slice_1um]
+# the pads' LEF has no site: a row of 1 um steps, and the corner's size
+PAD_SITE_NAME: IOSITE
+PAD_CORNER_SITE_NAME: IOCORNER
+PAD_FAKE_SITES:
+  IOSITE: [1, 200]
+  IOCORNER: [200, 204]
+# the design's ports are the bond pads
+PAD_PLACE_IO_TERMINALS:
+  - sky130_ef_io__gpiov2_pad_wrapped/PAD
+  - sky130_ef_io__vccd_lvc_clamped_pad/VCCD_PAD
+  - sky130_ef_io__vssd_lvc_clamped_pad/VSSD_PAD
+  - sky130_ef_io__vddio_hvc_clamped_pad/VDDIO_PAD
+  - sky130_ef_io__vssio_hvc_clamped_pad/VSSIO_PAD
+  - sky130_ef_io__vdda_hvc_clamped_pad/VDDA_PAD
+  - sky130_ef_io__vssa_hvc_clamped_pad/VSSA_PAD
+# Magic's DRC takes the pads as black boxes (asic/pads_prep.sh)
+MAGIC_DRC_MAGLEFS:
+  - dir::pads/maglef/sky130_ef_io__gpiov2_pad_wrapped.mag
+  - dir::pads/maglef/sky130_ef_io__vccd_lvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__vssd_lvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__vddio_hvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__vssio_hvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__vdda_hvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__vssa_hvc_clamped_pad.mag
+  - dir::pads/maglef/sky130_ef_io__corner_pad.mag
+  - dir::pads/maglef/sky130_ef_io__com_bus_slice_20um.mag
+  - dir::pads/maglef/sky130_ef_io__com_bus_slice_10um.mag
+  - dir::pads/maglef/sky130_ef_io__com_bus_slice_5um.mag
+  - dir::pads/maglef/sky130_ef_io__com_bus_slice_1um.mag
+  - dir::pads/maglef/sky130_ef_io__connect_vcchib_vccd_and_vswitch_vddio_slice_20um.mag
+
+# A ring round the core carries the supply from the pads to the grid's
+# stripes: 10 um wide (the default, 1.6 um, is a stripe's width, and a
+# quarter of the chip's current enters at each pad), joined to the vccd and
+# vssd pads by asic/pdn_cfg.tcl.
+PDN_CFG: dir::pdn_cfg.tcl
+PDN_CORE_RING: true
+PDN_CORE_RING_CONNECT_TO_PADS: true
+PDN_CORE_RING_VWIDTH: 10
+PDN_CORE_RING_HWIDTH: 10
+
+# Nothing may be put between a bond pad and its pad cell, or on the two
+# nets each pad ties its own enable pins with, which are in the pads'
+# supply (asic/chip_pads.sv).
+DESIGN_REPAIR_BUFFER_INPUT_PORTS: false
+DESIGN_REPAIR_BUFFER_OUTPUT_PORTS: false
+RSZ_DONT_TOUCH_RX: "^io_[a-z_]+_(hi|lo)$|_pad$"
+
+# One corner at a time in the timing analyses: nine at once were killed for
+# memory in an 8 GB Docker VM, with nothing else running in it.
+STA_THREADS: 1

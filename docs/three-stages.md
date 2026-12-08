@@ -11,7 +11,7 @@ numbers to justify it.
 |---|---|---|---|
 | 1. RTL + simulation | A design in Verilog that runs inference in a simulator | Free, open tools | Done |
 | 2. FPGA | The same design running on real hardware | A development board | Runs on a Tang Nano 20K, bit-exact against the golden model |
-| 3. ASIC tapeout | An actual chip | From thousands of dollars upward | Started: the logic alone is placed and routed on SKY130; no memories, no pads, nothing manufactured |
+| 3. ASIC tapeout | An actual chip | From thousands of dollars upward | Started: the logic, the memories of one small network and a ring of pads are placed, routed and checked as one layout on SKY130; nothing manufactured |
 
 ## Stage 1: RTL and simulation
 
@@ -107,8 +107,10 @@ a 12.5 ns clock (80 MHz) is met there at every corner, and the longest
 path is 6.25 ns at the typical corner. The memories' data comes
 half a period late, so each has a register behind it, and the logic sets
 the clock. A host loads that layout and reads its results over SPI: it has
-seven signal pins, where the accelerator's own ports would be 649. The
-pads and everything about manufacturing are not started. See the
+seven signal pins, where the accelerator's own ports would be 649. With
+a ring of the PDK's pads round it (21 pads, 7.145 mm²) it passes the same
+checks and meets the same clock at every corner. Everything about
+manufacturing is not started. See the
 [README](../README.md#physical-design-stage-3-a-first-step).
 
 ## What a useful AI chip needs beyond the datapath

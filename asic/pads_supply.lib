@@ -1,0 +1,65 @@
+/* The supply pads, for tools that take their cells from Liberty files: the
+   PDK has timing libraries for the signal pad only. No timing: a supply pad
+   has one pin, its bond pad. */
+library (suanpan_supply_pads) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit (1, pf);
+  pulling_resistance_unit : "1kohm";
+  leakage_power_unit : "1nW";
+  nom_process : 1.0;
+  nom_temperature : 25.0;
+  nom_voltage : 1.8;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_upper_threshold_pct_fall : 80;
+  cell (sky130_ef_io__vccd_lvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VCCD_PAD) { direction : inout; capacitance : 0; }
+  }
+  cell (sky130_ef_io__vssd_lvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VSSD_PAD) { direction : inout; capacitance : 0; }
+  }
+  cell (sky130_ef_io__vddio_hvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VDDIO_PAD) { direction : inout; capacitance : 0; }
+  }
+  cell (sky130_ef_io__vssio_hvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VSSIO_PAD) { direction : inout; capacitance : 0; }
+  }
+  cell (sky130_ef_io__vdda_hvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VDDA_PAD) { direction : inout; capacitance : 0; }
+  }
+  cell (sky130_ef_io__vssa_hvc_clamped_pad) {
+    area : 0;
+    dont_touch : true;
+    dont_use : true;
+    pad_cell : true;
+    pin (VSSA_PAD) { direction : inout; capacitance : 0; }
+  }
+}

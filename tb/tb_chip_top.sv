@@ -6,7 +6,9 @@
 // During the first run it also sends a RUN and a WRITE, which a busy chip
 // ignores.
 // The network's net_params.vh must be on the include path (the chip is built
-// for it); with -DGATE the chip is a netlist, without parameters.
+// for it); with -DGATE the chip is a netlist, without parameters; with
+// -DPADS it is chip_pads (asic/chip_pads.sv), chip_top in its ring of pads
+// on the PDK's models, and the testbench also holds the supply pads.
 //   +MEM=<dir>      the network (default build/cnn)
 //   +N=<count>      inputs to run (default 10)
 //   +SPI_HALF=<n>   half an SPI clock period in clk periods (default 4, the
@@ -25,7 +27,21 @@ module tb_chip_top;
     logic sclk = 0, cs_n = 1, mosi = 0;
     logic miso, busy;
 
-`ifdef GATE
+`ifdef PADS
+    // a pad is an inout; the supplies: 1.8 V for the core, 3.3 V for the pads
+    wire    clk_pad = clk, rst_n_pad = rst_n, sclk_pad = sclk, cs_n_pad = cs_n, mosi_pad = mosi;
+    wire    miso_pad, busy_pad;
+    assign  miso = miso_pad;
+    assign  busy = busy_pad;
+    supply1 v18, v33;
+    supply0 gnd;
+    chip_pads dut (
+        .clk_pad, .rst_n_pad, .sclk_pad, .cs_n_pad, .mosi_pad, .miso_pad, .busy_pad,
+        .vccd_w(v18), .vccd_s(v18), .vccd_e(v18), .vccd_n(v18),
+        .vssd_w(gnd), .vssd_s(gnd), .vssd_e(gnd), .vssd_n(gnd),
+        .vddio_s(v33), .vddio_n(v33), .vssio_s(gnd), .vssio_n(gnd), .vdda_e(v33), .vssa_e(gnd)
+    );
+`elsif GATE
     chip_top dut (.clk, .rst_n, .sclk, .cs_n, .mosi, .miso, .busy);
 `else
     chip_top #(.P(P)) dut (.clk, .rst_n, .sclk, .cs_n, .mosi, .miso, .busy);

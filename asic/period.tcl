@@ -15,6 +15,13 @@ foreach {c lib} {tt tt_025C_1v80 ss ss_100C_1v60 ff ff_n40C_1v95} {
         read_liberty -corner $c $m
     }
 }
+# chip_pads: the pads' models too (the clock comes in through one)
+if { $design eq "chip_pads" } {
+    foreach {c lib} {tt tt_tt_025C_1v80_3v30 ss ss_ss_100C_1v60_3v00 ff ff_ff_n40C_1v95_5v50} {
+        read_liberty -corner $c $pdk/libs.ref/sky130_fd_io/lib/sky130_ef_io__gpiov2_pad_wrapped_$lib.lib
+        read_liberty -corner $c /asic/pads_supply.lib
+    }
+}
 read_db /final/odb/$design.odb
 read_sdc /final/sdc/$design.sdc
 foreach c {tt ss ff} { read_spef -corner $c /final/spef/nom/$design.nom.spef }
@@ -22,7 +29,7 @@ foreach c {tt ss ff} { read_spef -corner $c /final/spef/nom/$design.nom.spef }
 set clk [get_clocks clk]
 set T [get_property $clk period]
 set ins {}
-foreach p [all_inputs] { if {[get_property $p name] ne "clk"} { lappend ins $p } }
+foreach p [all_inputs] { if {[lsearch {clk clk_pad} [get_property $p name]] < 0} { lappend ins $p } }
 set_false_path -from $ins
 set_false_path -to [all_outputs]
 

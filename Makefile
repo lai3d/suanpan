@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -167,6 +167,37 @@ chip-prep:
 
 chip:
 	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) asic/chip.sh
+
+# chip_top in its ring of pads (asic/chip_pads.sv, the PDK's sky130_fd_io
+# cells): `chip-pads-sim` runs tb_chip_top through the pads' models (Icarus,
+# with the PDK in ~/.ciel: not in CI; chip_top with its default 8 lanes, so
+# a network compiled for 8), `chip-pads` lays it out
+# (asic/chip_cnn_pads.yaml, build/chip/runs/pads; an hour and a half).
+SKY130_IO_V ?= $(firstword $(wildcard $(HOME)/.ciel/ciel/sky130/versions/*/sky130A/libs.ref/sky130_fd_io/verilog))
+PAD_MODELS   = $(SKY130_IO_V)/sky130_fd_io.v $(SKY130_IO_V)/sky130_ef_io.v $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v
+chip-pads-sim: $(CHIP_NET)/weights.hex
+	@test -n "$(SKY130_IO_V)" || (echo "no SKY130 pad models: run make chip once, or set SKY130_IO_V"; exit 1)
+	@mkdir -p $(CHIP_OUT)
+	iverilog -g2012 -DPADS -DPADS_POWER -DUSE_POWER_PINS -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_pads.vvp \
+	    rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv asic/chip_pads.sv $(PAD_MODELS) \
+	    $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_pads.vvp +MEM=$(CHIP_NET) +N=$(N) +SPI_HALF=$(SPI_HALF) | grep -v -e '^ *$$' -e 'top_vrefcapv2' -e '^ *100$$' | tee $(CHIP_OUT)/pads_sim.log
+	@grep -q "RESULT: PASS" $(CHIP_OUT)/pads_sim.log
+
+chip-pads:
+	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) PADS=1 asic/chip.sh
+
+# tb_chip_top on the routed netlist of chip_pads, through the pads' models:
+# the netlist with supplies (final/pnl), since the pads' models need theirs
+# connected, and so every cell and macro model has its supply pins too.
+CHIP_PADS_NL ?= $(CHIP_OUT)/runs/pads/final/pnl/chip_pads.pnl.v
+chip-pads-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
+	@test -n "$(SKY130_IO_V)" || (echo "no SKY130 pad models: run make chip once, or set SKY130_IO_V"; exit 1)
+	iverilog -g2012 -DPADS -DGATE -DUSE_POWER_PINS -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_pads_gl.vvp \
+	    asic/pads_sim.v $(SRAM_MODELS) $(PAD_MODELS) \
+	    $(CHIP_PADS_NL) $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_pads_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | grep -v -e '^ *$$' -e 'top_vrefcapv2' -e '^ *100$$' | tee $(CHIP_OUT)/pads_gatesim.log
+	@grep -q "RESULT: PASS" $(CHIP_OUT)/pads_gatesim.log
 
 chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
