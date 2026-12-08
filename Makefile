@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -224,6 +224,13 @@ chip-pads-sim: $(CHIP_NET)/weights.hex
 
 chip-pads:
 	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) PADS=1 asic/chip.sh
+
+# A seal ring and fill for the layout `chip-pads` left, with the PDK's
+# generators, and the checks of the finished die (asic/finish.sh; about 35
+# minutes; exits non-zero if a check finds anything, as the density check
+# does) -> build/chip/finish/chip_die.gds
+chip-finish:
+	asic/finish.sh
 
 # tb_chip_top on the routed netlist of chip_pads, through the pads' models:
 # the netlist with supplies (final/pnl), since the pads' models need theirs
