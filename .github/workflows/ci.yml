@@ -483,3 +483,10 @@ jobs:
           done
           make chip-host-sim PY=python CHIP_NET=build/lmtest N=20 SPI_HALF=7
           make chip-host-sim PY=python CHIP_NET=build/vittest N=2 HOST_FLAGS="--chunk 100"
+
+      - name: The chip on the board behind its UART to SPI bridge, in simulation (Icarus)
+        run: |
+          for t in normtest vittest w4test; do
+            make chip-board-sim PY=python CHIP_NET=build/$t N=3
+          done
+          make chip-board-sim PY=python CHIP_NET=build/lmtest N=20

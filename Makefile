@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-host-sim test-spi-host clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -70,6 +70,7 @@ lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
+	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module uart_spi fpga/uart.sv fpga/uart_spi.sv
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
 PERIOD ?= 10000
@@ -170,6 +171,30 @@ chip-host-sim: $(CHIP_NET)/weights.hex
 	iverilog -g2012 -I$(CHIP_NET) -o $(CHIP_OUT)/tb_spi.vvp rtl/sram_sp.sv \
 	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv tb/tb_spi_bridge.sv 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	$(PY) tools/spi_host.py --sim $(CHIP_OUT)/tb_spi.vvp --mem $(CHIP_NET) --n $(N) --spi-half $(SPI_HALF) $(HOST_FLAGS) run
+
+# chip_top on the Tang Nano 20K behind a UART to SPI bridge
+# (fpga/tangnano20k/chip_board.sv), with tools/spi_host.py as the host:
+# `chip-board-sim` in simulation (the program's serial port is the
+# simulation), `chip-board` builds the bitstream (OSS CAD Suite),
+# `chip-board-load` puts it on the board; then
+#   $(PY) tools/spi_host.py --port <serial device> --mem $(CHIP_NET) run
+# 27 MHz: at 54 the build passes or fails with the placement (the reset is
+# timed through the chip's synchronizer), and the serial port sets the rate
+# anyway.
+CHIP_FREQ ?= 27
+CHIP_BOARD_RTL = rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv \
+                 fpga/uart.sv fpga/uart_spi.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/chip_board.sv
+chip-board-sim: $(CHIP_NET)/weights.hex
+	@mkdir -p $(CHIP_OUT)
+	iverilog -g2012 -DCLK_MHZ=$(CHIP_FREQ) -I$(CHIP_NET) -o $(CHIP_OUT)/tb_board.vvp $(CHIP_BOARD_RTL) tb/tb_chip_board.sv 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	$(PY) tools/spi_host.py --board-sim $(CHIP_OUT)/tb_board.vvp ping
+	$(PY) tools/spi_host.py --board-sim $(CHIP_OUT)/tb_board.vvp --mem $(CHIP_NET) --n $(N) $(HOST_FLAGS) run
+
+chip-board: $(CHIP_NET)/weights.hex
+	NET=$(CHIP_NET) FREQ=$(CHIP_FREQ) fpga/tangnano20k/build_chip.sh
+
+chip-board-load:
+	openFPGALoader -b tangnano20k build/fpga-chip/chip_board.fs
 
 # The program's framing without a chip or a simulation.
 test-spi-host:

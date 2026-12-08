@@ -576,7 +576,8 @@ python asic/sram_plan.py --net build/charlm --ring   # 权重放在片外
 它说明了什么：
 
 - **七个引脚，而不是 649 个。** 之前做版图的那个模块以 `nn_accel` 的端口为引脚，其中包括层配置表 320 位的字。SPI 从机（模式 0，高位在前，三个输入由芯片的时钟采样，所以 SPI 时钟最高是它的八分之一）接受四条命令：WRITE（一个存储器、一个地址，然后是若干个字，每个字在最后一个字节到齐时写入：权重、参数、激活函数表、四个缓冲、层配置表；输入和别的缓冲没有区别）、RUN（`tok_pos`、层数）、STATUS（busy、已完成、类别、这次运行用的周期数）和 LOGITS（从某个地址开始，每个四字节，来自一个保存上一次运行结果的存储器）。它多用 786 个触发器，其中 320 个是接收一个字用的寄存器，320 个是那十个 logit。`make chip-top-sim CHIP_NET=build/<network>` 可以让任何编译好的网络在 RTL 里这样运行（CI 里跑六个回归网络，其中一个还以 32 条通道运行）；故意放进去的 36 处错误有 33 处失败，另外三处需要输出超过 256 个或 `tok_pos` 达到 256 的网络才能区分。
-- **主机程序在仿真的芯片上测试过。** `tools/spi_host.py` 是这四条命令的另一端：它装入一个编译好的网络，运行它的测试输入，把每个 logit 和黄金模型比较；等待一次运行结束靠的是查询状态，所以它只需要四根 SPI 线，不需要 busy 引脚。没有芯片可连，它唯一的传输方式就是仿真：`make chip-host-sim` 在 Icarus 下启动 `chip_top`，SPI 引脚由程序通过一对命名管道送来的字节驱动（`tb/tb_spi_bridge.sv`），所以通过测试的就是将来驱动芯片的那个程序（CI 里跑五个回归网络）。故意放进这个程序的 23 处错误有 21 处在那里失败；另外两处（`tok_pos` 的高字节、不从地址 0 开始的常量张量）需要一个还没有人编译过的网络，它们在 `make test-spi-host` 里失败，那个测试不需要芯片，只检查发出的字节。面向真实硬件的传输方式只是一个类、一个方法，现在还没有。
+- **主机程序在仿真的芯片上测试过。** `tools/spi_host.py` 是这四条命令的另一端：它装入一个编译好的网络，运行它的测试输入，把每个 logit 和黄金模型比较；等待一次运行结束靠的是查询状态，所以它只需要四根 SPI 线，不需要 busy 引脚。没有芯片可连，它唯一的传输方式就是仿真：`make chip-host-sim` 在 Icarus 下启动 `chip_top`，SPI 引脚由程序通过一对命名管道送来的字节驱动（`tb/tb_spi_bridge.sv`），所以通过测试的就是将来驱动芯片的那个程序（CI 里跑五个回归网络）。故意放进这个程序的 23 处错误有 21 处在那里失败；另外两处（`tok_pos` 的高字节、不从地址 0 开始的常量张量）需要一个还没有人编译过的网络，它们在 `make test-spi-host` 里失败，那个测试不需要芯片，只检查发出的字节。
+- **同一个程序在板子上运行这个设计。** `make chip-board` 为 Tang Nano 20K 构建 `chip_top`：所有存储器都在块 RAM 里，没有任何预加载，它的七个引脚是内部连线，前面是一个 UART 转 SPI 的桥（`fpga/uart_spi.sv`，走板上的 USB 串口，3 Mbaud；一帧就是一条 SPI 命令）。之后 `tools/spi_host.py --port <设备> run` 通过那四条 SPI 命令装入网络并运行：MNIST 全部 10,000 张测试图得到黄金模型的 100,000 个 logit，每张 8,659 个周期，和仿真一样；四个回归网络（带 KV 缓存的解码器、小型视觉 Transformer、LayerNorm、4 位权重）各 200 个输入，结果也一致。CNN 用 8,444 个 LUT4（40%）和 12 个块 RAM。时钟是 27 MHz：在 54 MHz 下 CNN 时序通过，其他网络通过与否取决于布局，因为工具把桥的复位穿过芯片的复位同步器再进入每个触发器算作一条路径；而决定速度的本来就是串口（两种时钟下 10,000 张图都是三分钟，每张 1,635 个字节、经 USB 往返数次）。故意放进桥里的 23 处错误有 19 处在 `make chip-board-sim` 里失败，那是同一个设计的 RTL，程序的串口接在仿真的 UART 引脚上（CI 里跑四个回归网络）；另外四处只是把一个边沿挪动到芯片用自己的时钟采样 SPI 所留出的余量之内。这是 SPI 协议和它的主机程序在真实硬件上运行，不是芯片：逻辑是 FPGA 的，存储器是块 RAM，SPI 的线没有离开器件。Icarus 在综合后的网表上以内部错误停止，所以这个构建没有门级仿真。
 - **现在决定速度的是那几根线，不是运算。** 在最快的 SPI 时钟下，MNIST CNN 的 7,410 个字节要 474,000 个周期装入，只需一次；一张图是 1,572 个字节，送进去要 100,600 个周期，而计算只用 8,659 个周期，读回十个 logit 再用 2,750 个。这是四根线的代价，也是更宽或更快的接口能换回来的东西。
 - **布图规划取决于数据从哪里来。** 宏的写数据、读数据和大部分地址引脚都在它的下边缘。权重宏的这条边朝着芯片边缘时（数据来自那里的引脚时就是这样），全局布线以拥塞告终：每个宏有七十多条线网要绕过它，挤进 60 µm 宽的通道。把它们上下翻转（`asic/chip_cnn.yaml` 里的 `FS`），让引脚朝着单元，就能布通。
 
@@ -591,12 +592,15 @@ python asic/sram_plan.py --net build/charlm --ring   # 权重放在片外
 - **映射留下了 365 个没人读的单元，** 都是输入没有驱动的缓冲器，位置在宏没用到的端口和没连接的数据位上；`asic/chip_prep.sh` 里加了一遍清理把它们去掉。
 - **天线修复用默认设置不够，而且不够了三次。** 三次迭代、10% 余量时，详细布线后还有两条线网超限（其中一条是限值的 3.3 倍）；对 649 个引脚的那个模块，十次、20% 就够了。换成 SPI 顶层之后，有一条线网在全部十次迭代里始终是限值的 1.88 倍，每次迭代只是给它再加一个二极管。在布线之前给所有长于 400 µm 的线网的每个输入放一个二极管，就没有超限的了，二极管是 6,105 个而不是大约 1,100 个。而全局布线之后的时序修复排在天线修复后面，还会加缓冲器：它加的一条线网超限（限值的 1.37 倍），直到在流程里它后面再加一次天线修复（`asic/chip_cnn.yaml`）。
 
-它不是什么：不是一颗芯片。这份版图没有焊盘（下一节的有）；宏的时序只有典型工艺角的；SPI 协议的主机程序只见过仿真，也没有板子；流程给出的功耗（12.5 ns 时 59 mW；649 个引脚的那个模块在 10 ns 时是 134 mW）来自假定的翻转率。
+它不是什么：不是一颗芯片。这份版图没有焊盘（下一节的有）；宏的时序只有典型工艺角的；SPI 协议和它的主机程序在一块 FPGA 上运行过，两者之间没有真正的线，芯片本身也没有板子；流程给出的功耗（12.5 ns 时 59 mW；649 个引脚的那个模块在 10 ns 时是 134 mW）来自假定的翻转率。
 
 ```bash
 make chip-sim N=20       # RTL 的 nn_chip，通过端口，用宏的模型
 make chip-top-sim N=10   # RTL 的 chip_top，一切通过 SPI（CHIP_MACROS=1：用宏的模型）
 make chip-host-sim N=10  # 同上，由 tools/spi_host.py 充当 SPI 主机
+make chip-board-sim N=10 # RTL 的 chip_top，前面是板上的 UART 转 SPI 桥
+make chip-board          # Tang Nano 20K 的比特流（OSS CAD Suite）
+make chip-board-load     # 之后：tools/spi_host.py --port <设备> --mem build/cnn run
 make chip-prep           # -> build/chip/chip_top_syn.v，单元和宏的实例
 make chip                # 布局、布线、检查：约一小时，6 GB
 asic/report.py build/chip/runs/run
@@ -688,7 +692,7 @@ make chip-pads-gatesim CHIP_N=2   # 布线后的网表，经过焊盘
 - `tb/tb_nn_accel.sv`：自检测试平台。
 - `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）。
 - `tools/host.py`：串口接口的主机端。
-- `tools/spi_host.py`：芯片 SPI 接口的主机端（目前只在仿真上运行）。
+- `tools/spi_host.py`：芯片 SPI 接口的主机端，可接仿真或板子（`fpga/uart_spi.sv` 是 UART 转 SPI 的桥；`fpga/tangnano20k/chip_board.sv` 是芯片顶层在板上的封装）。
 - `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果；`sram_sp_sky130.sv` 是用 PDK 的 SRAM 宏搭出来的存储器，`sram_plan.py` 列出宏和它们的面积；`nn_chip.sv`、`chip_top.sv`（包在它外面的 SPI 从机）、`chip_prep.sh`、`chip.sh` 和 `chip_cnn.yaml` 把逻辑和一个网络的宏放进同一份版图；`chip_pads.sv`、`pads_prep.sh`、`chip_cnn_pads.yaml`、`pad_cfg.tcl` 和 `pdn_cfg.tcl` 再给它加上一圈焊盘。
 - `tools/diagrams.py`：生成 `docs/img/` 里的框图，中英文各一套。
 - `gpu/`：显卡上的网络执行器（Vulkan）：`layer.comp` 每次 dispatch 执行一条层描述符，`suanpan_gpu.cpp` 读入存储镜像并比对每一个 logit。
