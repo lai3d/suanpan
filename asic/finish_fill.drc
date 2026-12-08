@@ -4,8 +4,8 @@
 # fill was moved a micron into the wiring passed it with no error. So this
 # checks, layer by layer, that no fill shape touches a drawn one or comes
 # nearer than the layer's own spacing, that fill shapes keep that spacing
-# among themselves, and that poly fill and diffusion fill make no
-# transistor with drawn or filled diffusion and poly.
+# among themselves, are as wide as the layer's rule, manhattan and on the grid, and that poly fill and
+# diffusion fill make no transistor with drawn or filled diffusion and poly.
 # Fill is datatype 99 of the layer; drawn is every other datatype that is
 # geometry of that layer (20 drawing, 16 pin, 13 resistor, 98).
 source($input, $top)
@@ -19,20 +19,20 @@ def drawn(layer, types)
 end
 
 metal = [20, 16, 13, 98]
-# name, GDS layer, drawn datatypes, spacing (um)
+# name, GDS layer, drawn datatypes, spacing, width (um)
 layers = [
-  ["fom",  65, [20, 44, 13, 98], 0.27],
-  ["poly", 66, [20, 16, 13, 98], 0.21],
-  ["li",   67, metal, 0.17],
-  ["met1", 68, metal, 0.14],
-  ["met2", 69, metal, 0.14],
-  ["met3", 70, metal, 0.30],
-  ["met4", 71, metal, 0.30],
-  ["met5", 72, metal, 1.60],
+  ["fom",  65, [20, 44, 13, 98], 0.27, 0.15],
+  ["poly", 66, [20, 16, 13, 98], 0.21, 0.15],
+  ["li",   67, metal, 0.17, 0.17],
+  ["met1", 68, metal, 0.14, 0.14],
+  ["met2", 69, metal, 0.14, 0.14],
+  ["met3", 70, metal, 0.30, 0.30],
+  ["met4", 71, metal, 0.30, 0.30],
+  ["met5", 72, metal, 1.60, 1.60],
 ]
 fills = {}
 draws = {}
-layers.each do |name, layer, types, space|
+layers.each do |name, layer, types, space, width|
   fill = input(layer, 99)
   draw = drawn(layer, types)
   fills[name] = fill
@@ -42,6 +42,9 @@ layers.each do |name, layer, types, space|
     "#{name}.near", "#{name} fill nearer than #{space} um to drawn #{name}")
   fill.space(space.um, euclidian).output(
     "#{name}.space", "#{name} fill shapes nearer than #{space} um to each other")
+  fill.width(width.um, euclidian).output("#{name}.width", "#{name} fill narrower than #{width} um")
+  fill.non_rectilinear.output("#{name}.angle", "#{name} fill with a slanted edge")
+  fill.ongrid(0.005).output("#{name}.grid", "#{name} fill off the 5 nm grid")
 end
 # poly over diffusion is a transistor (poly to diffusion: 0.075 um)
 (fills["poly"] & (draws["fom"] + fills["fom"])).output("poly.gate", "poly fill on diffusion")
@@ -50,3 +53,13 @@ fills["poly"].separation(draws["fom"] + fills["fom"], 0.075.um, euclidian).outpu
   "poly.fom", "poly fill nearer than 0.075 um to diffusion")
 fills["fom"].separation(draws["poly"], 0.075.um, euclidian).output(
   "fom.poly", "diffusion fill nearer than 0.075 um to drawn poly")
+# diffusion fill under an implant would be a diffusion of that kind, and
+# across the edge of an n-well it would join the well to the substrate
+# (n-well to diffusion outside it 0.34 um, enclosure inside it 0.18 um)
+nwell = input(64, 20)
+(fills["fom"] & (input(93, 44) + input(94, 20))).output("fom.implant", "diffusion fill under an implant")
+in_well = fills["fom"].inside(nwell)
+out_well = fills["fom"].outside(nwell)
+(fills["fom"] - in_well - out_well).output("fom.well", "diffusion fill across the edge of an n-well")
+out_well.separation(nwell, 0.34.um, euclidian).output("fom.nwell", "diffusion fill nearer than 0.34 um to an n-well")
+nwell.enclosing(in_well, 0.18.um, euclidian).output("fom.inwell", "diffusion fill nearer than 0.18 um to the edge of its n-well")
