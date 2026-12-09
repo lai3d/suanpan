@@ -1345,11 +1345,11 @@ it:
 |---|---|
 | Die | 2,831 × 2,524 µm = 7.145 mm² (the layout above was 4.534 mm²: the pads and the supply ring add 2.61 mm²) |
 | Pads | 21: 7 signal, 14 supply (the core's 1.8 V and its ground on each of the four sides, the pads' supply and ground twice, the analog pair once), with 4 corners and 411 fillers between them |
-| Cells | 74,168 without well taps and fill, 0.733 mm²: 5,688 flip-flops, 9,602 timing-repair buffers, 973 clock buffers, 4,860 antenna diodes |
+| Cells | 74,724 without well taps and fill, 0.736 mm²: 5,688 flip-flops, 10,178 timing-repair buffers, 973 clock buffers, 4,840 antenna diodes |
 | Wire | 3.12 m |
-| Clock | 12.5 ns (80 MHz) at the clock's bond pad, met at all nine corners: the worst setup slack is 0.61 ns (slow corner), the worst hold slack 0.15 ns (fast corner) |
-| Longest path, typical / slow / fast corner | 5.97 ns / 10.71 ns between flip-flops, 4.62 ns out of a memory |
-| Supply | the worst drop in the core's grid is 0.94 mV at the flow's 66.9 mW |
+| Clock | 12.5 ns (80 MHz) at the clock's bond pad, met at all nine corners: the worst setup slack is 0.63 ns (slow corner), the worst hold slack 0.15 ns (fast corner) |
+| Longest path, typical / slow / fast corner | 5.60 ns / 10.00 ns between flip-flops, 4.56 ns out of a memory |
+| Supply | the worst drop in the core's grid is 0.93 mV at the flow's 66.9 mW |
 | Checks | routing, Magic and KLayout design rules 0, layout versus netlist 0, XOR 0, antenna 0, illegal overlaps 0 |
 
 The routed netlist gives the golden logits on two images through the pads'
@@ -1450,15 +1450,15 @@ density is inside the checker's limits, over the whole die and in each of
 | Diffusion | 42.7% | 34.2% to 46.5% | 33% to 57% |
 | Local interconnect | 48.1% | 42.1% to 54.6% | 35% to 60% |
 | Metal 1 | 45.7% | 35.1% to 51.4% | 35% to 60% |
-| Metal 2 | 48.0% | 37.3% to 53.6% | 35% to 60% |
-| Metal 3 | 47.3% | 40.9% to 52.1% | 35% to 60% |
+| Metal 2 | 48.0% | 37.4% to 53.6% | 35% to 60% |
+| Metal 3 | 47.3% | 41.1% to 52.1% | 35% to 60% |
 | Metal 4 | 51.8% | 39.4% to 59.5% | 35% to 60% |
-| Metal 5 | 59.7% | 49.6% to 63.7% | 45% to 76% |
+| Metal 5 | 59.8% | 50.9% to 63.7% | 45% to 76% |
 
 The flow's extraction and timing steps, run again on the layout with all of
 that metal fill in it as grounded metal, still meet the 12.5 ns clock at
-all nine corners: the worst setup slack is 0.40 ns (0.61 without fill) and
-the worst hold slack 0.12 ns (0.15).
+all nine corners: the worst setup slack is 0.55 ns (0.63 without fill) and
+the worst hold slack 0.13 ns (0.15).
 
 With the generators as they are, 494 of those 7,656 windows were outside
 the limits. What it took:
@@ -1512,25 +1512,41 @@ the limits. What it took:
   are given as wires of the ground net. Fill is in fact connected to
   nothing, and a net's capacitance beside floating metal lies between that
   without the metal and that with it grounded: the flow's numbers are one
-  end and these the other. Wire capacitance went up by 9.5%, 12% and 17.5%
-  at the three extraction corners, and the worst setup slack, at the slow
-  corner with the widest wires, from +0.61 ns to -0.11 ns, three paths
-  short.
+  end and these the other. On the layout as it then was, wire capacitance
+  went up by 9.5%, 12% and 17.5% at the three extraction corners, and the
+  worst setup slack, at the slow corner with the widest wires, from
+  +0.61 ns to -0.11 ns, three paths short.
 - **So the nets with little slack get no fill beside them.**
   `asic/finish_trim.py` removes every piece of metal fill within 1 µm of a
   wire of such a net on its own layer, or within 0.5 µm on the layer above
   or below; whole pieces, so what is left keeps the fill's rules. With the
-  nets under 2 ns of slack (3,273 of them, 340 mm of wire) the slack was
-  +0.50 ns, and 104 density windows were under their limit again, 88 of
-  them on metal 2. With those under 1.5 ns (455 nets, 74 mm, 3.4% of the
-  gap-following fill on metal 2) both hold: +0.40 ns, and the densities of
-  the table above. Hold slack is 0.12 ns. Between flip-flops the typical
-  corner allows 6.24 ns with the fill (5.97 without) and the slow one
-  11.25 ns (10.71). The count of pins over the cells' slew limit at the
-  slow corner, 12,725 without fill, is 16,261 with it; the flow reports
-  those and does not stop for them.
+  nets under 2 ns of slack (3,273 of them, 340 mm of wire, on that same
+  earlier layout) the slack was +0.50 ns, and 104 density windows were
+  under their limit again, 88 of them on metal 2. With those under 1.5 ns
+  (453 nets, 76 mm, 3.3% of the gap-following fill on metal 2) both hold:
+  +0.55 ns, and the densities of the table above. Hold slack is 0.13 ns.
+  Between flip-flops the typical corner allows 5.78 ns with the fill
+  (5.60 without) and the slow one 10.33 ns (10.00).
+- **Edges slower than the cells were measured for.** The flow's limit for
+  an edge is 0.75 ns, a target of its own; the cell library's is 1.5 ns,
+  the last point of its tables, and a delay beyond it is extrapolated.
+  The flow reports pins over its limit and does not stop for them. The
+  repair after global routing reads all nine corners, but its wires are
+  the global router's: asked to stay 10% under 0.75 ns it found 237
+  nets, and the finished layout with its fill then had 16,261 pins over
+  0.75 ns at the slow corner and 636 over 1.5 ns, on 433 of that
+  corner's 2,000 worst setup paths (the one with the least slack had
+  0.69 ns; the worst path of all was not among them). Asked for 40%
+  (`GRT_DESIGN_REPAIR_MAX_SLEW_PCT`) it finds 4,995, the layout
+  ends with 576 more repair buffers, and the numbers are 14,333 and 408, on 86 of the 2,000 paths,
+  the least slack among them 0.85 ns; the worst setup slack went from
+  0.40 to 0.55 ns with it. Four of the 408 are the two output pads with
+  their 33 pF. Most of the rest are on long nets with antenna diodes and
+  on the memories' data inputs, loads that come after that repair; the
+  flow has no repair after detailed routing. At the typical corner 15
+  pins are over 1.5 ns, at the fast one none.
 - **What that timing does not say.** The capacitances are OpenRCX's, from
-  its tables of patterns; with the fill, 103 nets came out with less
+  its tables of patterns; with the fill, 421 nets came out with less
   capacitance than without, which grounded metal cannot do. Fill on
   diffusion and poly is not in it, the delay of a wire switching beside
   another is not in any of the flow's timing, and LVS is still that of the

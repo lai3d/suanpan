@@ -29,8 +29,9 @@ JOBS=${JOBS:-4}
 SLACK=${SLACK:-1.5}
 BASE=$(dirname $(dirname $RUN))
 R=/work/runs/$(basename $RUN)
-RCX=$(basename $RUN/*-openroad-rcx)
-STA=$(basename $RUN/*-openroad-stapostpnr)
+# the last of each: a run continued from a step has the earlier ones too
+RCX=$(cd $RUN && ls -d *-openroad-rcx | sort -n | tail -1)
+STA=$(cd $RUN && ls -d *-openroad-stapostpnr | sort -n | tail -1)
 [ -f $RUN/$RCX/config.json ] && [ -f $RUN/$STA/config.json ] || { echo "no extraction and timing steps in $RUN"; exit 1; }
 # the two steps check that everything the flow was given is still there
 for f in pads/sky130_ef_io.lef pads/pads.gds pads/pads_bb.v pads_supply.lib chip_pads.sdc; do
