@@ -97,6 +97,12 @@ GRT_RESIZER_HOLD_SLACK_MARGIN: 0.2
 # wires: before it they are estimated from the placement, and at the slow
 # corner the routed layout was 3.7 ns slower than that estimate said.
 RUN_POST_GRT_DESIGN_REPAIR: true
+# That repair works from the global router's wires too, and the extracted
+# layout's slews are far above its estimate: asked to stay 10% under the
+# 0.75 ns limit it found 237 nets, and the finished layout then had 636
+# pins above the cell library's own 1.5 ns at the slow corner. So it is
+# asked for 40% under the limit.
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 40
 RUN_POST_GRT_RESIZER_TIMING: true
 # Even then the routed layout's slow corner is 2.6 to 2.9 ns slower than
 # the repair's own estimate, so the repair is asked for that much slack and
