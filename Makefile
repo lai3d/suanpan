@@ -225,10 +225,10 @@ chip-pads-sim: $(CHIP_NET)/weights.hex
 chip-pads:
 	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) PADS=1 asic/chip.sh
 
-# A seal ring and fill for the layout `chip-pads` left, with the PDK's
-# generators, and the checks of the finished die (asic/finish.sh; about 35
-# minutes; exits non-zero if a check finds anything, as the density check
-# does) -> build/chip/finish/chip_die.gds
+# A seal ring and fill for the layout `chip-pads` left (the PDK's
+# generators and asic/finish_fill2.py), and the checks of the finished die
+# (asic/finish.sh; about 35 minutes; exits non-zero if a check finds
+# anything) -> build/chip/finish/chip_die.gds
 chip-finish:
 	asic/finish.sh
 

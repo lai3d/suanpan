@@ -1434,41 +1434,81 @@ What it took, and what it shows:
   gone without a message. `asic/chip.sh` now compares what the container
   sees with what is there before it starts.
 
-**A seal ring and fill, and a density that is not yet right.** The flow's
-steps for a seal ring, fill and density do nothing for this PDK, but the
-PDK has generators for the first two and a checker for the third, and
+**A seal ring and fill, and the density check passed.** The flow's steps
+for a seal ring, fill and density do nothing for this PDK, but the PDK has
+generators for the first two and a checker for the third, and
 `make chip-finish` runs them on the finished layout (`asic/finish.sh`, half
 an hour). The result, `chip_die.gds`, is the layout above unchanged inside
 a ring, with fill on diffusion, poly, local interconnect and the five
-metals: 2,843 × 2,536 µm = 7.210 mm².
+metals: 2,843 × 2,536 µm = 7.210 mm². The PDK's rule deck finds nothing in
+it, a check of the fill against the layout finds nothing, and every layer's
+density is inside the checker's limits, over the whole die and in each of
+957 windows of 700 µm:
+
+| Layer | Whole die | Windows, least to most | Limits |
+|---|---|---|---|
+| Diffusion | 42.7% | 34.2% to 46.5% | 33% to 57% |
+| Local interconnect | 48.2% | 42.1% to 54.6% | 35% to 60% |
+| Metal 1 | 45.7% | 35.2% to 51.4% | 35% to 60% |
+| Metal 2 | 48.7% | 41.6% to 53.6% | 35% to 60% |
+| Metal 3 | 47.7% | 44.0% to 52.3% | 35% to 60% |
+| Metal 4 | 52.1% | 41.3% to 59.5% | 35% to 60% |
+| Metal 5 | 59.9% | 51.2% to 63.7% | 45% to 76% |
+
+With the generators as they are, 494 of those 7,656 windows were outside
+the limits. What it took:
 
 - **Two tools reported success over a hole.** The fill generator's
   parallel mode starts one Magic for each 700 µm tile at once and does not
   look at how they end: three of the twenty were killed for memory, their
   tiles were written empty, and it printed "Done!". `asic/finish_fill.sh`
   runs its scripts a few tiles at a time and stops at a tile without fill.
-  And the PDK's rule deck, which finds no violation in the finished die,
-  reads no fill layer but poly's: it finds none either in a die whose fill
-  was moved a micron into the wiring. `asic/finish_fill.drc` checks the
-  fill against the layout (no fill shape on a drawn one or nearer than the
-  layer's spacing, no transistor made of fill); it finds 2.66 million
-  violations in that die and none in the real one.
-- **Over the whole die every layer's density is inside the checker's
-  limits; in 700 µm windows it is not.** Of 957 windows on each of eight
-  layers, 494 are outside: diffusion too low in 74 (30% at the least, for
-  33%: over the memory macros, whose diffusion is 18% and which take no
-  fill), local interconnect too high in 98 (65%, for 60%: that is the
-  cells' own, before any fill), metal 2 too low in 179 (26%, for 35%:
-  among the cells the wires are 10% and leave room for 17% of fill),
-  metal 3 in 63 and metal 5 in 80. None of that is repaired. The local
-  interconnect and metal 2 are properties of the placed cells, so they
-  need another layout, not more fill.
+  And the PDK's rule deck reads no fill layer but poly's: it finds no
+  violation in a die whose fill was moved a micron into the wiring.
+  `asic/finish_fill.drc` checks the fill against the layout (no fill shape
+  on a drawn one or nearer than the layer's spacing, none narrower than
+  the layer's width, slanted or off the grid, no transistor made of fill,
+  no diffusion fill under an implant or across the edge of a well); it
+  finds 2.66 million violations in that die.
+- **The local interconnect was too dense because of the cells in the empty
+  sites** (98 windows over 60%, up to 65%). Two thirds of the cells' area
+  is not logic, and the flow filled it with one decap cell, 58% local
+  interconnect. The PDK has a decap made for this, 41%; with it in every
+  gap of twelve sites and the ordinary ones in the rest
+  (`DECAP_CELLS` in `asic/chip_cnn_pads.yaml`) the worst window is 54.6%.
+  Placement, routing and timing are unchanged, and the flow's checks and
+  the netlist's simulation through the pads were run again.
+- **The generator's fill is squares on fixed grids, and among routed wires
+  a square fits only where the grid happens to fall in a gap.** Metal 2
+  among the cells got 10% of fill beside 10% of wire (179 windows under
+  35%), metal 3 failed in 63 windows, metal 5 in 80, and diffusion in 74
+  over the largest memories, where a macro's own diffusion is 16%.
+  `asic/finish_fill2.py` runs before the generator and fills those four
+  layers inside the core with pieces that follow the gaps: everything that
+  is free at the generator's own distances from drawn shapes, cut into
+  pieces, to at most a target density in every tile of six cuts (13 µm
+  on metal 2). That is 1.9
+  million pieces: 34% of the core on metal 2, 40% on metal 3, 54% on
+  metal 5, 15% on diffusion. The generator then keeps away from them as
+  from any fill and fills the rest of the die. Diffusion has the least
+  margin: 34.2% in the worst window, for 33%.
+- **The check found what the fill pass got wrong.** Its first version left
+  67 pairs of pieces nearer than the spacing rule, and pieces with a neck
+  narrower than the layer's width (106 in a 500 µm square), both where
+  gaps meet at a corner; the pass now drops such pieces. Six faults put into it (no
+  distance from a well's edge, from an implant, from poly, from drawn
+  metal, no spacing among the pieces, pieces too narrow) are each found.
 - **The fill is in no other check.** Extraction, LVS and timing are those
-  of the layout before it; fill adds capacitance to every wire it lies
-  beside.
+  of the layout before it. Fill adds capacitance to every wire it lies
+  beside, and this fill lies beside far more of them than the generator's
+  did; the slow corner's setup slack is 0.61 ns of 12.5.
+- **The limits are the PDK checker's, and the distances the PDK
+  generator's.** A foundry's own rules for fill were not available, and
+  the diffusion fill inside the memory macros' edges is the kind of thing
+  they might forbid.
 
-What it still is not: a design ready for a wafer. Its density fails the
-PDK's check in windows, as above, the
+What it still is not: a design ready for a wafer. Its timing is without
+the fill, the
 die matches no shuttle's frame, electrostatic discharge and latch-up have
 not been reviewed beyond using the PDK's pads as they are, the pads' and
 the macros' timing is the PDK's models (the macros' at the typical corner
@@ -1636,7 +1676,8 @@ outputs are written a word at a time, so their channel count is a multiple of
   of one network; `chip_pads.sv`, `pads_prep.sh`, `chip_cnn_pads.yaml`,
   `pad_cfg.tcl` and `pdn_cfg.tcl` put that in a ring of pads; `finish.sh`
   (`finish_fill.sh`, `finish_gds.py`, `finish_fill.drc`, `finish_report.py`)
-  adds the seal ring and the fill and checks them.
+  adds the seal ring and the fill and checks them (`finish_fill2.py` is
+  the fill that follows the gaps, `finish_map.py` maps a layer's density).
 - `tools/diagrams.py` — writes the block diagrams in `docs/img/`, in English
   and Chinese.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer
