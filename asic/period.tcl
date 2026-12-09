@@ -24,7 +24,7 @@ if { $design eq "chip_pads" } {
 }
 read_db /final/odb/$design.odb
 read_sdc /final/sdc/$design.sdc
-foreach c {tt ss ff} { read_spef -corner $c /final/spef/nom/$design.nom.spef }
+foreach c {tt ss ff} { read_spef -corner $c /spef/nom/$design.nom.spef }
 
 set clk [get_clocks clk]
 set T [get_property $clk period]

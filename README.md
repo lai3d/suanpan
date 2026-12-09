@@ -1434,11 +1434,11 @@ What it took, and what it shows:
   gone without a message. `asic/chip.sh` now compares what the container
   sees with what is there before it starts.
 
-**A seal ring and fill, and the density check passed.** The flow's steps
+**A seal ring and fill, the density check passed, and the timing met with the fill.** The flow's steps
 for a seal ring, fill and density do nothing for this PDK, but the PDK has
 generators for the first two and a checker for the third, and
-`make chip-finish` runs them on the finished layout (`asic/finish.sh`, half
-an hour). The result, `chip_die.gds`, is the layout above unchanged inside
+`make chip-finish` runs them on the finished layout (`asic/finish.sh`, 50
+minutes). The result, `chip_die.gds`, is the layout above unchanged inside
 a ring, with fill on diffusion, poly, local interconnect and the five
 metals: 2,843 × 2,536 µm = 7.210 mm². The PDK's rule deck finds nothing in
 it, a check of the fill against the layout finds nothing, and every layer's
@@ -1448,12 +1448,17 @@ density is inside the checker's limits, over the whole die and in each of
 | Layer | Whole die | Windows, least to most | Limits |
 |---|---|---|---|
 | Diffusion | 42.7% | 34.2% to 46.5% | 33% to 57% |
-| Local interconnect | 48.2% | 42.1% to 54.6% | 35% to 60% |
-| Metal 1 | 45.7% | 35.2% to 51.4% | 35% to 60% |
-| Metal 2 | 48.7% | 41.6% to 53.6% | 35% to 60% |
-| Metal 3 | 47.7% | 44.0% to 52.3% | 35% to 60% |
-| Metal 4 | 52.1% | 41.3% to 59.5% | 35% to 60% |
-| Metal 5 | 59.9% | 51.2% to 63.7% | 45% to 76% |
+| Local interconnect | 48.1% | 42.1% to 54.6% | 35% to 60% |
+| Metal 1 | 45.7% | 35.1% to 51.4% | 35% to 60% |
+| Metal 2 | 48.0% | 37.3% to 53.6% | 35% to 60% |
+| Metal 3 | 47.3% | 40.9% to 52.1% | 35% to 60% |
+| Metal 4 | 51.8% | 39.4% to 59.5% | 35% to 60% |
+| Metal 5 | 59.7% | 49.6% to 63.7% | 45% to 76% |
+
+The flow's extraction and timing steps, run again on the layout with all of
+that metal fill in it as grounded metal, still meet the 12.5 ns clock at
+all nine corners: the worst setup slack is 0.40 ns (0.61 without fill) and
+the worst hold slack 0.12 ns (0.15).
 
 With the generators as they are, 494 of those 7,656 windows were outside
 the limits. What it took:
@@ -1498,17 +1503,45 @@ the limits. What it took:
   gaps meet at a corner; the pass now drops such pieces. Six faults put into it (no
   distance from a well's edge, from an implant, from poly, from drawn
   metal, no spacing among the pieces, pieces too narrow) are each found.
-- **The fill is in no other check.** Extraction, LVS and timing are those
-  of the layout before it. Fill adds capacitance to every wire it lies
-  beside, and this fill lies beside far more of them than the generator's
-  did; the slow corner's setup slack is 0.61 ns of 12.5.
+- **With the fill, the slow corner missed the clock.** The flow's timing
+  is of the layout before the fill, and fill is capacitance on every wire
+  it lies beside. `make chip-finish` now ends with the flow's own
+  extraction and timing steps on the layout with the die's 9.8 million
+  rectangles of metal fill in it. OpenRCX takes no notice of fill given as
+  fill (the capacitances come out the same to the last digit), so they
+  are given as wires of the ground net. Fill is in fact connected to
+  nothing, and a net's capacitance beside floating metal lies between that
+  without the metal and that with it grounded: the flow's numbers are one
+  end and these the other. Wire capacitance went up by 9.5%, 12% and 17.5%
+  at the three extraction corners, and the worst setup slack, at the slow
+  corner with the widest wires, from +0.61 ns to -0.11 ns, three paths
+  short.
+- **So the nets with little slack get no fill beside them.**
+  `asic/finish_trim.py` removes every piece of metal fill within 1 µm of a
+  wire of such a net on its own layer, or within 0.5 µm on the layer above
+  or below; whole pieces, so what is left keeps the fill's rules. With the
+  nets under 2 ns of slack (3,273 of them, 340 mm of wire) the slack was
+  +0.50 ns, and 104 density windows were under their limit again, 88 of
+  them on metal 2. With those under 1.5 ns (455 nets, 74 mm, 3.4% of the
+  gap-following fill on metal 2) both hold: +0.40 ns, and the densities of
+  the table above. Hold slack is 0.12 ns. Between flip-flops the typical
+  corner allows 6.24 ns with the fill (5.97 without) and the slow one
+  11.25 ns (10.71). The count of pins over the cells' slew limit at the
+  slow corner, 12,725 without fill, is 16,261 with it; the flow reports
+  those and does not stop for them.
+- **What that timing does not say.** The capacitances are OpenRCX's, from
+  its tables of patterns; with the fill, 103 nets came out with less
+  capacitance than without, which grounded metal cannot do. Fill on
+  diffusion and poly is not in it, the delay of a wire switching beside
+  another is not in any of the flow's timing, and LVS is still that of the
+  layout before the fill (the fill check is what says the fill touches
+  nothing).
 - **The limits are the PDK checker's, and the distances the PDK
   generator's.** A foundry's own rules for fill were not available, and
   the diffusion fill inside the memory macros' edges is the kind of thing
   they might forbid.
 
-What it still is not: a design ready for a wafer. Its timing is without
-the fill, the
+What it still is not: a design ready for a wafer. The
 die matches no shuttle's frame, electrostatic discharge and latch-up have
 not been reviewed beyond using the PDK's pads as they are, the pads' and
 the macros' timing is the PDK's models (the macros' at the typical corner
@@ -1520,7 +1553,8 @@ make chip-pads           # place, route, check: about an hour and a half, 7 GB
 asic/report.py build/chip/runs/pads
 asic/period.sh build/chip/runs/pads
 make chip-pads-gatesim CHIP_N=2   # the routed netlist, through the pads
-make chip-finish         # seal ring, fill and their checks: half an hour
+make chip-finish         # seal ring, fill, their checks, timing with the fill: 50 minutes
+SPEF=build/chip/finish/timing/rcx asic/period.sh build/chip/runs/pads   # the period with the fill
 ```
 
 ## Architecture
@@ -1677,7 +1711,10 @@ outputs are written a word at a time, so their channel count is a multiple of
   `pad_cfg.tcl` and `pdn_cfg.tcl` put that in a ring of pads; `finish.sh`
   (`finish_fill.sh`, `finish_gds.py`, `finish_fill.drc`, `finish_report.py`)
   adds the seal ring and the fill and checks them (`finish_fill2.py` is
-  the fill that follows the gaps, `finish_map.py` maps a layer's density).
+  the fill that follows the gaps, `finish_map.py` maps a layer's density;
+  `finish_slack.tcl`, `finish_wires.py` and `finish_trim.py` take the fill
+  away from the nets with little slack, `finish_rc.py` and
+  `finish_rc_def.py` put the die's fill into the flow's extraction).
 - `tools/diagrams.py` — writes the block diagrams in `docs/img/`, in English
   and Chinese.
 - `gpu/` — the network executor for GPUs (Vulkan): `layer.comp`, one layer

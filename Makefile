@@ -227,8 +227,8 @@ chip-pads:
 
 # A seal ring and fill for the layout `chip-pads` left (the PDK's
 # generators and asic/finish_fill2.py), and the checks of the finished die
-# (asic/finish.sh; about 35 minutes; exits non-zero if a check finds
-# anything) -> build/chip/finish/chip_die.gds
+# (asic/finish.sh; about 50 minutes; exits non-zero if a check finds
+# anything, the timing with the fill included) -> build/chip/finish/chip_die.gds
 chip-finish:
 	asic/finish.sh
 
