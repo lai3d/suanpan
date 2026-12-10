@@ -1,0 +1,167 @@
+# LibreLane configuration for chip_top in Caravel's user area, the SKY130
+# shuttle's frame: user_project_wrapper (asic/user_project_wrapper.sv; the
+# netlist is asic/caravel_wrap.py's), 2,920 x 3,520 um, sized to the MNIST
+# CNN (build/cnn). asic/chip.sh with CARAVEL=1 copies this file next to the
+# netlist and runs the flow there. Everything below the floorplan is
+# asic/chip_cnn.yaml's: a change to one file's timing or antenna settings
+# belongs in the other.
+meta:
+  version: 2
+  flow: Classic
+  substituting_steps:
+    "+OpenROAD.ResizerTimingPostGRT": OpenROAD.RepairAntennas
+
+DESIGN_NAME: user_project_wrapper
+VERILOG_FILES: dir::user_project_wrapper_syn.v
+SYNTH_ELABORATE_ONLY: true
+CLOCK_PORT: "io_in[8]"
+# chip_top's constraints at the wrapper's pins (see the file)
+PNR_SDC_FILE: dir::chip_caravel.sdc
+SIGNOFF_SDC_FILE: dir::chip_caravel.sdc
+RUN_LINTER: false
+# The layout KLayout writes is the one checked. Magic's, read back from the
+# macros' GDS, has several top cells (it does not know some of the SRAM
+# cells' layers), and KLayout's DRC and rendering stop at that.
+PRIMARY_GDSII_STREAMOUT_TOOL: klayout
+
+# The frame's part, as chipfoundry/caravel_user_project has it for the
+# wrapper (openlane/user_project_wrapper/config.json, "fixed configurations
+# for caravel"): the size, the pins (a DEF of them, asic/user_project_wrapper.def,
+# copied from there), four pairs of supplies and a ring of each round the
+# core, where Caravel connects them.
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 2920, 3520]
+FP_DEF_TEMPLATE: dir::user_project_wrapper.def
+VDD_NETS: [vccd1, vccd2, vdda1, vdda2]
+GND_NETS: [vssd1, vssd2, vssa1, vssa2]
+PDN_CORE_RING: true
+PDN_CORE_RING_VWIDTH: 3.1
+PDN_CORE_RING_HWIDTH: 3.1
+PDN_CORE_RING_VOFFSET: 12.45
+PDN_CORE_RING_HOFFSET: 12.45
+PDN_CORE_RING_VSPACING: 1.7
+PDN_CORE_RING_HSPACING: 1.7
+MAGIC_DEF_LABELS: false
+MAGIC_ZEROIZE_ORIGIN: false
+# and the grid inside, also the template's: eight stripes every 180 um
+PDN_VOFFSET: 5
+PDN_HOFFSET: 5
+PDN_VWIDTH: 3.1
+PDN_HWIDTH: 3.1
+PDN_VSPACING: 15.5
+PDN_HSPACING: 15.5
+PDN_VPITCH: 180
+PDN_HPITCH: 180
+# only vccd1 and vssd1 have anything on them here
+ERROR_ON_PDN_VIOLATIONS: false
+
+# Floorplan (um): that of asic/chip_cnn.yaml (see there), moved by
+# (590, 1000) to the frame's right-hand side, where pads 8 to 14 are (the
+# pins of pad 8 are at y = 1,760 and those of pad 14 at 3,353, on x = 2,920).
+# The rest of the frame has no rows of cells, except a band 75 um wide
+# along the left, lower and upper edges for the cells at the pins there
+# (asic/caravel_wrap.py's ties and diodes): three obstructions. With rows
+# everywhere the flow filled 8 mm2 with decap and fill cells (651,000 of
+# them, each with contacts to its rails: 12.7 million contacts), and in an
+# 8 GB Docker VM Magic's LEF step and KLayout's design-rule check were both
+# killed for memory, the second at the contacts' rule.
+#
+# The first obstruction ends 20 um short of the other two, and that gap is
+# needed. Clock tree synthesis treats obstructions that touch as one, of
+# the size of the box around them: the three touching made one that covered
+# the whole core, and 479 of the 608 buffers that drive the flip-flops were
+# moved out of it to the bands at the edges, a millimetre from their
+# flip-flops (worst setup slack -6.3 ns, hold -1.8 ns). CTS_OBSTRUCTION_AWARE
+# does not turn this off.
+FP_OBSTRUCTIONS:
+  - [80, 80, 560, 3440]
+  - [580, 80, 2840, 990]
+  - [580, 2990, 2840, 3440]
+PL_TARGET_DENSITY_PCT: 40
+# the pins have cells of their own behind them (asic/caravel_wrap.py)
+DESIGN_REPAIR_BUFFER_INPUT_PORTS: false
+DESIGN_REPAIR_BUFFER_OUTPUT_PORTS: false
+# as in asic/chip_cnn_pads.yaml (see there)
+DECAP_CELLS: [sky130_ef_sc_hd__decap_12, sky130_fd_sc_hd__decap_8, sky130_fd_sc_hd__decap_6, sky130_fd_sc_hd__decap_4, sky130_fd_sc_hd__decap_3]
+FILL_CELLS: [sky130_fd_sc_hd__fill_2, sky130_fd_sc_hd__fill_1]
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 40
+
+# The global router keeps 30% of every layer's tracks unused unless told
+# otherwise. Here that sent 65 nets around a memory macro instead of up
+# the 60 and 95 um channels between the macros of the upper row (1.8 mm of
+# wire for pins 0.2 mm apart; worst setup slack -12 ns, on two of them):
+# the frame's power grid has stripes of eight nets on metal 4 where
+# chip_cnn's has two, and what was left of the channels counted as full.
+# With nothing kept back no net goes round (and the detailed router has no
+# violations to show for it).
+GRT_ADJUSTMENT: 0
+# The analog pins are left open, so each is a net of one pin, and the repair
+# after global routing stops at the first of them (RSZ-0074, "found route to
+# 1 pins, expected 0") unless it is told to leave them alone.
+RSZ_DONT_TOUCH_RX: '^analog_io\['
+
+PDN_MACRO_CONNECTIONS: ["u_.* vccd1 vssd1 vccd1 vssd1"]
+
+MACROS:
+  sky130_sram_2kbyte_1rw1r_32x512_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef]
+    vh: [dir::macros/sky130_sram_2kbyte_1rw1r_32x512_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib]
+    instances:
+      u_wmem_r0_c0: {location: [650, 1060], orientation: FS}
+      u_wmem_r0_c1: {location: [1393, 1060], orientation: FS}
+      u_wmem_r1_c0: {location: [2136, 1060], orientation: FS}
+      u_wmem_r1_c1: {location: [650, 1560], orientation: FS}
+  sky130_sram_1kbyte_1rw1r_32x256_8:
+    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds]
+    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef]
+    vh: [dir::macros/sky130_sram_1kbyte_1rw1r_32x256_8.v]
+    lib:
+      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib]
+    instances:
+      u_bmem_r0_c0: {location: [2340, 1560], orientation: N}
+      u_bmem_r0_c1: {location: [2340, 2040], orientation: N}
+      u_bufa_r0_c0: {location: [650, 2522], orientation: N}
+      u_bufa_r0_c1: {location: [1225, 2522], orientation: N}
+      u_bufb_r0_c0: {location: [1800, 2522], orientation: N}
+      u_bufb_r0_c1: {location: [2340, 2522], orientation: N}
+
+# Antenna repair: with the defaults (3 iterations, 10% margin) two nets were
+# left over the limit after detailed routing; and with these alone one net
+# of chip_top stayed at 1.88 times the limit through all ten iterations,
+# each of which gave it one more diode. So nets longer than 400 um get a
+# diode at every input before routing (at 200 um that is 18,500 diodes
+# instead of 6,100, for the same result).
+GRT_ANTENNA_REPAIR_ITERS: 10
+GRT_ANTENNA_REPAIR_MARGIN: 20
+DRT_ANTENNA_REPAIR_ITERS: 10
+DRT_ANTENNA_REPAIR_MARGIN: 20
+RUN_HEURISTIC_DIODE_INSERTION: true
+HEURISTIC_ANTENNA_THRESHOLD: 400
+
+# Hold repair's margins, over the defaults (0.1 and 0.05 ns): with 0.1 after
+# global routing the routed layout's worst hold slack was 6 ps (a flip-flop
+# into a macro of buffer A, fast corner), a tenth of a nanosecond less than
+# the repair saw. With 0.2 it is 0.17 ns.
+PL_RESIZER_HOLD_SLACK_MARGIN: 0.15
+GRT_RESIZER_HOLD_SLACK_MARGIN: 0.2
+
+# Timing and slew are repaired once more after global routing, with its
+# wires: before it they are estimated from the placement, and at the slow
+# corner the routed layout was 3.7 ns slower than that estimate said.
+RUN_POST_GRT_DESIGN_REPAIR: true
+RUN_POST_GRT_RESIZER_TIMING: true
+# Even then the routed layout's slow corner is 2.6 to 2.9 ns slower than
+# the repair's own estimate, so the repair is asked for that much slack and
+# more. It can reach about 8.3 ns by its estimate (asked for 7, at a 10 ns
+# clock, it ran for an hour without ending), which is why the clock is
+# 12.5 ns (asic/chip.sh): at 12 ns with 3.2 here, one run met timing by
+# 0.22 ns and the next missed by 0.15 ns on one path.
+PL_RESIZER_SETUP_SLACK_MARGIN: 3.7
+GRT_RESIZER_SETUP_SLACK_MARGIN: 3.7
+
+# One corner at a time in the timing analyses: nine at once were killed for
+# memory in an 8 GB Docker VM, with nothing else running in it.
+STA_THREADS: 1

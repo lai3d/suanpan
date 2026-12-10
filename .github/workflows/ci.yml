@@ -517,6 +517,9 @@ jobs:
           make chip-top-sim PY=python CHIP_NET=build/lmtest N=20
           make chip-top-sim PY=python CHIP_NET=build/lmptest N=4 SPI_HALF=7
 
+      - name: The chip in the shuttle's frame (asic/user_project_wrapper.sv), and the outputs it ties (Icarus)
+        run: make chip-caravel-sim PY=python CHIP_NET=build/restest N=3
+
       - name: The SPI host program (tools/spi_host.py) on chip_top (Icarus)
         run: |
           make test-spi-host PY=python
