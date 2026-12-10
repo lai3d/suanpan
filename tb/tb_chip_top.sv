@@ -9,6 +9,8 @@
 // for it); with -DGATE the chip is a netlist, without parameters; with
 // -DPADS it is chip_pads (asic/chip_pads.sv), chip_top in its ring of pads
 // on the PDK's models, and the testbench also holds the supply pads.
+// With -DCARAVEL it is user_project_wrapper (asic/user_project_wrapper.sv),
+// chip_top in the shuttle's frame, with or without -DGATE.
 //   +MEM=<dir>      the network (default build/cnn)
 //   +N=<count>      inputs to run (default 10)
 //   +SPI_HALF=<n>   half an SPI clock period in clk periods (default 4, the
@@ -41,6 +43,38 @@ module tb_chip_top;
         .vssd_w(gnd), .vssd_s(gnd), .vssd_e(gnd), .vssd_n(gnd),
         .vddio_s(v33), .vddio_n(v33), .vssio_s(gnd), .vssio_n(gnd), .vdda_e(v33), .vssa_e(gnd)
     );
+`elsif CARAVEL
+    // Caravel's wrapper (asic/user_project_wrapper.sv, or its netlist): the
+    // seven signals on pads 8 to 14, the frame's other inputs held unknown,
+    // since nothing may depend on them. Its other outputs must be tied: 0,
+    // and the output disables 1 except on the two pads that drive.
+    logic [37:0] io_in;
+    wire  [37:0] io_out, io_oeb;
+    wire         wbs_ack_o;
+    wire  [31:0] wbs_dat_o;
+    wire [127:0] la_data_out;
+    wire   [2:0] user_irq;
+    wire  [28:0] analog_io;
+    always_comb begin
+        io_in       = 'x;
+        io_in[12:8] = {mosi, cs_n, sclk, rst_n, clk};
+    end
+    assign miso = io_out[13];
+    assign busy = io_out[14];
+    user_project_wrapper dut (
+        .wb_clk_i(1'bx), .wb_rst_i(1'bx), .wbs_stb_i(1'bx), .wbs_cyc_i(1'bx), .wbs_we_i(1'bx),
+        .wbs_sel_i(4'bx), .wbs_dat_i(32'bx), .wbs_adr_i(32'bx), .wbs_ack_o, .wbs_dat_o,
+        .la_data_in(128'bx), .la_data_out, .la_oenb(128'bx),
+        .io_in, .io_out, .io_oeb, .analog_io, .user_clock2(1'bx), .user_irq
+    );
+    int tie_errors = 0;
+    always @(negedge clk) if ($time > 50) begin
+        if ((io_out & ~38'h6000) !== 38'b0 || io_oeb !== ~38'h6000 || wbs_ack_o !== 1'b0 ||
+            wbs_dat_o !== 32'b0 || la_data_out !== 128'b0 || user_irq !== 3'b0) begin
+            if (tie_errors == 0) $display("ERROR: an output of the wrapper that must be tied is not, at %0t", $time);
+            tie_errors++;
+        end
+    end
 `elsif GATE
     chip_top dut (.clk, .rst_n, .sclk, .cs_n, .mosi, .miso, .busy);
 `else
@@ -63,6 +97,21 @@ module tb_chip_top;
     time    hp;
 
     always @(posedge clk) if (busy) busy_cycles <= busy_cycles + 1;
+
+    // Nothing waits for long between SPI frames: 200000 cycles with no
+    // run under way, +MAX_RUN (5 million) with one. A chip that does not
+    // answer, or whose busy never falls (a wrapper with a pin wrong), ends
+    // the test here and not at the job's time limit.
+    int idle = 0, max_run;
+    initial if (!$value$plusargs("MAX_RUN=%d", max_run)) max_run = 5000000;
+    always @(posedge clk) begin
+        idle <= (cs_n === 1'b0) ? 0 : idle + 1;
+        if (idle >= (busy === 1'b1 ? max_run : 200000)) begin
+            $display("ERROR: %0d cycles with no SPI frame, busy %b, at %0t", idle, busy, $time);
+            $display("RESULT: FAIL");
+            $finish;
+        end
+    end
 
     // ------------------------------------------------------------ SPI host
     task automatic spi_byte(input logic [7:0] b, output logic [7:0] r);
@@ -397,6 +446,10 @@ module tb_chip_top;
         $display("network           : %0s (%0d layers)", mem, n_layers);
         $display("images run        : %0d", n);
         $display("logits checked    : %0d (expected %0d)", logits_seen, n * n_out);
+`ifdef CARAVEL
+        $display("tied outputs      : %0d cycles with one not as tied", tie_errors);
+        errors += tie_errors;
+`endif
         $display("mismatches        : %0d", errors);
         $display("cycles / inference: %0d (compute only)", run_cycles / longint'(n));
         $display("sent over SPI     : %0d words, %0d bytes, SPI clock = clk / %0d",

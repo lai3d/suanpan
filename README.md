@@ -1557,8 +1557,8 @@ the limits. What it took:
   the diffusion fill inside the memory macros' edges is the kind of thing
   they might forbid.
 
-What it still is not: a design ready for a wafer. The
-die matches no shuttle's frame, electrostatic discharge and latch-up have
+What it still is not: a design ready for a wafer. This
+die matches no shuttle's frame (the next section has the chip in one), electrostatic discharge and latch-up have
 not been reviewed beyond using the PDK's pads as they are, the pads' and
 the macros' timing is the PDK's models (the macros' at the typical corner
 only), and there is no package, no board and no test plan.
@@ -1571,6 +1571,85 @@ asic/period.sh build/chip/runs/pads
 make chip-pads-gatesim CHIP_N=2   # the routed netlist, through the pads
 make chip-finish         # seal ring, fill, their checks, timing with the fill: 50 minutes
 SPEF=build/chip/finish/timing/rcx asic/period.sh build/chip/runs/pads   # the period with the fill
+```
+
+### The same chip in a shuttle's frame
+
+A shared run on SKY130 takes a project as the user area of Caravel, a die
+with the pads, the supplies and a management processor already on it. The
+project is one module, `user_project_wrapper`, 2,920 × 3,520 µm with 645
+pins at fixed places on its edge, and it reaches the outside through 38
+general-purpose pads. `make chip-caravel` lays `chip_top` out as that
+module (`asic/chip_cnn_caravel.yaml`; the pins' places are
+`asic/user_project_wrapper.def`, from ChipFoundry's
+`caravel_user_project`, Apache-2.0). It needs no pads and no seal ring of
+its own, so it starts from the layout without pads, not from the one above.
+
+| | |
+|---|---|
+| Area | 2,920 × 3,520 µm = 10.278 mm², the frame's; the cells and memories are in 2.3 × 2.0 mm of it, towards the right-hand side where their pads are |
+| Signals | seven pads: `io[8]` clk, `io[9]` rst_n, `io[10]` sclk, `io[11]` cs_n, `io[12]` mosi, `io[13]` miso, `io[14]` busy. The clock comes in through a pad, not from the management processor |
+| The rest of the frame | not used: 238 outputs (the other pads', the Wishbone port's, the logic analyzer's, the interrupts') are each tied by a cell of their own, the 36 other pads are told not to drive, the 29 analog pins are open, and 367 inputs, all but the clock's, each have a diode |
+| Cells | 74,382 without well taps and fill, 0.589 mm², among them 10,251 timing-repair buffers and 4,231 antenna diodes; the ten memory macros where they were, moved by (590, 1000) µm |
+| Wire | 2.88 m |
+| Worst slack over nine corners | setup 0.71 ns, hold 0.16 ns, at the 12.5 ns clock, which is defined at the clock's pin of the frame |
+| Period the paths allow | 5.96 ns typical, 10.66 ns slow |
+| Supply | the frame's ring and grid of eight nets; the chip is on `vccd1` and `vssd1` alone, worst drop 2.9 mV |
+| Checks | routing, Magic and KLayout design rules, LVS, XOR and antenna: 0 |
+
+The routed netlist gives the golden logits on two images through the
+frame's pins (`make chip-caravel-gatesim`), and so does the RTL
+(`make chip-caravel-sim`, which is in CI); both also check on every clock
+that each tied output is as tied. Seven wrappers with one pin wrong each
+(two signals exchanged, a pad left driving, a tied output at 1 and the
+like) all fail that testbench.
+
+The netlist the layout starts from is not synthesized from
+`asic/user_project_wrapper.sv`: `asic/caravel_wrap.py` writes it round
+`chip_top`'s netlist, with a buffer at each of the seven pins, the tie
+cells and the diodes, so that the cells and memories stand directly in the
+frame and not in a block inside it.
+
+Three things about the frame cost a layout each:
+
+- **A frame filled with rows of cells does not fit in memory.** The cells
+  need a twentieth of the 10.3 mm². With rows everywhere the flow put
+  651,000 decap and fill cells in the rest, 12.7 million contacts, and in
+  a Docker VM of 8 GB both Magic's abstract of the layout and KLayout's
+  design-rule check were killed. Now rows are made only where the chip is
+  and in a band 75 µm wide along the edges for the cells at the pins
+  (`FP_OBSTRUCTIONS`): 252,000 fill cells, and both steps run.
+- **Obstructions that touch are one obstruction to clock tree synthesis**,
+  as large as the box round them. Three that touched covered the core, and
+  479 of the 608 buffers that drive the flip-flops were put at the edge of
+  the frame, a millimetre from their flip-flops: -6.3 ns of setup slack.
+  One of the three now ends 20 µm short of the other two.
+- **The channels between the memories counted as full.** The global router
+  keeps 30% of each layer unused by default, and the frame's power grid
+  has stripes of eight nets on metal 4 where the layout above has two. 65
+  nets were sent round a memory, 1.8 mm for pins 0.2 mm apart, and two of
+  them put 31 paths over the clock at the slow corner (-12 ns). With
+  nothing kept back (`GRT_ADJUSTMENT: 0`) none goes round, the wire is
+  2.88 m instead of 3.35 m, and the detailed router still ends without a
+  violation.
+
+What this is not: a project handed in. The frame's own check
+(`cf precheck`) needs an account with ChipFoundry and was not run; the
+pads' directions at power-up are set in Caravel's `user_defines.v`
+(8 to 12 inputs to the project, 13 and 14 outputs), which is not in this
+repository; the chip was simulated at the wrapper's pins, not inside
+Caravel with its pads and its processor; and timing is to the wrapper's
+pins, with nothing for the frame's pads and wires outside them. At the
+slow corner 9,917 pins have an edge slower than the flow's 0.75 ns (213
+over the capacitance limit), as in the layouts above, and no fill was
+added: in the frame that is done for the whole die.
+
+```bash
+make chip-caravel-sim N=2   # chip_top in the wrapper, RTL
+make chip-caravel           # place, route, check: 70 minutes, fits in 8 GB
+asic/report.py build/chip/runs/caravel
+asic/period.sh build/chip/runs/caravel
+make chip-caravel-gatesim CHIP_N=2   # the routed netlist, through the frame's pins
 ```
 
 ## Architecture

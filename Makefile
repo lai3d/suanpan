@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -224,6 +224,31 @@ chip-pads-sim: $(CHIP_NET)/weights.hex
 
 chip-pads:
 	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) PADS=1 asic/chip.sh
+
+# chip_top in Caravel's user area, the SKY130 shuttle's frame
+# (asic/user_project_wrapper.sv): `chip-caravel-sim` runs tb_chip_top
+# through the wrapper (behavioural memories, no PDK needed), `chip-caravel`
+# lays it out (asic/chip_cnn_caravel.yaml, build/chip/runs/caravel), and
+# `chip-caravel-gatesim` runs the routed netlist.
+chip-caravel-sim: $(CHIP_NET)/weights.hex
+	@mkdir -p $(CHIP_OUT)
+	iverilog -g2012 -DCARAVEL -I$(CHIP_NET) -o $(CHIP_OUT)/tb_caravel.vvp \
+	    rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv asic/user_project_wrapper.sv \
+	    $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_caravel.vvp +MEM=$(CHIP_NET) +N=$(N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/caravel_sim.log
+	@grep -q "RESULT: PASS" $(CHIP_OUT)/caravel_sim.log
+
+chip-caravel:
+	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) CARAVEL=1 asic/chip.sh
+
+CHIP_CARAVEL_NL ?= $(CHIP_OUT)/runs/caravel/final/nl/user_project_wrapper.nl.v
+chip-caravel-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
+	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
+	iverilog -g2012 -DCARAVEL -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_caravel_gl.vvp \
+	    asic/sram_sp_sky130.sv $(SRAM_MODELS) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
+	    $(CHIP_CARAVEL_NL) $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
+	vvp -n $(CHIP_OUT)/tb_caravel_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/caravel_gatesim.log
+	@grep -q "RESULT: PASS" $(CHIP_OUT)/caravel_gatesim.log
 
 # A seal ring and fill for the layout `chip-pads` left (the PDK's
 # generators and asic/finish_fill2.py), and the checks of the finished die

@@ -11,9 +11,13 @@
 #   PADS=1                chip_pads instead: chip_top in its ring of pads
 #                         (asic/pads_prep.sh, asic/chip_cnn_pads.yaml), in
 #                         build/chip/runs/pads
+#   CARAVEL=1             user_project_wrapper instead: chip_top in the
+#                         shuttle's frame (asic/caravel_wrap.py,
+#                         asic/chip_cnn_caravel.yaml), in build/chip/runs/caravel
 set -e
 IMAGE=${IMAGE:-ghcr.io/librelane/librelane:3.0.17}
 TAG=${TAG:-${PADS:+pads}}
+TAG=${TAG:-${CARAVEL:+caravel}}
 TAG=${TAG:-run}
 OUT=build/chip
 PERIOD=${PERIOD:-12500}
@@ -23,12 +27,17 @@ else
     HOW=--overwrite
     [ -n "$SKIP_PREP" ] || NET=${NET:-build/cnn} asic/chip_prep.sh $PERIOD
     [ -z "$PADS" ] || asic/pads_prep.sh
+    [ -z "$CARAVEL" ] || ${PY:-.venv/bin/python} asic/caravel_wrap.py $OUT/chip_top_syn.v $OUT/user_project_wrapper_syn.v
 fi
 rm -f $OUT/config.yaml
 if [ -n "$PADS" ]; then
     cp ${CONFIG:-asic/chip_cnn_pads.yaml} $OUT/config.yaml
     (cd $OUT && rm -f pad_cfg.tcl pdn_cfg.tcl pads_supply.lib chip_pads.sdc)
     cp asic/pad_cfg.tcl asic/pdn_cfg.tcl asic/pads_supply.lib asic/chip_pads.sdc $OUT/
+elif [ -n "$CARAVEL" ]; then
+    cp ${CONFIG:-asic/chip_cnn_caravel.yaml} $OUT/config.yaml
+    (cd $OUT && rm -f chip_caravel.sdc user_project_wrapper.def)
+    cp asic/chip_caravel.sdc asic/user_project_wrapper.def $OUT/
 else
     cp ${CONFIG:-asic/chip_cnn.yaml} $OUT/config.yaml
     cp asic/chip_top.sdc $OUT/chip_top.sdc
