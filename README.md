@@ -1676,6 +1676,19 @@ make chip-caravel-gatesim CHIP_N=2   # the routed netlist, through the frame's p
 asic/precheck.sh            # ChipFoundry's precheck, in its Docker image: 20 minutes
 ```
 
+Handing it in, as of 2026-12-11: stopped before the upload, on purpose.
+A draft project exists on ChipFoundry's platform (digital, Caravel, QFN64,
+the seven signals on pads 8 to 14, no shuttle chosen), and a folder with
+the layout and `user_defines.v` is linked to it with their `cf` tool. The
+upload (`cf push`) is refused until a deposit is paid: the platform gives
+an account a place for its files only then. Their terms (2025-11-13): one
+project costs $14,950, which buys the fabrication, 100 QFN parts, 10 of
+them on M.2 cards, and an evaluation board; $500 of it is a deposit that
+is not returned, half the rest is due 60 days before a shuttle's deadline
+and the other half 14 days before it. The one shuttle open now, CI2705,
+plans its tapeout for 2027-05-19 and its delivery for 2027-11-03. Nothing
+has been paid. The design is to be verified on the next FPGA board first.
+
 ## Architecture
 
 ![Inside nn_accel: memories, the front-end FSM, the MAC pipeline and the post pipeline](docs/img/nn_accel.svg)
