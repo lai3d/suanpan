@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan cf-sram chip-precheck chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load mega-sim mega-top-sim mega clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test hdmi-sim hdmi-test hdmi-load gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan cf-sram chip-precheck chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load mega-sim mega-top-sim mega clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -71,6 +71,7 @@ lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module uart_spi fpga/uart.sv fpga/uart_spi.sv
+	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module hdmi_core fpga/uart.sv fpga/hdmi.sv fpga/tangnano20k/hdmi_core.sv
 
 # Logic synthesis onto SKY130 (needs yosys); PERIOD is the target in ps.
 PERIOD ?= 10000
@@ -458,12 +459,16 @@ FLASH ?= 1
 # FLASH_DATA=1: the simulations put a flash image in the flash model and
 # check that it is played; otherwise the flash is erased and must be ignored
 FLASH_DATA ?= 0
-TBDEFS = -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) $(if $(filter 1,$(FLASH_DATA)),-DFLASH) $(if $(W_RING),-DW_RING=$(W_RING))
+# HDMI=1: a frame buffer on the board's HDMI connector ('F', 'M'; fpga/hdmi.sv)
+HDMI ?= 0
+HDMISRC = $(if $(filter 1,$(HDMI)),fpga/hdmi.sv)
+TBDEFS = -DCLK_MHZ=$(FREQ) $(if $(filter 1,$(SDRAM)),-DSDRAM) $(if $(filter 1,$(FLASH_DATA)),-DFLASH) $(if $(W_RING),-DW_RING=$(W_RING)) $(if $(filter 1,$(HDMI)),-DHDMI)
 
 # RTL simulation of the board wrapper: the LEDs must show the golden class.
 fpga-sim: $(NET)/net_params.vh
 	iverilog -g2012 -I$(NET) $(TBDEFS) -o build/tb_fpga.vvp \
-	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/spi_flash_model.sv tb/tb_fpga_top.sv
+	    $(RTL) $(FPGA_TOP) $(HDMISRC) $(if $(HDMISRC),tb/hdmi_phy_model.sv tb/hdmi_monitor.sv) \
+	    tb/sdram_model.sv tb/spi_flash_model.sv tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
 
@@ -531,9 +536,29 @@ flash-test:
 sdram-test:
 	FREQ=$(FREQ) fpga/tangnano20k/build_sdram_test.sh
 
+# HDMI bring-up (640x480, a test pattern or a frame buffer written over the
+# UART): the design without its clock and output primitives, its TMDS words
+# decoded and compared pixel by pixel. Verilator: eleven frames of pixels take
+# Icarus many minutes.
+HDMI_SRC := fpga/uart.sv fpga/hdmi.sv fpga/tangnano20k/hdmi_core.sv
+hdmi-sim:
+	mkdir -p build
+	verilator --binary --timing -Wno-fatal --top-module tb_hdmi --Mdir $(VOBJ)-hdmi \
+	    -o tb_hdmi $(HDMI_SRC) tb/hdmi_monitor.sv tb/tb_hdmi.sv > build/hdmi-verilate.log 2>&1 \
+	    || { tail -20 build/hdmi-verilate.log; exit 1; }
+	$(VOBJ)-hdmi/tb_hdmi | tee build/hdmi-sim.log
+	@grep -q "RESULT: PASS" build/hdmi-sim.log
+
+# its bitstream -> build/hdmi_test/top.fs; tools/hdmi_host.py talks to it
+hdmi-test:
+	fpga/tangnano20k/build_hdmi_test.sh
+
+hdmi-load:
+	openFPGALoader -b tangnano20k build/hdmi_test/top.fs
+
 # Synthesis, place and route, bitstream -> build/fpga/top.fs
 fpga: $(NET)/net_params.vh
-	NET=$(NET) SDRAM=$(SDRAM) FREQ=$(FREQ) FLASH=$(FLASH) fpga/tangnano20k/build.sh
+	NET=$(NET) SDRAM=$(SDRAM) FREQ=$(FREQ) FLASH=$(FLASH) HDMI=$(HDMI) fpga/tangnano20k/build.sh
 
 # Simulate the exact netlist that was placed and routed.
 fpga-gatesim: fpga

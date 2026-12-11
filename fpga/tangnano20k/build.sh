@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Tang Nano 20K demo with the open-source Gowin flow.
-#   usage: [NET=build/cnn] [FREQ=54] [BAUD=3000000] [SDRAM=0] [OUT=build/fpga] fpga/tangnano20k/build.sh
+#   usage: [NET=build/cnn] [FREQ=54] [BAUD=3000000] [SDRAM=0] [HDMI=0] [OUT=build/fpga] fpga/tangnano20k/build.sh
 #          (run from the repo root)
 # SDRAM=1 keeps the weights in the board's SDRAM (see top.sv); the host must
 # then send them after loading the bitstream (tools/host.py weights).
@@ -17,6 +17,14 @@ SDRAM=${SDRAM:-0}
 # the configuration flash at power-up and on button presses (see top.sv,
 # tools/flash_image.py). The flash pins become user IO (--mspi_as_gpio).
 FLASH=${FLASH:-1}
+# HDMI=1 adds a frame buffer on the HDMI connector, written by the host ('F',
+# 'M' in top.sv; fpga/hdmi.sv): 10 block RAMs and the second PLL.
+HDMI=${HDMI:-0}
+if [ "$HDMI" = 1 ]; then
+    HDMI_SRC="fpga/hdmi.sv fpga/tangnano20k/hdmi_phy.sv"; HDMI_DEF="-DHDMI"
+else
+    HDMI_SRC=""; HDMI_DEF=""
+fi
 # System clock: FREQ=54 (default) multiplies the 27 MHz crystal by 2 with the
 # PLL; FREQ=27 uses the crystal directly. Dividers from
 # `gowin_pll -d "GW2AR-18 C8/I7" -i 27 -o <MHz>`.
@@ -53,7 +61,7 @@ sed 's/widths 1 2 4 9 18 36 per_port;/widths 1 2 4 9 18 per_port;/' \
     "$(yosys-config --datdir)/gowin/brams.txt" > $OUT/brams_no36.txt
 
 yosys -q -l $OUT/synth.log -p "
-    read_verilog -sv -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv fpga/tangnano20k/top.sv
+    read_verilog -sv $HDMI_DEF -I$NET rtl/sram_sp.sv rtl/dot_unit.sv rtl/nn_accel.sv fpga/uart.sv fpga/sdram.sv fpga/spi_flash.sv fpga/tangnano20k/clkgen.sv $HDMI_SRC fpga/tangnano20k/top.sv
     chparam -set CLK_HZ $CLK_HZ $PLL -set CLKS_PER_BIT $CLKS_PER_BIT -set RX_TIMEOUT $((CLK_HZ / 8)) -set SDRAM_INIT $((CLK_HZ / 2500)) -set SDRAM $SDRAM -set FLASH $FLASH top
     synth_gowin -top top -run :map_ram
     $PARAM_ROM
@@ -73,12 +81,15 @@ if awk '/DPX9B #\(/ {f = 1; w = ""} f && /BIT_WIDTH_0\(32.d9\)/ {w = 1} f && /^ 
     echo "a split buffer was mapped to 9-bit dual-port block RAM (see build.sh)" >&2; exit 1
 fi
 
+# no stale bitstream after a failed place and route
+rm -f $OUT/top.fs
 nextpnr-himbaechel --json $OUT/top.json --write $OUT/top_pnr.json \
     --device $DEVICE --vopt family=$FAMILY \
     --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq $FREQ > $OUT/pnr.log 2>&1 \
     || { grep -E "^ERROR" $OUT/pnr.log | sort | uniq -c; exit 1; }
 
-gowin_pack -d $FAMILY --mspi_as_gpio -o $OUT/top.fs $OUT/top_pnr.json 2>/dev/null
+gowin_pack -d $FAMILY --mspi_as_gpio -o $OUT/top.fs $OUT/top_pnr.json > $OUT/pack.log 2>&1 \
+    || { tail -3 $OUT/pack.log; exit 1; }
 
 grep -E "Max frequency" $OUT/pnr.log | tail -1 | sed 's/^Info: //'
 grep -E "(LUT4|DFF|BSRAM|MULT9X9|MULT18X18|RAM16SDP4|ALU):" $OUT/pnr.log | sed 's/^Info: *//'
@@ -87,4 +98,5 @@ echo "clock: $FREQ MHz"
 echo "UART: $BAUD baud ($CLKS_PER_BIT clocks per bit)"
 echo "weights: $([ "$SDRAM" = 1 ] && echo "SDRAM, one layer on chip" || echo "block RAM")"
 echo "standalone (flash) mode: $([ "$FLASH" = 1 ] && echo on || echo off)"
+echo "HDMI frame buffer: $([ "$HDMI" = 1 ] && echo on || echo off)"
 echo "bitstream: $OUT/top.fs"

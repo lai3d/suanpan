@@ -29,10 +29,15 @@ last character and the share of it spent waiting for weights from SDRAM.
 `diffuse` draws digits with a diffusion transformer (`make dit`, SDRAM=1):
 the host runs the DDIM sampler of model/diffusion.py and the board the
 model, once per digit and denoising step, and writes <mem>/board.png. With
-the compiler's digits and seed it also checks every logit.
+the compiler's digits and seed it also checks every logit. With `--hdmi`
+(a bitstream built with HDMI=1) it also sends the digits to the monitor
+after every step: a 160x120 frame of grey levels, five digits to a row.
 
 Protocol (see fpga/tangnano20k/top.sv):
     'P'                      -> 'K'
+    'F' + 19,200 bytes       -> 'K'    (HDMI builds) a frame for the monitor
+    'M' + mode               -> 'K'    (HDMI builds) bit 0 frame buffer or
+                                       test pattern, bit 1 grey or colour
     'I' + input words (LE)   -> class (1 byte) + n_out int32 logits (LE)
     'C'                      -> uint32 (LE): busy clock cycles of the latest run
     'H'                      -> uint32 (LE): the board's clock, in Hz
@@ -346,6 +351,25 @@ def cmd_generate(args):
     return 0
 
 
+FB_W, FB_H = 160, 120          # the monitor's frame buffer (HDMI builds)
+
+
+def send_frame(port, frame):
+    """'F': a frame for the monitor, FB_W x FB_H bytes, rows from the top."""
+    assert len(frame) == FB_W * FB_H
+    port.write(b"F" + frame)
+    if port.read(1) != b"K":
+        raise SystemExit("no answer to a frame: is the bitstream built with HDMI=1?")
+
+
+def video_mode(port, mode):
+    """'M': bit 0 shows the frame buffer (0: the test pattern), bit 1 takes
+    its bytes as grey levels (0: red 7:5, green 4:2, blue 1:0)."""
+    port.write(b"M" + bytes([mode]))
+    if port.read(1) != b"K":
+        raise SystemExit("no answer to the video mode: is the bitstream built with HDMI=1?")
+
+
 def cmd_diffuse(args):
     """Draw digits with a diffusion model (`make dit`, tools/compile.py
     --diffusion): the host runs the DDIM sampler of model/diffusion.py, the
@@ -390,8 +414,21 @@ def cmd_diffuse(args):
                 out.append(got * meta["out_scale"])
             return np.array(out)
 
+        def show(_, xs):
+            # the digits so far on the monitor: grey levels, five to a row
+            px = df.to_pixels(xs)[:15]
+            fb = np.zeros((FB_H, FB_W), np.uint8)
+            y0 = (FB_H - df.SIZE * -(-len(px) // 5)) // 2
+            for k, im in enumerate(px):
+                r, c = divmod(k, 5)
+                fb[y0 + r * df.SIZE:y0 + (r + 1) * df.SIZE, c * df.SIZE:(c + 1) * df.SIZE] = im
+            send_frame(port, fb.tobytes())
+
+        if args.hdmi:
+            video_mode(port, 3)
         start = time.time()
-        x, _ = df.sample(v_fn, digits, seed=seed, steps=meta["steps"])
+        x, _ = df.sample(v_fn, digits, seed=seed, steps=meta["steps"],
+                         on_step=show if args.hdmi else None)
         took = time.time() - start
         cycles = read_cycles(port)
     for i in range(0, len(x), 5):
@@ -429,6 +466,8 @@ def main():
     ap.add_argument("--prompt", default="ROMEO:", help="generate: the text to continue")
     ap.add_argument("--digits", help="diffuse: the digits to draw (default: the compiler's)")
     ap.add_argument("--seed", type=int, help="diffuse: the starting noise (default: the compiler's)")
+    ap.add_argument("--hdmi", action="store_true",
+                    help="diffuse: show the digits on the monitor after every step (HDMI=1 builds)")
     args = ap.parse_args()
     if args.command not in ("frames", "flashimg") and not args.port:
         ap.error("--port is required to talk to a board")

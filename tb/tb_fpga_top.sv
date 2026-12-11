@@ -39,6 +39,12 @@
 // the LEDs, then that the UART still works. Without FLASH the flash reads
 // as erased and the wrapper must ignore it.
 //
+// HDMI (compile with -DHDMI, and tb/hdmi_phy_model.sv for the board's clock
+// and pins): tb/hdmi_monitor.sv decodes the picture from the start and
+// checks its timing all through the run; at the end a frame is sent with
+// 'F' and shown as grey levels and as colours with 'M', every pixel
+// compared, and a frame that stalls is dropped. RTL only.
+//
 // SDRAM (compile with -DSDRAM; the design must be built with SDRAM = 1): the
 // weights live in SDRAM, modelled by tb/sdram_model.sv. The testbench sends
 // them with 'W' first and expects 'K'. There is no demo image, so the
@@ -103,7 +109,14 @@ module tb_fpga_top;
         .O_sdram_cas_n(s_cas_n), .O_sdram_ras_n(s_ras_n), .O_sdram_wen_n(s_we_n),
         .O_sdram_dqm(s_dqm), .O_sdram_addr(s_addr), .O_sdram_ba(s_ba),
         .IO_sdram_dq(s_dq),
+`ifdef HDMI
+        .tmds_clk_p(), .tmds_clk_n(), .tmds_d_p(), .tmds_d_n(),
+`endif
         .flash_cs_n(f_cs_n), .flash_sck(f_sck), .flash_mosi(f_mosi), .flash_miso(f_miso));
+`ifdef HDMI
+    hdmi_monitor mon (.pclk(dut.pclk), .prst_n(dut.prst_n), .tmds_b(dut.tmds_b),
+                      .tmds_g(dut.tmds_g), .tmds_r(dut.tmds_r), .sq_x(dut.u_video.sq_x));
+`endif
 
     spi_flash_model #(.AW(23)) u_flash (.cs_n(f_cs_n), .sck(f_sck), .mosi(f_mosi), .miso(f_miso));
 
@@ -158,6 +171,16 @@ module tb_fpga_top;
         if (!ok || b !== "K") begin
             $display("FAIL (%0s): ping answered %0h ok=%0d", what, b, ok); errors++;
         end else $display("%0s: ping ok", what);
+    endtask
+
+    // a command answered with 'K'
+    task automatic expect_k(input string what);
+        logic [7:0] b;
+        logic       ok;
+        recv_byte(b, ok, 400 * cpb);
+        if (!ok || b !== "K") begin
+            $display("FAIL (%s): no 'K' (%02x)", what, b); errors++;
+        end
     endtask
 
     task automatic set_tokpos(input int idx);
@@ -388,6 +411,47 @@ module tb_fpga_top;
             wait_result("after button press");
             check_cycles("after button press");
         end
+`ifdef HDMI
+`ifndef GATE
+        // the monitor: the test pattern first, as after reset
+        mon.watch(0, 1);
+        if (!mon.locked) begin
+            $display("FAIL: no picture"); errors++;
+        end
+        for (int i = 0; i < mon.FB_N; i++) mon.fbm[i] = 8'($urandom);
+        send_byte("F");
+        for (int i = 0; i < mon.FB_N; i++) send_byte(mon.fbm[i]);
+        expect_k("frame");
+        send_byte("M"); send_byte(8'h03); expect_k("mode 3");
+        mon.watch(2, 1);
+        send_byte("M"); send_byte(8'h01); expect_k("mode 1");
+        mon.watch(1, 1);
+        // a frame that stalls is dropped, its bytes are in the buffer, and
+        // an inference neither disturbs the picture nor is disturbed
+        send_byte("F");
+        for (int i = 0; i < 10; i++) begin
+            mon.fbm[i] = 8'(i * 23 + 5);
+            send_byte(mon.fbm[i]);
+        end
+        repeat (TIMEOUT + 100) @(posedge clk);
+        ping("after a stalled frame");
+        send_byte("M"); send_byte(8'h02); send_byte("M");
+        repeat (TIMEOUT + 100) @(posedge clk);     // 'K', then a mode that stalls
+        check_clock();        // four bytes: a 'K' would mean the mode took the command
+        mon.check_pix = 0; mon.exp_mode = 0;
+        if (n > 0 && !USE_FLASH) classify(USE_SDRAM ? 0 : 1);
+        mon.watch(0, 1);
+        send_byte("M"); send_byte(8'h01); expect_k("mode 1 again");
+        mon.watch(1, 1);
+        $display("HDMI: %0d frames watched, %0d pixels compared", mon.frames, mon.pix_checked);
+        if (mon.pix_checked != 5 * 640 * 480) begin
+            $display("FAIL: not the number of pixels expected"); errors++;
+        end
+        if (mon.errors != 0) begin
+            $display("FAIL: %0d errors in the picture", mon.errors); errors++;
+        end
+`endif
+`endif
         if (u_mem.errors != 0) begin
             $display("FAIL: %0d SDRAM protocol errors", u_mem.errors); errors++;
         end

@@ -861,6 +861,38 @@ which pushes one buffer and the demo ROM past 1,024 words, so the two larger
 networks now use most of the board (35 → 42 and 41 → 44 block RAMs).
 `tools/compile.py --no-overlap` trades the cycles back for memory.
 
+**HDMI output.** The board has an HDMI connector, and a build with
+`HDMI=1` shows on a monitor what a network draws: 640x480 at 60 Hz in DVI
+signalling (no audio, no InfoFrames), a test pattern or a 160x120 frame
+buffer shown four times enlarged, one byte a pixel, a grey level or a
+colour (red 3 bits, green 3, blue 2). The host writes the buffer through the
+UART (`'F'` and 19,200 bytes, 64 ms at 3 Mbaud; `'M'` picks what is shown),
+and `tools/host.py --hdmi diffuse` sends the ten digits after every
+denoising step, so the monitor shows them forming out of noise. The
+accelerator does not know the buffer exists: the sampler runs on the host,
+as before, and so does the conversion to pixels. `fpga/hdmi.sv` holds the
+picture (`hdmi_video`: timing, pattern, frame buffer, TMDS encoders) and
+`fpga/tangnano20k/hdmi_phy.sv` the board's part: the second rPLL makes the
+126 MHz bit clock from the 27 MHz crystal, `CLKDIV` the 25.2 MHz pixel
+clock, and four `OSER10` serializers behind true-LVDS output buffers send
+the three colour channels and the clock. The frame buffer is a dual-clock
+block RAM, 10 of the board's 46: the diffusion transformer takes the other
+36, so that build uses all of them (54% of the LUTs; 59.0 MHz for the 54 MHz
+clock). `make hdmi-sim` runs a small design with only the picture and a UART
+(`fpga/tangnano20k/hdmi_test.sv`, `tools/hdmi_host.py`; `make hdmi-test`
+builds it: 1,129 LUTs) under a monitor of its own (`tb/hdmi_monitor.sv`),
+which decodes the three 10-bit streams with a decoder written from the
+specification and compares the timing (800 x 525 in all, both syncs) and
+eleven frames of pixels, 3,379,200, with the pattern and with frames sent
+through the UART; 42 of 42 deliberate mistakes fail it. `make fpga-sim
+HDMI=1` puts the same monitor on the whole wrapper. On the board the
+diffusion build drew the ten digits with every logit of the 200 inferences
+equal to the golden model's, and all 20 frames were taken (18.3 s in all);
+a monitor on the connector showed the digits 0 to 9, and a colour frame sent
+with `tools/hdmi_host.py demo` as it was drawn (rings of colour, the white
+frame on all four sides, the corner mark at the top left). The test pattern
+was not looked at on a monitor.
+
 **16 MAC lanes on the board.** The wrapper takes a network compiled for 8
 or 16 lanes (`make fpga NET=build/cifar10-p16 SDRAM=1`): a word is
 `NET_LANES` bytes in the UART frames, the flash image (whose header now
@@ -1853,7 +1885,9 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `fpga/` — Tang Nano 20K demo, UART, build script and gate-level simulation
   models; `ddr3_fetch.sv`, the weight fetcher for the next board's DDR3
   (with `tb/ddr3_model.sv`); `fpga/tangmega138k/`, the Tang Mega 138K Pro
-  design round it.
+  design round it; `hdmi.sv` and `fpga/tangnano20k/hdmi_phy.sv`, the HDMI
+  output (`tb/hdmi_monitor.sv`), and `hdmi_test.sv`, a small design with
+  nothing else (`tb/tb_hdmi.sv`, `tools/hdmi_host.py`).
 - `tools/host.py` — host side of the UART interface.
 - `tools/spi_host.py` — host side of the chip's SPI interface, on a
   simulation or on the board (`fpga/uart_spi.sv`, the UART to SPI bridge;
@@ -1901,6 +1935,9 @@ make fpga-load     # load the bitstream into SRAM (lost at power-off)
 make fpga-flash    # write the bitstream to the board's flash
 make fpga-flash-data  # weights and FLASH_IMAGES test images to the flash, at 4 MB
 make flash-sim     # SPI flash reader with the flash model
+make hdmi-sim      # the HDMI picture alone, its TMDS output decoded (Verilator)
+make hdmi-test     # its bitstream -> build/hdmi_test/top.fs; hdmi-load loads it
+make fpga NET=build/dit SDRAM=1 HDMI=1  # the diffusion model with a monitor
 make gpu-run NET=build/cnn   # the compiled network on a GPU (Linux, Vulkan)
 make asic          # place and route the logic on SKY130 (Docker, 35 minutes)
 make sim DDR3=1 W_RING=1 MEM=build/charlm  # weights from a DDR3 model
