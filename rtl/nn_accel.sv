@@ -206,6 +206,7 @@ module nn_accel #(
     parameter bit W_STREAM   = 1'b0, // ... and streamed during it (wl_have, wl_free)
     parameter bit LOAD       = 1'b0, // the host writes every memory (ld_sel)
     parameter bit MEM_REG    = 1'b0, // the memories' outputs are registered
+    parameter bit WR_REG     = 1'b0, // the buffers' writes are registered
     parameter int ACT_TABLES = 8,    // activation tables of 256 bytes (0: none)
     parameter bit [3:0] BUF_SPLIT = 4'b0, // buffers (bit 0: A) stored as
                                      // half-width dual-port memories (FPGA
@@ -452,18 +453,48 @@ module nn_accel #(
     // or w operand. The host writes the input into buffer 0 while idle.
     // Constant tensors (per-pixel biases) are preloaded (BUFx_FILE) at
     // addresses the compiler keeps free for the whole run.
+    //
+    // WR_REG: a layer's outputs go through a register of each buffer's own
+    // (wq_*) and are written a cycle later, so that a buffer's address comes
+    // from registers and one multiplexer (on an FPGA the write address is the
+    // end of a long path through the output counters, and the block RAMs are
+    // far apart). Nothing reads what a layer writes before the layer is over,
+    // and S_DRAIN sees the post pipeline empty only in the cycle the last
+    // write is in this register, so it is in the memory before S_NEXT ends.
     logic            buf_we   [0:NB-1];
     logic [P-1:0]    buf_be   [0:NB-1];
     logic [A_AW-1:0] buf_addr [0:NB-1];
     logic [P*8-1:0]  buf_wd   [0:NB-1];
+    logic            wq_we    [0:NB-1];
+    logic [P-1:0]    wq_be    [0:NB-1];
+    logic [A_AW-1:0] wq_addr  [0:NB-1];
+    logic [P*8-1:0]  wq_data  [0:NB-1];
+    for (genvar k = 0; k < NB; k++) begin : g_wq
+        if (WR_REG) begin : g_r
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) wq_we[k] <= 1'b0;
+                else        wq_we[k] <= dst_we && (c_dst == 2'(k));
+            end
+            always_ff @(posedge clk) begin
+                wq_be[k]   <= dst_be;
+                wq_addr[k] <= dst_addr;
+                wq_data[k] <= dst_data;
+            end
+        end else begin : g_c
+            assign wq_we[k]   = dst_we && (c_dst == 2'(k));
+            assign wq_be[k]   = dst_be;
+            assign wq_addr[k] = dst_addr;
+            assign wq_data[k] = dst_data;
+        end
+    end
     always_comb begin
         for (int k = 0; k < NB; k++) begin
-            buf_we[k]   = dst_we && (c_dst == 2'(k));
-            buf_be[k]   = dst_be;
-            buf_addr[k] = buf_we[k]                        ? dst_addr :
+            buf_we[k]   = wq_we[k];
+            buf_be[k]   = wq_be[k];
+            buf_addr[k] = buf_we[k]                        ? wq_addr[k] :
                           (c_sken && c_skb == 2'(k))       ? sk_addr  :
                           (c_wsen && c_wsb == 2'(k))       ? w_aptr : a_ptr;
-            buf_wd[k]   = dst_data;
+            buf_wd[k]   = wq_data[k];
         end
         if (in_we) begin
             buf_we[0]   = 1'b1;

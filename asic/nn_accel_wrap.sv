@@ -11,7 +11,8 @@ module nn_accel #(
     parameter int B_AW       = 12,
     parameter int MAX_LAYERS = 64,
     parameter int ACT_TABLES = 8,
-    parameter bit MEM_REG    = 1'b0  // the testbench names it; must be 0
+    parameter bit MEM_REG    = 1'b0, // the testbench names it; must be 0
+    parameter bit WR_REG     = 1'b0  // likewise
 ) (
     input  logic                clk,
     input  logic                rst_n,
@@ -98,4 +99,5 @@ module nn_accel #(
         .clk, .we(bd_we), .be(bd_be), .addr(bd_a), .wdata(bd_d), .rdata(bd_q));
 
     initial if (MEM_REG) $fatal(1, "nn_accel_wrap: the logic block is built without MEM_REG");
+    initial if (WR_REG) $fatal(1, "nn_accel_wrap: the logic block is built without WR_REG");
 endmodule

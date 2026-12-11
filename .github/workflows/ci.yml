@@ -478,6 +478,11 @@ jobs:
           make sim-full PY=python MEM=build/normtest N_FULL=200 MREG=1 WEXT=1 VOBJ=build/obj_mregw
           make sim PY=python MEM=build/restest N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1 MREG=1
           make sim PY=python MEM=build/normtest N=20 LOAD=1 MREG=1
+          # the buffers' writes registered too (WR_REG), as the Tang Mega design has them
+          make sim-full PY=python ARCH=stress N_FULL=1000 WREG=1 VOBJ=build/obj_wreg
+          make sim-full PY=python ARCH=stress N_FULL=1000 WREG=1 MREG=1 VOBJ=build/obj_wreg
+          make sim PY=python MEM=build/lmtest N=40 WREG=1 MREG=1
+          make sim PY=python MEM=build/normtest N=20 WREG=1 MREG=1
 
   # its own job: with these steps lanes32 reached the 45 minutes on a slow
   # runner

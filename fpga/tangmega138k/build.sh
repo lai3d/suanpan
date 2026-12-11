@@ -3,7 +3,7 @@
 # open flow has no DDR3 PHY for this part), here or on another machine.
 #   usage: [NET=build/charlm4-p32] [BAUD=2000000] [W_RING=0] [W_ORG=0] [MREG=1]
 #          [OUT=build/mega] [MEGA_HOST=user@host [MEGA_PORT=22]] [GOWIN=~/gowin/V1.9.12.04]
-#          [GW_OPTS="place_option=2 route_option=2"]   (more set_option lines)
+#          [GW_OPTS="place_option=4"]   (set_option lines; "" for the tool's defaults)
 #          fpga/tangmega138k/build.sh          (run from the repo root)
 # NET is the compiled network's directory (any lanes). W_RING is the weight
 # ring in words: 0 the largest layer rounded up to 1,024, else at least what
@@ -13,6 +13,10 @@
 # directory on the machine that runs them. The tools need a licence
 # (IDE/bin/gwlicense.ini). The DDR3 IP is generated during the build and is
 # not kept in this repository.
+# The placement option is 4 by default: the 32-lane language model meets the
+# 100 MHz user clock with it (100.01 MHz) and misses with the tool's default,
+# 3 (96.9 MHz); the tool has no seed, and a small change to the design moves
+# the result by several MHz either way, so read the line this script prints.
 set -e
 NET=${NET:-build/cnn}
 OUT=${OUT:-build/mega}
@@ -48,7 +52,7 @@ localparam int MEGA_W_ORG = $W_ORG;
 localparam bit MEGA_MREG = 1'b$MREG;
 CFG
 : > $S/opts.tcl
-for o in ${GW_OPTS:-}; do echo "set_option -${o%%=*} ${o#*=}" >> $S/opts.tcl; done
+for o in ${GW_OPTS-place_option=4}; do echo "set_option -${o%%=*} ${o#*=}" >> $S/opts.tcl; done
 cat > $S/run.tcl <<'TCL'
 set root [pwd]
 create_project -name mega -dir . -pn GW5AST-LV138FPG676AC1/I0 -device_version C -force
@@ -104,3 +108,8 @@ echo "network: $NET"
 echo "UART: $BAUD baud ($CPB clocks per bit)"
 echo "weight ring: $W_RING (0: the largest layer rounded up to 1,024 words)"
 echo "bitstream: $OUT/top.fs"
+# the user clock (everything of ours runs on it) and the endpoints that miss
+if [ -f $OUT/timing.tr ]; then
+    grep -A8 "Max Frequency Summary" $OUT/timing.tr | awk '$2 == "clk_x1" {print "user clock: " $4 " (needs " $3 ")"}' | tail -1
+    grep -E "Numbers of (Setup|Hold) Violated Endpoints" $OUT/timing.tr | tail -2 | sed 's/[<>]//g'
+fi
