@@ -758,7 +758,7 @@ loader, layer by layer, from `wseg.hex`, which the compiler now writes next
 to the weights. `make sdram-test` builds a separate bitstream that writes and
 reads back the whole SDRAM (8 MB in 0.08 s); it passes on the board.
 
-**DDR3, for the next board (simulation only).** The Tang Mega 138K Pro's
+**DDR3, for the next board (simulation only): the fetcher.** The Tang Mega 138K Pro's
 DDR3 sits behind Gowin's DDR3 IP, whose user side moves one 256-bit beat per
 100 MHz cycle (3.2 GB/s). `fpga/ddr3_fetch.sv` fills the same weight ring from
 it: it reads beats in layer order and unpacks them, one ring word a cycle. A
@@ -776,6 +776,29 @@ in flight. Every logit matched for the residual test network, the 4-bit test
 network, the language model, and its 4-bit version at 16 lanes, under 40%
 random stalls and read latencies from 1 to 2,000 cycles. 14 deliberate
 mistakes in the fetcher were all caught.
+
+**The Tang Mega 138K Pro design (built, not yet run).** `fpga/tangmega138k/`
+puts that fetcher on the board: `top.sv` is the PLL (the board's 50 MHz to a
+100 MHz reference and the 400 MHz memory clock), Gowin's DDR3 IP and
+`core.sv`, which runs on the IP's 100 MHz user clock and holds the
+accelerator with streamed weights, the fetcher and the Tang Nano's UART
+protocol at 8, 16 or 32 lanes. The UART runs at 2 Mbaud, because 3 Mbaud
+does not divide 100 MHz. A new command, `S`, says whether the DDR3 is
+calibrated; weights sent before that are ignored. Until a result is shown,
+two LEDs show the PLL's lock and the calibration. `make mega-sim
+NET=build/<net>` runs the core with the DDR3 model, and `make mega-top-sim`
+the top level with stand-ins for the PLL and the IP; every logit matches at
+8, 16 and 32 lanes, with the smallest rings, 40% stalls and a read latency
+of 2,000 cycles. Of 20 deliberate mistakes, 18 were caught. `make mega`
+builds the bitstream with Gowin EDA (`MEGA_HOST=user@host` runs it on
+another machine over ssh); the DDR3 IP is generated during the build and is
+not in this repository. The 4-bit character LM at 32 lanes takes 12% of the
+logic, 158 of 340 block RAMs and 29 of 298 DSP blocks. It does not meet
+timing yet: the user clock reaches 72.2 MHz where the IP needs 100 MHz, with
+most of the delay in wires (the residual test network at 8 lanes: 91.5 MHz).
+The tool's stronger placement and routing options made it worse (61.9 MHz).
+The board has not arrived, so calibration, the IP's handshake, the reset
+button's polarity and the UART are all still to be confirmed there.
 
 **Streaming a layer through a ring smaller than it.** A large model's layers
 do not fit on any FPGA: one of Qwen2.5-0.5B's MLP matrices is 4.4 MB at
@@ -1829,7 +1852,8 @@ outputs are written a word at a time, so their channel count is a multiple of
 - `tb/tb_nn_accel.sv` — self-checking testbench.
 - `fpga/` — Tang Nano 20K demo, UART, build script and gate-level simulation
   models; `ddr3_fetch.sv`, the weight fetcher for the next board's DDR3
-  (with `tb/ddr3_model.sv`).
+  (with `tb/ddr3_model.sv`); `fpga/tangmega138k/`, the Tang Mega 138K Pro
+  design round it.
 - `tools/host.py` — host side of the UART interface.
 - `tools/spi_host.py` — host side of the chip's SPI interface, on a
   simulation or on the board (`fpga/uart_spi.sv`, the UART to SPI bridge;
@@ -1880,6 +1904,8 @@ make flash-sim     # SPI flash reader with the flash model
 make gpu-run NET=build/cnn   # the compiled network on a GPU (Linux, Vulkan)
 make asic          # place and route the logic on SKY130 (Docker, 35 minutes)
 make sim DDR3=1 W_RING=1 MEM=build/charlm  # weights from a DDR3 model
+make mega-sim NET=build/charlm4-p32  # the Tang Mega 138K Pro design with that model
+make mega NET=build/charlm4-p32 MEGA_HOST=user@host  # its bitstream (Gowin EDA, Linux)
 
 python tools/host.py --port <serial device> ping
 python tools/host.py --port <serial device> run --n 10000

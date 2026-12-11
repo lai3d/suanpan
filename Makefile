@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan cf-sram chip-precheck chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan cf-sram chip-precheck chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load mega-sim mega-top-sim mega clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -466,6 +466,42 @@ fpga-sim: $(NET)/net_params.vh
 	    $(RTL) $(FPGA_TOP) tb/sdram_model.sv tb/spi_flash_model.sv tb/tb_fpga_top.sv
 	vvp -n build/tb_fpga.vvp +N=$(FPGA_N) | tee build/fpga-sim.log
 	@grep -q "RESULT: PASS" build/fpga-sim.log
+
+# --- Tang Mega 138K Pro (weights in DDR3) -----------------------------------
+# The design without its PLL and DDR3 IP (fpga/tangmega138k/core.sv), with
+# the model of the IP's user side in their place. NET= as above, at any
+# lanes; W_RING= as for `make sim DDR3=1` (1 the largest layer, 0 the
+# smallest ring, unset the wrapper's default), MEGA_MREG=0 without registered
+# memory outputs, DDR3_SEED= / DDR3_STALL= / DDR3_LAT= for the model,
+# DDR3_ORG= for where the weights go.
+# (the memories are the vendor flow's variant, with a write cycle's output X)
+MEGA_RTL := fpga/tangmega138k/sram_sp_gw5a.sv rtl/dot_unit.sv rtl/nn_accel.sv
+MEGA_SRC := fpga/uart.sv fpga/ddr3_fetch.sv fpga/tangmega138k/core.sv
+MEGA_MREG ?= 1
+MEGA_RING = $(if $(filter 1,$(W_RING)),$(shell $(PY) -c "print(max(int(l[-5:], 16) for l in open('$(NET)/wseg.hex').read().split()))"),$(if $(filter 0,$(W_RING)),$(shell $(PY) tools/min_ring.py $(NET)),$(W_RING)))
+MEGA_DEFS = $(if $(W_RING),-DW_RING=$(MEGA_RING)) $(if $(DDR3_ORG),-DW_ORG=$(DDR3_ORG)) $(if $(filter 0,$(MEGA_MREG)),-DNO_MREG)
+mega-sim: $(NET)/net_params.vh
+	iverilog -g2012 -I$(NET) -DSRAM_X $(MEGA_DEFS) -o build/tb_mega.vvp \
+	    $(MEGA_RTL) $(MEGA_SRC) tb/ddr3_model.sv tb/tb_mega_core.sv
+	vvp -n build/tb_mega.vvp +N=$(FPGA_N) $(DDR3ARGS) | tee build/mega-sim.log
+	@grep -q "RESULT: PASS" build/mega-sim.log
+
+# The same with the board's top level (top.sv) round the core, and models of
+# the PLL and of the IP (tb/mega_ip_model.sv).
+mega-top-sim: $(NET)/net_params.vh
+	@mkdir -p build/mega-sim
+	@printf 'localparam int MEGA_CPB = 8;\nlocalparam int MEGA_RX_TIMEOUT = 4000;\nlocalparam int MEGA_W_RING = %s;\nlocalparam int MEGA_W_ORG = %s;\nlocalparam bit MEGA_MREG = 1%sb%s;\n' \
+	    "$(if $(W_RING),$(MEGA_RING),0)" "$(if $(DDR3_ORG),$(DDR3_ORG),0)" "'" "$(MEGA_MREG)" > build/mega-sim/mega_cfg.vh
+	iverilog -g2012 -I$(NET) -Ibuild/mega-sim -DSRAM_X -DMEGA_TOP -o build/tb_mega_top.vvp \
+	    $(MEGA_RTL) $(MEGA_SRC) fpga/tangmega138k/top.sv tb/ddr3_model.sv tb/mega_ip_model.sv tb/tb_mega_core.sv
+	vvp -n build/tb_mega_top.vvp +N=$(FPGA_N) $(DDR3ARGS) | tee build/mega-top-sim.log
+	@grep -q "RESULT: PASS" build/mega-top-sim.log
+
+# The bitstream, with Gowin's own tools (Gowin EDA, Linux): on this machine,
+# or on MEGA_HOST=user@host (MEGA_PORT=) over ssh; see build.sh. About half an
+# hour. -> build/mega/top.fs
+mega: $(NET)/net_params.vh
+	NET=$(NET) MREG=$(MEGA_MREG) $(if $(W_RING),W_RING=$(MEGA_RING)) $(if $(DDR3_ORG),W_ORG=$(DDR3_ORG)) fpga/tangmega138k/build.sh
 
 # SDRAM controller with the SDRAM model, and the board bring-up test, at
 # both clocks the board runs at
