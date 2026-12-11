@@ -136,12 +136,10 @@ module top #(
     localparam int N_OUT    = NET_N_OUT;
     localparam int A_AW     = NET_A_AW;
     // HDMI (compile with -DHDMI, since it adds pins): a frame buffer the host
-    // writes, shown on a monitor; the accelerator knows nothing of it.
-`ifdef HDMI
-    localparam bit HDMI_EN = 1'b1;
-`else
-    localparam bit HDMI_EN = 1'b0;
-`endif
+    // writes, shown on a monitor; the accelerator knows nothing of it. All of
+    // it is inside `ifdef, states included, so that a build without it is the
+    // netlist it was before (two unused states moved the placement, and one
+    // network's clock went from 60.6 to 52.4 MHz).
     localparam int FB_N = 160 * 120;
 
     // ------------------------------------------------- clock and reset
@@ -439,7 +437,10 @@ module top #(
     // ------------------------------------------------------- sequencer
     typedef enum logic [3:0] {
         T_CFG, T_IMG, T_START, T_WAIT, T_REPLY, T_IDLE, T_RX, T_PONG, T_CYC,
-        T_WRX, T_WACK, T_TRX, T_FRX, T_MRX
+        T_WRX, T_WACK, T_TRX
+`ifdef HDMI
+        , T_FRX, T_MRX
+`endif
     } tstate_t;
     tstate_t     tstate;
     logic [11:0] cnt;          // layer index, then input word index
@@ -464,11 +465,13 @@ module top #(
     logic [20:0] up_next;                          // next word to assemble
     assign up_mode = (tstate == T_WRX) || (tstate == T_WACK);
 
-    // the monitor's frame buffer and mode (HDMI)
+`ifdef HDMI
+    // the monitor's frame buffer and mode
     logic        fb_we;
     logic [14:0] fb_wa, fb_n;      // fb_n: bytes of the frame received
     logic [7:0]  fb_wd;
     logic [1:0]  vmode;
+`endif
 
     // UART reply: byte 0 is the class, then N_OUT little-endian int32
     localparam int REPLY_LEN = 1 + 4 * N_OUT;
@@ -528,13 +531,17 @@ module top #(
             up_pend     <= 1'b0;
             up_addr     <= '0;
             up_data     <= '0;
+`ifdef HDMI
             fb_we       <= 1'b0;
             fb_wa       <= '0;
             fb_wd       <= '0;
             fb_n        <= '0;
             vmode       <= '0;
+`endif
         end else begin
+`ifdef HDMI
             fb_we      <= 1'b0;
+`endif
             pixel_v    <= (tstate == T_IMG);
             pixel_addr <= cnt[A_AW-1:0];
             uw_we      <= 1'b0;
@@ -611,13 +618,15 @@ module top #(
                         up_pend <= 1'b0;
                         tcnt    <= '0;
                         tstate  <= T_WRX;
-                    end else if (HDMI_EN && rx_valid && rx_data == "F") begin
+`ifdef HDMI
+                    end else if (rx_valid && rx_data == "F") begin
                         fb_n   <= '0;
                         tcnt   <= '0;
                         tstate <= T_FRX;
-                    end else if (HDMI_EN && rx_valid && rx_data == "M") begin
+                    end else if (rx_valid && rx_data == "M") begin
                         tcnt   <= '0;
                         tstate <= T_MRX;
+`endif
                     end else if (rx_valid && rx_data == "I") begin
                         have_result <= 1'b0;
                         from_uart   <= 1'b1;
@@ -664,6 +673,7 @@ module top #(
                     end
                 end
 
+`ifdef HDMI
                 // a frame for the monitor, a byte a pixel
                 T_FRX: begin
                     tcnt <= tcnt + 1'b1;
@@ -688,6 +698,7 @@ module top #(
                         tstate <= T_IDLE;                // stalled: drop the command
                     end
                 end
+`endif
 
                 T_PONG: if (tx_ready && !tx_valid) begin
                     tx_data  <= "K";
