@@ -547,3 +547,10 @@ jobs:
             make chip-board-sim PY=python CHIP_NET=build/$t N=3
           done
           make chip-board-sim PY=python CHIP_NET=build/lmtest N=20
+
+      - name: HDMI output, its TMDS words decoded (the picture alone, Verilator; the wrapper with it, Icarus), and the small design's bitstream
+        run: |
+          make hdmi-sim
+          make hdmi-test
+          python tools/hdmi_host.py frames
+          make fpga-sim PY=python NET=build/restest HDMI=1 FPGA_N=1

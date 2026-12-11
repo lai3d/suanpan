@@ -90,10 +90,11 @@ def ddim_step(x, v, t, t_prev):
     return np.sqrt(b) * x0 + np.sqrt(1 - b) * eps
 
 
-def sample(v_fn, c, seed=0, steps=STEPS):
+def sample(v_fn, c, seed=0, steps=STEPS, on_step=None):
     """Draw one image per digit in c. v_fn(inputs) maps the model's integer
     input (N, 64, CH) to its prediction (N, 64, 16). Returns the images
-    (N, 32, 32) in [-1, 1] and the inputs of every step, in order."""
+    (N, 32, 32) in [-1, 1] and the inputs of every step, in order.
+    on_step(i, x), if given, is called with the images after step i."""
     c = np.asarray(c)
     x = np.random.default_rng(seed).standard_normal((len(c), SIZE, SIZE))
     ts = schedule(steps)
@@ -103,6 +104,8 @@ def sample(v_fn, c, seed=0, steps=STEPS):
         inputs.append(inp)
         v = unpatch(np.asarray(v_fn(inp), np.float64))
         x = ddim_step(x, v, t, ts[i + 1] if i + 1 < len(ts) else -1)
+        if on_step is not None:
+            on_step(i, x)
     return x, inputs
 
 
