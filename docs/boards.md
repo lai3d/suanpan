@@ -202,6 +202,46 @@ bandwidth (25 GB/s of INT4 weights is about 256 MACs a cycle at 200 MHz; it has
 8 or 16), a DDR controller, the KV cache in DRAM, a streamed layer table with
 wider address fields, INT4 weights, and a USB or PCIe host link.
 
+## For comparison: what a graphics card is made of
+
+The owner's Linux laptop (MacBookPro14,3, 2017), which runs the GPU executor
+and Gowin's tools, has the same three parts as suanpan on a board: a compute
+chip, memory of its own next to it, and a bus to the host. The model names,
+the 4 GB and the PCIe link were read from the machine; the bandwidths and
+the compute figure are from the parts' public specifications, not measured.
+
+```
+┌───────────────────────── MacBookPro14,3 logic board ─────────────────────────┐
+│                                                                              │
+│  ┌──────────────────────────────┐          ┌─────────────────────────────┐   │
+│  │ CPU: Intel Core i7-7820HQ    │          │ GPU: AMD Radeon Pro 560     │   │
+│  │ (Kaby Lake-H, 4 cores)       │  PCIe    │ (Baffin / Polaris 21, 14 nm)│   │
+│  │                              │  3.0 x8  │                             │   │
+│  │  ┌────────────────────────┐  │◄────────►│  1,024 stream processors    │   │
+│  │  │ Integrated GPU:        │  │ 8 GT/s   │  about 1.9 TFLOPS           │   │
+│  │  │ Intel HD Graphics 630  │  │          │                             │   │
+│  │  │ no memory of its own   │  │          └──────────┬──────────────────┘   │
+│  │  └────────────────────────┘  │                     │ GDDR5, 128 bits      │
+│  └───────────┬──────────────────┘                     │ about 100 GB/s       │
+│              │ two channels                           ▼                      │
+│              ▼                              ┌─────────────────────────────┐   │
+│  ┌──────────────────────────────┐           │ 4 GB GDDR5                  │   │
+│  │ 16 GB LPDDR3, about 30 GB/s  │           │ (chips soldered by the GPU) │   │
+│  └──────────────────────────────┘           └─────────────────────────────┘   │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+| | The laptop's graphics card | suanpan on the Tang Mega 138K Pro |
+|---|---|---|
+| Compute chip | Radeon Pro 560 | the accelerator in the GW5AST-138 FPGA |
+| Its own memory | 4 GB GDDR5, about 100 GB/s | 1 GB DDR3, 3.2 GB/s |
+| Bus to the host | PCIe 3.0 x8 | UART at 2 Mbaud (the board has PCIe, unused so far) |
+| Host | the laptop's CPU and 16 GB | a computer running `tools/host.py` |
+
+Decoding a language model reads every weight once per token, so the memory
+row sets the speed: about 100 GB/s against 3.2 GB/s.
+
 ## Risks
 
 - Open DDR on Xilinx 7-series is experimental: openXC7's CI only proves that a
