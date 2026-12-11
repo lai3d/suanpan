@@ -1688,6 +1688,8 @@ is not returned, half the rest is due 60 days before a shuttle's deadline
 and the other half 14 days before it. The one shuttle open now, CI2705,
 plans its tapeout for 2027-05-19 and its delivery for 2027-11-03. Nothing
 has been paid. The design is to be verified on the next FPGA board first.
+[docs/tapeout.md](docs/tapeout.md) compares this with the other ways found
+of getting the chip made.
 
 ## Architecture
 
