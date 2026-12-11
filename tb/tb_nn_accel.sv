@@ -55,6 +55,11 @@ module tb_nn_accel;
 `else
     localparam bit MR         = 1'b0;
 `endif
+`ifdef WREG
+    localparam bit WQ         = 1'b1;   // the buffers' writes registered (WR_REG)
+`else
+    localparam bit WQ         = 1'b0;
+`endif
     localparam int A_AW       = 11;
     localparam int MAX_LAYERS = 64;
     localparam int MAX_N      = 10000;
@@ -119,16 +124,16 @@ module tb_nn_accel;
 `endif
     localparam int RING = `W_RING;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
-               .W_STREAM(1'b1), .W_DEPTH(RING), .MEM_REG(MR)) dut (
+               .W_STREAM(1'b1), .W_DEPTH(RING), .MEM_REG(MR), .WR_REG(WQ)) dut (
 `elsif WEXT
     localparam int RING = (1 << W_AW) - 1;
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .W_EXT(1'b1),
-               .W_DEPTH(RING), .MEM_REG(MR)) dut (
+               .W_DEPTH(RING), .MEM_REG(MR), .WR_REG(WQ)) dut (
 `elsif LOAD
     nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .LOAD(1'b1),
-               .MEM_REG(MR)) dut (
+               .MEM_REG(MR), .WR_REG(WQ)) dut (
 `else
-    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .MEM_REG(MR)) dut (
+    nn_accel #(.P(P), .W_AW(W_AW), .A_AW(A_AW), .MAX_LAYERS(MAX_LAYERS), .MEM_REG(MR), .WR_REG(WQ)) dut (
 `endif
         .clk, .rst_n, .cfg_we, .cfg_addr, .cfg_data, .in_we, .in_addr, .in_data,
         .wl_wait, .wl_layer, .wl_base, .wl_ready, .wl_off, .wl_have, .wl_free,

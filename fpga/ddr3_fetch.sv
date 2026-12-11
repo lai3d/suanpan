@@ -128,7 +128,7 @@ module ddr3_fetch #(
 
     // ---------------------------------------------------------- prefetch
     logic         pf_init;      // pf_seg is that of a new layer: load it
-    logic [20:0]  pf_w, pf_end; // next word to request, end of the segment
+    logic [20:0]  pf_w, pf_rem; // next word to request, words of the segment left
     logic [CW-1:0] pf_cnt;      // words requested
     logic [CW-1:0] wr_cnt;      // words written into the ring
     logic [CW-1:0] cons_cnt;    // first word of the next layer to hand over
@@ -137,21 +137,31 @@ module ddr3_fetch #(
     logic [RING_AW-1:0] wr_ra, cons_ra;
     logic [RING_AW:0]   wr_next, cons_back;
     logic         pf_word, room, credit, issue_rd;
-    logic [20:0]  beat_end;
-    logic [KB:0]  n_b;          // words of the segment in this beat
+    logic [KB:0]  n_b, to_end;  // words of the segment in this beat, words to its end
     logic [KB-1:0] slot0;       // the first of them
-    logic [CW-1:0] ahead;
+    logic [CW-1:0] g_r, slack_r;
 
-    assign pf_word  = pf_w != pf_end;
-    assign beat_end = (K == 1) ? pf_w + 1'b1 : ((pf_w >> KB) + 1'b1) << KB;
-    assign n_b      = (KB+1)'(((pf_end < beat_end) ? pf_end : beat_end) - pf_w);
+    assign pf_word  = pf_rem != 0;
     assign slot0    = (K == 1) ? '0 : KB'(pf_w);
-    // the words the running layer still needs are the oldest in the ring
-    assign ahead    = pf_cnt - free_cnt - CW'(wl_free);
-    // a word counted in wr_cnt is in the ring a cycle later (w_we is registered)
-    assign have     = wr_cnt - free_cnt - CW'(w_we);
-    assign wl_have  = (have >= CW'(1 << 20)) ? '1 : have[19:0];
-    assign room     = ahead + CW'(n_b) <= CW'(RING_WORDS);
+    assign to_end   = (KB+1)'(K) - (KB+1)'(slot0);
+    assign n_b      = (pf_rem < 21'(to_end)) ? pf_rem[KB:0] : to_end;
+    // The words the running layer still needs are the oldest in the ring:
+    // those requested and not yet done with, pf_cnt - free_cnt - wl_free, may
+    // not exceed the ring. The decision to read hangs on it, so it is kept in
+    // registers as the room left, slack_r: exact in pf_cnt, two cycles behind
+    // in free_cnt + wl_free (g_r, which has the ring's length added). That sum
+    // never falls while a layer's words are needed (at a handover it goes
+    // from at most the old layer's end, in the cycle the layer is asked for,
+    // to exactly it; nn_accel clears wl_free only when the last layer is
+    // done), so an old value only shows less room.
+    assign room     = slack_r >= CW'(n_b) && slack_r <= CW'(RING_WORDS);
+    // wl_have is wr_cnt - free_cnt, less a word whose write is still on its
+    // way (w_we is registered: a word counted in wr_cnt is in the ring a cycle
+    // later). It comes from a register, since nn_accel's stall hangs on it:
+    // wr_cnt moves with w_we, so the value for the next cycle is this cycle's
+    // wr_cnt less the next cycle's free_cnt.
+    assign have     = up_mode ? '0
+                    : wr_cnt - ((wl_wait && !wl_ready) ? cons_cnt : free_cnt);
 
     // read FIFO: a tag per read issued, its data when it arrives, in order
     logic [255:0]  fd   [0:FIFO_BEATS-1];
@@ -206,14 +216,18 @@ module ddr3_fetch #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            pf_layer <= '0;  pf_init <= 1'b1;  pf_w <= '0;  pf_end <= '0;
+            pf_layer <= '0;  pf_init <= 1'b1;  pf_w <= '0;  pf_rem <= '0;
             pf_cnt   <= '0;  wr_cnt  <= '0;    cons_cnt <= '0;  free_cnt <= '0;
             wr_ra    <= '0;
             wp_t <= '0;  wp_d <= '0;  rp <= '0;  u_cnt <= '0;
             outstanding <= '0;  discard <= '0;
-            wl_ready <= 1'b0;  wl_off <= '0;
+            wl_ready <= 1'b0;  wl_off <= '0;  wl_have <= '0;
+            g_r <= '0;  slack_r <= '0;
             w_we <= 1'b0;  w_waddr <= '0;  w_wdata <= '0;
         end else begin
+            wl_have  <= (have >= CW'(1 << 20)) ? '1 : have[19:0];
+            g_r      <= free_cnt + CW'(wl_free) + CW'(RING_WORDS);
+            slack_r  <= g_r - pf_cnt - (issue_rd ? CW'(n_b) : '0);
             wl_ready <= 1'b0;
             w_we     <= 1'b0;
             outstanding <= outstanding + 16'(issue_rd) - 16'(rd_data_valid);
@@ -230,13 +244,14 @@ module ddr3_fetch #(
                 // requests
                 if (pf_init) begin
                     pf_w    <= {1'b0, pf_seg[39:20]} + {1'b0, w_org};
-                    pf_end  <= {1'b0, pf_seg[39:20]} + {1'b0, w_org} + {1'b0, pf_seg[19:0]};
+                    pf_rem  <= {1'b0, pf_seg[19:0]};
                     pf_init <= 1'b0;
                 end else if (!pf_word) begin
                     pf_layer <= (pf_layer == n_layers - 1'b1) ? '0 : pf_layer + 1'b1;
                     pf_init  <= 1'b1;
                 end else if (issue_rd) begin
                     pf_w   <= pf_w + 21'(n_b);
+                    pf_rem <= pf_rem - 21'(n_b);
                     pf_cnt <= pf_cnt + CW'(n_b);
                     wp_t   <= wp_t + 1'b1;
                 end

@@ -793,10 +793,18 @@ of 2,000 cycles. Of 20 deliberate mistakes, 18 were caught. `make mega`
 builds the bitstream with Gowin EDA (`MEGA_HOST=user@host` runs it on
 another machine over ssh); the DDR3 IP is generated during the build and is
 not in this repository. The 4-bit character LM at 32 lanes takes 12% of the
-logic, 158 of 340 block RAMs and 29 of 298 DSP blocks. It does not meet
-timing yet: the user clock reaches 72.2 MHz where the IP needs 100 MHz, with
-most of the delay in wires (the residual test network at 8 lanes: 91.5 MHz).
-The tool's stronger placement and routing options made it worse (61.9 MHz).
+logic, 158 of 340 block RAMs and 29 of 298 DSP blocks. It meets
+timing, just: the user clock reaches 100.01 MHz where the IP needs 100 MHz,
+with no setup or hold violation at the tool's slow and fast corners (the
+residual test network at 8 lanes: 100.03 MHz). It was 72.2 MHz at first,
+held there by one path, the fetcher's decision to read, 19 levels of logic;
+that decision now hangs on a registered count of the ring's free words, the
+count of words in the ring that stops the address walk comes from a register
+too, and the buffers' writes go through a register of their own (`WR_REG`).
+After that the result is a matter of placement: the tool has no seed, a
+small change to the design moves it between 82 and 100 MHz, and it is the
+tool's placement option 4, not its default, that gets there (the default:
+96.9 MHz), so there is no margin to speak of.
 The board has not arrived, so calibration, the IP's handshake, the reset
 button's polarity and the UART are all still to be confirmed there.
 

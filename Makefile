@@ -26,6 +26,7 @@ model $(MEM)/weights.hex:
 
 # MREG=1: the memories' outputs registered (nn_accel's MEM_REG), with any
 # of the modes below.
+# WREG=1: the buffers' writes registered (nn_accel's WR_REG), likewise.
 # LOAD=1: nothing preloaded, the testbench writes weights, parameters,
 # activation tables and constant tensors through the host's write port.
 # DDR3=1: weights loaded by fpga/ddr3_fetch.sv from a model of the DDR3 IP
@@ -45,13 +46,13 @@ DDR3SRC = $(if $(filter 1,$(DDR3)),fpga/ddr3_fetch.sv tb/ddr3_model.sv)
 
 # Quick check with Icarus Verilog (N images, default 100).
 sim: $(MEM)/weights.hex
-	iverilog -g2012 $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(if $(MREG),-DMREG) $(SIMDDR3) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(DDR3SRC) $(TB)
+	iverilog -g2012 $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(if $(MREG),-DMREG) $(if $(WREG),-DWREG) $(SIMDDR3) -DLANES=$(LANES) -o build/tb.vvp $(RTL) $(DDR3SRC) $(TB)
 	vvp -n build/tb.vvp +MEM=$(MEM) +N=$(N) $(DDR3ARGS) | tee build/sim.log
 	@grep -q "RESULT: PASS" build/sim.log
 
 # Full 10,000-image test set with Verilator (compiled, much faster).
 sim-full: $(MEM)/weights.hex
-	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(if $(MREG),-DMREG) $(SIMDDR3) -DLANES=$(LANES) \
+	verilator --binary --timing -Wno-fatal -O3 --Mdir $(VOBJ) $(if $(WEXT),-DWEXT) $(if $(LOAD),-DLOAD) $(if $(MREG),-DMREG) $(if $(WREG),-DWREG) $(SIMDDR3) -DLANES=$(LANES) \
 	    --top-module tb_nn_accel -o tb $(RTL) $(DDR3SRC) $(TB) > build/verilator.log 2>&1 \
 	    || (cat build/verilator.log; exit 1)
 	$(VOBJ)/tb +MEM=$(MEM) +N=$(N_FULL) $(DDR3ARGS) | tee $(VOBJ)/sim-full.log
@@ -69,6 +70,7 @@ lint:
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GLOAD=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
+	verilator --lint-only -Wall -Wno-UNUSEDSIGNAL -GP=$(LANES) -GMEM_REG=1 -GWR_REG=1 -GW_EXT=1 -GW_STREAM=1 --top-module nn_accel $(RTL)
 	verilator --lint-only -Wall -GWBITS=$(WBITS) -GRING_WORDS=1000 -GRING_AW=10 --top-module ddr3_fetch fpga/ddr3_fetch.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module uart_spi fpga/uart.sv fpga/uart_spi.sv
 	verilator --lint-only -Wall -Wno-DECLFILENAME --top-module hdmi_core fpga/uart.sv fpga/hdmi.sv fpga/tangnano20k/hdmi_core.sv
@@ -148,7 +150,7 @@ endif
 
 sram-sim: $(MEM)/weights.hex $(SRAM_DEP)
 	@mkdir -p $(SRAM_OUT)
-	iverilog -g2012 -DLANES=$(LANES) $(if $(MREG),-DMREG) -o $(SRAM_OUT)/tb$(LSUF).vvp $(SRAM_SIM) \
+	iverilog -g2012 -DLANES=$(LANES) $(if $(MREG),-DMREG) $(if $(WREG),-DWREG) -o $(SRAM_OUT)/tb$(LSUF).vvp $(SRAM_SIM) \
 	    rtl/dot_unit.sv rtl/nn_accel.sv $(TB) 2> $(SRAM_OUT)/iverilog.log || (cat $(SRAM_OUT)/iverilog.log; exit 1)
 	vvp -n $(SRAM_OUT)/tb$(LSUF).vvp +MEM=$(MEM) +N=$(N) | tee $(SRAM_OUT)/sim.log
 	@grep -q "RESULT: PASS" $(SRAM_OUT)/sim.log
