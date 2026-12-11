@@ -81,12 +81,13 @@ if awk '/DPX9B #\(/ {f = 1; w = ""} f && /BIT_WIDTH_0\(32.d9\)/ {w = 1} f && /^ 
     echo "a split buffer was mapped to 9-bit dual-port block RAM (see build.sh)" >&2; exit 1
 fi
 
+# no stale bitstream after a failed place and route
+rm -f $OUT/top.fs
 nextpnr-himbaechel --json $OUT/top.json --write $OUT/top_pnr.json \
     --device $DEVICE --vopt family=$FAMILY \
     --vopt cst=fpga/tangnano20k/tangnano20k.cst --freq $FREQ > $OUT/pnr.log 2>&1 \
     || { grep -E "^ERROR" $OUT/pnr.log | sort | uniq -c; exit 1; }
 
-rm -f $OUT/top.fs
 gowin_pack -d $FAMILY --mspi_as_gpio -o $OUT/top.fs $OUT/top_pnr.json > $OUT/pack.log 2>&1 \
     || { tail -3 $OUT/pack.log; exit 1; }
 

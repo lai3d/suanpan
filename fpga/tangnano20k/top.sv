@@ -140,6 +140,13 @@ module top #(
     // it is inside `ifdef, states included, so that a build without it is the
     // netlist it was before (two unused states moved the placement, and one
     // network's clock went from 60.6 to 52.4 MHz).
+`ifdef HDMI
+    // 1, and yet kept in the two conditions that use it: without it the same
+    // logic is synthesized another way, and the diffusion build with HDMI,
+    // which fills the device, goes from 59 to 50 MHz for every seed tried
+    // (nextpnr's worst path is then one through the flash reader's reset).
+    localparam bit HDMI_EN = 1'b1;
+`endif
     localparam int FB_N = 160 * 120;
 
     // ------------------------------------------------- clock and reset
@@ -619,11 +626,11 @@ module top #(
                         tcnt    <= '0;
                         tstate  <= T_WRX;
 `ifdef HDMI
-                    end else if (rx_valid && rx_data == "F") begin
+                    end else if (HDMI_EN && rx_valid && rx_data == "F") begin
                         fb_n   <= '0;
                         tcnt   <= '0;
                         tstate <= T_FRX;
-                    end else if (rx_valid && rx_data == "M") begin
+                    end else if (HDMI_EN && rx_valid && rx_data == "M") begin
                         tcnt   <= '0;
                         tstate <= T_MRX;
 `endif
