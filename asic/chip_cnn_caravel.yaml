@@ -19,9 +19,7 @@ CLOCK_PORT: "io_in[8]"
 PNR_SDC_FILE: dir::chip_caravel.sdc
 SIGNOFF_SDC_FILE: dir::chip_caravel.sdc
 RUN_LINTER: false
-# The layout KLayout writes is the one checked. Magic's, read back from the
-# macros' GDS, has several top cells (it does not know some of the SRAM
-# cells' layers), and KLayout's DRC and rendering stop at that.
+# The layout KLayout writes is the one checked, as in asic/chip_cnn.yaml.
 PRIMARY_GDSII_STREAMOUT_TOOL: klayout
 
 # The frame's part, as chipfoundry/caravel_user_project has it for the
@@ -55,9 +53,19 @@ PDN_HPITCH: 180
 # only vccd1 and vssd1 have anything on them here
 ERROR_ON_PDN_VIOLATIONS: false
 
-# Floorplan (um): that of asic/chip_cnn.yaml (see there), moved by
-# (590, 1000) to the frame's right-hand side, where pads 8 to 14 are (the
-# pins of pad 8 are at y = 1,760 and those of pad 14 at 3,353, on x = 2,920).
+# Floorplan (um). The memories are eight of ChipFoundry's CF_SRAM_1024x32
+# (asic/sram_sp_cf.sv; the shuttle does not take the PDK's OpenRAM macros),
+# in two columns of four with the cells between them, on the frame's
+# right-hand side, where pads 8 to 14 are (the pins of pad 8 are at
+# y = 1,760 and those of pad 14 at 3,353, on x = 2,920). A macro's signal
+# pins are all on its lower edge and its supply pins are metal 2 stripes
+# across it; turned a quarter (W: 306.8 x 387.9 um, pins to the right; E:
+# pins to the left) the pins face the cells and the supplies can be
+# reached from above (asic/pdn_caravel.tcl). Each column lies under two
+# stripes of vccd1 and two of vssd1 of the frame's grid (vccd1 at
+# x = 10.52 + 180 k, vssd1 18.6 further on): a macro must have at least
+# one of each over it.
+#
 # The rest of the frame has no rows of cells, except a band 75 um wide
 # along the left, lower and upper edges for the cells at the pins there
 # (asic/caravel_wrap.py's ties and diodes): three obstructions. With rows
@@ -74,9 +82,9 @@ ERROR_ON_PDN_VIOLATIONS: false
 # flip-flops (worst setup slack -6.3 ns, hold -1.8 ns). CTS_OBSTRUCTION_AWARE
 # does not turn this off.
 FP_OBSTRUCTIONS:
-  - [80, 80, 560, 3440]
-  - [580, 80, 2840, 990]
-  - [580, 2990, 2840, 3440]
+  - [80, 80, 1140, 3440]
+  - [1160, 80, 2840, 1360]
+  - [1160, 3090, 2840, 3440]
 PL_TARGET_DENSITY_PCT: 40
 # the pins have cells of their own behind them (asic/caravel_wrap.py)
 DESIGN_REPAIR_BUFFER_INPUT_PORTS: false
@@ -100,33 +108,58 @@ GRT_ADJUSTMENT: 0
 # 1 pins, expected 0") unless it is told to leave them alone.
 RSZ_DONT_TOUCH_RX: '^analog_io\['
 
-PDN_MACRO_CONNECTIONS: ["u_.* vccd1 vssd1 vccd1 vssd1"]
+# The macro's supplies: the array (vpwra), the periphery (vpwrp) and the
+# n-well (vpb) on vccd1, ground and the p-well (vnb) on vssd1. vpwrm is the
+# input of the macro's power switches, which are held off (vpwrac and
+# vpwrpc are tied high in asic/sram_sp_cf.sv), and is on vccd1 as well, as
+# in ChipFoundry's example.
+PDN_CFG: dir::pdn_caravel.tcl
+PDN_MACRO_CONNECTIONS:
+  - "u_.* vccd1 vssd1 vpwra vgnd"
+  - "u_.* vccd1 vssd1 vpwrp vgnd"
+  - "u_.* vccd1 vssd1 vpwrm vgnd"
+  - "u_.* vccd1 vssd1 vpb vnb"
 
+# The macro's files are fetched by `make cf-sram` and copied next to the
+# netlist by asic/chip.sh. Its timing is given at twelve corners; these are
+# the three the flow's nine use.
 MACROS:
-  sky130_sram_2kbyte_1rw1r_32x512_8:
-    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds]
-    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef]
-    vh: [dir::macros/sky130_sram_2kbyte_1rw1r_32x512_8.v]
+  CF_SRAM_1024x32:
+    gds: [dir::ip/CF_SRAM_1024x32/gds/CF_SRAM_1024x32.gds]
+    lef: [dir::ip/CF_SRAM_1024x32/lef/CF_SRAM_1024x32.lef]
+    vh: [dir::macros/CF_SRAM_1024x32.v]
     lib:
-      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib]
+      "*_tt_025C_1v80": [dir::ip/CF_SRAM_1024x32/lib/CF_SRAM_1024x32_tt_180V_25C.lib]
+      "*_ss_100C_1v60": [dir::ip/CF_SRAM_1024x32/lib/CF_SRAM_1024x32_ss_160V_100C.lib]
+      "*_ff_n40C_1v95": [dir::ip/CF_SRAM_1024x32/lib/CF_SRAM_1024x32_ff_195V_n40C.lib]
     instances:
-      u_wmem_r0_c0: {location: [650, 1060], orientation: FS}
-      u_wmem_r0_c1: {location: [1393, 1060], orientation: FS}
-      u_wmem_r1_c0: {location: [2136, 1060], orientation: FS}
-      u_wmem_r1_c1: {location: [650, 1560], orientation: FS}
-  sky130_sram_1kbyte_1rw1r_32x256_8:
-    gds: [pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds]
-    lef: [pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef]
-    vh: [dir::macros/sky130_sram_1kbyte_1rw1r_32x256_8.v]
-    lib:
-      "*": [pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib]
-    instances:
-      u_bmem_r0_c0: {location: [2340, 1560], orientation: N}
-      u_bmem_r0_c1: {location: [2340, 2040], orientation: N}
-      u_bufa_r0_c0: {location: [650, 2522], orientation: N}
-      u_bufa_r0_c1: {location: [1225, 2522], orientation: N}
-      u_bufb_r0_c0: {location: [1800, 2522], orientation: N}
-      u_bufb_r0_c1: {location: [2340, 2522], orientation: N}
+      u_wmem_r0_c0: {location: [1180, 1400], orientation: W}
+      u_wmem_r0_c1: {location: [1180, 1820], orientation: W}
+      u_bmem_r0_c0: {location: [1180, 2240], orientation: W}
+      u_bmem_r0_c1: {location: [1180, 2660], orientation: W}
+      u_bufb_r0_c0: {location: [2300, 1400], orientation: E}
+      u_bufb_r0_c1: {location: [2300, 1820], orientation: E}
+      u_bufa_r0_c0: {location: [2300, 2240], orientation: E}
+      u_bufa_r0_c1: {location: [2300, 2660], orientation: E}
+
+# Magic does not know the macro: its GDS has layers Magic's technology file
+# has no name for, the memory cells break the rules Magic has for logic
+# (5,145 errors in the first layout, "diffusion width" mostly), and where
+# the grid's vias land on the macro's metal 2 supply pins Magic sees them on
+# the metal 2 obstruction the LEF lays over the whole macro (69,174 "illegal
+# overlaps"). ChipFoundry's example turns both checks off for the same
+# reason. Here they do not stop the flow, and asic/chip.sh then runs
+# asic/macro_drc.py, which fails if one of either kind is outside a macro.
+# KLayout's check, with the foundry's rules and the one the shuttle's
+# precheck runs, covers the macros too, and stops the flow as before.
+ERROR_ON_MAGIC_DRC: false
+ERROR_ON_ILLEGAL_OVERLAPS: false
+
+# The detailed router's iterations (64 by default). In the first layout with
+# these macros two shorts were left from the 21st on, and the "stubborn
+# tiles" iterations after the 50th took up to 46 minutes each: 6 h 20 min
+# for a result no better than after one hour.
+DRT_OPT_ITERS: 40
 
 # Antenna repair: with the defaults (3 iterations, 10% margin) two nets were
 # left over the limit after detailed routing; and with these alone one net

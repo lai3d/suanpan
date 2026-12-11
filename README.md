@@ -1585,17 +1585,31 @@ module (`asic/chip_cnn_caravel.yaml`; the pins' places are
 `caravel_user_project`, Apache-2.0). It needs no pads and no seal ring of
 its own, so it starts from the layout without pads, not from the one above.
 
+Its memories are not the ones above either. The shuttle no longer takes
+the PDK's OpenRAM macros (its precheck fails any layout that has one), so
+here the four memories are eight of ChipFoundry's own macro,
+`CF_SRAM_1024x32` (32 bits by 1,024 words, 388 × 307 µm, 0.95 mm² in all
+for the 10 kbyte in use: `asic/sram_sp_cf.sv`, a third `sram_sp`;
+`make sram-plan SRAM=cf SRAM_NET=build/cnn`). That macro is ChipFoundry's,
+licensed for chips made through it, and is not in this repository:
+`make cf-sram` fetches it into `build/ip` with ChipFoundry's `ipm`.
+It takes its inputs and gives its data at the rising edge, so paths
+through it have the whole period, and a write is per bit, so the
+wrapper spreads each byte enable over eight bits.
+
 | | |
 |---|---|
-| Area | 2,920 × 3,520 µm = 10.278 mm², the frame's; the cells and memories are in 2.3 × 2.0 mm of it, towards the right-hand side where their pads are |
+| Area | 2,920 × 3,520 µm = 10.278 mm², the frame's; the cells and memories are in 1.4 × 1.7 mm of it, towards the right-hand side where their pads are |
 | Signals | seven pads: `io[8]` clk, `io[9]` rst_n, `io[10]` sclk, `io[11]` cs_n, `io[12]` mosi, `io[13]` miso, `io[14]` busy. The clock comes in through a pad, not from the management processor |
 | The rest of the frame | not used: 238 outputs (the other pads', the Wishbone port's, the logic analyzer's, the interrupts') are each tied by a cell of their own, the 36 other pads are told not to drive, the 29 analog pins are open, and 367 inputs, all but the clock's, each have a diode |
-| Cells | 74,382 without well taps and fill, 0.589 mm², among them 10,251 timing-repair buffers and 4,231 antenna diodes; the ten memory macros where they were, moved by (590, 1000) µm |
-| Wire | 2.88 m |
-| Worst slack over nine corners | setup 0.71 ns, hold 0.16 ns, at the 12.5 ns clock, which is defined at the clock's pin of the frame |
-| Period the paths allow | 5.96 ns typical, 10.66 ns slow |
-| Supply | the frame's ring and grid of eight nets; the chip is on `vccd1` and `vssd1` alone, worst drop 2.9 mV |
-| Checks | routing, Magic and KLayout design rules, LVS, XOR and antenna: 0 |
+| Cells | 74,353 without well taps and fill, 0.591 mm², among them 10,038 timing-repair buffers and 3,716 antenna diodes |
+| Memories | eight `CF_SRAM_1024x32`, two columns of four turned a quarter so that their pins face the cells between them |
+| Wire | 2.77 m |
+| Worst slack over nine corners | setup 0.71 ns, hold 0.04 ns, at the 12.5 ns clock, which is defined at the clock's pin of the frame |
+| Period the paths allow | 6.21 ns typical, 11.79 ns at the slowest corner |
+| Supply | the frame's ring and grid of eight nets; the chip is on `vccd1` and `vssd1` alone, worst drop 2.1 mV. Each macro has metal 3 stripes of its own between its metal 2 supply pins and the grid's metal 4 (`asic/pdn_caravel.tcl`): 310 vias down and 20 up for `vccd1`, 286 and 18 for `vssd1` |
+| Checks | routing and KLayout design rules, LVS, XOR and antenna: 0. Magic's design rules and overlap check: 0 outside the macros (it does not understand them: 6,866 and 91,484 inside, `asic/macro_drc.py`) |
+| ChipFoundry's precheck | all 15 checks pass (`asic/precheck.sh`, run here in ChipFoundry's Docker image: no account, nothing uploaded) |
 
 The routed netlist gives the golden logits on two images through the
 frame's pins (`make chip-caravel-gatesim`), and so does the RTL
@@ -1609,6 +1623,13 @@ The netlist the layout starts from is not synthesized from
 `chip_top`'s netlist, with a buffer at each of the seven pins, the tie
 cells and the diodes, so that the cells and memories stand directly in the
 frame and not in a block inside it.
+
+The first layout with these macros had six of them, the 34 words of
+parameters in flip-flops to save two. That added 8,600 cells, the slowest
+path went through the multiplexer that reads them, the slow corner missed
+by 0.27 ns, and the detailed router spent six hours on two shorts it
+never removed. With the parameters in two macros of their own the same
+flow ends clean in 65 minutes.
 
 Three things about the frame cost a layout each:
 
@@ -1633,24 +1654,40 @@ Three things about the frame cost a layout each:
   2.88 m instead of 3.35 m, and the detailed router still ends without a
   violation.
 
-What this is not: a project handed in. The frame's own check
-(`cf precheck`) needs an account with ChipFoundry and was not run; the
-pads' directions at power-up are set in Caravel's `user_defines.v`
-(8 to 12 inputs to the project, 13 and 14 outputs), which is not in this
-repository; the chip was simulated at the wrapper's pins, not inside
-Caravel with its pads and its processor; and timing is to the wrapper's
-pins, with nothing for the frame's pads and wires outside them. At the
-slow corner 9,917 pins have an edge slower than the flow's 0.75 ns (213
+What this is not: a project handed in. The precheck was run on this
+machine, not by ChipFoundry on a submitted project; the pads' directions
+at power-up (`asic/user_defines.v`: 8 to 12 inputs to the project, 13 and
+14 outputs) passed its check but were not simulated; the chip was
+simulated at the wrapper's pins, not inside Caravel with its pads and its
+processor, and with ChipFoundry's behavioural model of the macro without
+its timing checks; and timing is to the wrapper's pins, with nothing for
+the frame's pads and wires outside them. The hold margin is 0.04 ns, at
+the fast corner, where the layout with the PDK's macros had 0.16. At the
+slow corner 9,757 pins have an edge slower than the flow's 0.75 ns (25
 over the capacitance limit), as in the layouts above, and no fill was
 added: in the frame that is done for the whole die.
 
 ```bash
 make chip-caravel-sim N=2   # chip_top in the wrapper, RTL
+make cf-sram                # ChipFoundry's SRAM macro -> build/ip (needs its ipm: pip install cf-ipm)
 make chip-caravel           # place, route, check: 70 minutes, fits in 8 GB
 asic/report.py build/chip/runs/caravel
-asic/period.sh build/chip/runs/caravel
 make chip-caravel-gatesim CHIP_N=2   # the routed netlist, through the frame's pins
+asic/precheck.sh            # ChipFoundry's precheck, in its Docker image: 20 minutes
 ```
+
+Handing it in, as of 2026-12-11: stopped before the upload, on purpose.
+A draft project exists on ChipFoundry's platform (digital, Caravel, QFN64,
+the seven signals on pads 8 to 14, no shuttle chosen), and a folder with
+the layout and `user_defines.v` is linked to it with their `cf` tool. The
+upload (`cf push`) is refused until a deposit is paid: the platform gives
+an account a place for its files only then. Their terms (2025-11-13): one
+project costs $14,950, which buys the fabrication, 100 QFN parts, 10 of
+them on M.2 cards, and an evaluation board; $500 of it is a deposit that
+is not returned, half the rest is due 60 days before a shuttle's deadline
+and the other half 14 days before it. The one shuttle open now, CI2705,
+plans its tapeout for 2027-05-19 and its delivery for 2027-11-03. Nothing
+has been paid. The design is to be verified on the next FPGA board first.
 
 ## Architecture
 

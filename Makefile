@@ -18,7 +18,7 @@ N_FULL ?= 10000
 # override VOBJ if this checkout lives under one.
 VOBJ ?= build/obj
 
-.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
+.PHONY: sdram-sim sdram-test model sim sim-full wave lint synth test-compiler restest signtest attntest smtest lntest vittest lmtest normtest w4test charlm charlm4 dit lenet5 cifar10 cifar10-ci resnet resnet-ci vit vit-ci fpga fpga-sim fpga-gatesim fpga-load fpga-flash fpga-flash-data flash-sim flash-test gpu gpu-run asic asic-prep asic-sim asic-gatesim sram-sim sram-plan cf-sram chip-precheck chip-sim chip-top-sim chip-prep chip chip-gatesim chip-pads-sim chip-caravel-sim chip-caravel chip-caravel-gatesim chip-pads chip-pads-gatesim chip-finish chip-host-sim test-spi-host chip-board-sim chip-board chip-board-load clean
 
 # Train + quantize the network, export memory images and golden vectors.
 model $(MEM)/weights.hex:
@@ -119,14 +119,41 @@ $(SRAM_OUT)/%.v:
 	@test `grep -c 'mem \[0:RAM_DEPTH-1\]' $@` = 1
 	@test `grep -c 'parameter VERBOSE = 0 ;' $@` = 1
 
-sram-sim: $(MEM)/weights.hex $(SRAM_MODELS)
-	iverilog -g2012 -DLANES=$(LANES) $(if $(MREG),-DMREG) -o $(SRAM_OUT)/tb$(LSUF).vvp asic/sram_sp_sky130.sv $(SRAM_MODELS) \
+# ChipFoundry's SRAM macro for SKY130, CF_SRAM_1024x32, in place of the
+# PDK's (asic/sram_sp_cf.sv): SRAM=cf with `sram-sim`, `sram-plan`,
+# `chip-sim`, `chip-top-sim CHIP_MACROS=1`, `chip-prep`, `chip` and
+# `chip-gatesim`; the chip in the shuttle's frame (`chip-caravel`) always has
+# it, since the shuttle takes no OpenRAM macro. Its files are ChipFoundry's,
+# for chips made there, and are not in this repository: `cf-sram` fetches
+# them into build/ip with ChipFoundry's ipm (pip install cf-ipm, or
+# chipfoundry-cli, which brings it; IPM=<path> if it is not on PATH).
+CF_SRAM     ?= build/ip/CF_SRAM_1024x32
+CF_SRAM_VER ?= v1.2.7
+IPM         ?= ipm
+CF_SRAM_V   := $(CF_SRAM)/hdl/CF_SRAM_1024x32.v $(CF_SRAM)/hdl/beh_models/CF_SRAM_1024x32.tt_180V_25C.v
+cf-sram:
+	$(IPM) install CF_SRAM_1024x32 --version $(CF_SRAM_VER) --ip-root $(CURDIR)/build/ip --ipm-root $(CURDIR)/build/ip/ipm
+$(CF_SRAM_V):
+	@echo "no $(CF_SRAM): run make cf-sram"; exit 1
+# what a simulation on macros compiles: the wrapper, then the macros' models
+# (-Dfunctional: ChipFoundry's model without its timing checks)
+ifeq ($(SRAM),cf)
+SRAM_SIM := -Dfunctional asic/sram_sp_cf.sv $(CF_SRAM_V)
+SRAM_DEP := $(CF_SRAM_V)
+else
+SRAM_SIM  = asic/sram_sp_sky130.sv $(SRAM_MODELS)
+SRAM_DEP  = $(SRAM_MODELS)
+endif
+
+sram-sim: $(MEM)/weights.hex $(SRAM_DEP)
+	@mkdir -p $(SRAM_OUT)
+	iverilog -g2012 -DLANES=$(LANES) $(if $(MREG),-DMREG) -o $(SRAM_OUT)/tb$(LSUF).vvp $(SRAM_SIM) \
 	    rtl/dot_unit.sv rtl/nn_accel.sv $(TB) 2> $(SRAM_OUT)/iverilog.log || (cat $(SRAM_OUT)/iverilog.log; exit 1)
 	vvp -n $(SRAM_OUT)/tb$(LSUF).vvp +MEM=$(MEM) +N=$(N) | tee $(SRAM_OUT)/sim.log
 	@grep -q "RESULT: PASS" $(SRAM_OUT)/sim.log
 
 sram-plan:
-	@$(PY) asic/sram_plan.py --lanes $(LANES) $(if $(SRAM_LEF),--lef $(SRAM_LEF)) $(if $(SRAM_NET),--net $(SRAM_NET))
+	@$(PY) asic/sram_plan.py --lanes $(LANES) $(if $(filter cf,$(SRAM)),--cf,$(if $(SRAM_LEF),--lef $(SRAM_LEF))) $(if $(SRAM_NET),--net $(SRAM_NET))
 
 # The logic and its SRAM macros in one layout. asic/nn_chip.sv is nn_accel
 # with its memories sized to CHIP_NET (by default the MNIST CNN, whose
@@ -149,16 +176,16 @@ CHIP_N   ?= 1
 CHIP_PERIOD ?= 12500
 SPI_HALF ?= 4
 TB_TOP   := tb/tb_chip_top.sv
-chip-sim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
+chip-sim: $(CHIP_NET)/weights.hex $(SRAM_DEP)
 	@mkdir -p $(CHIP_OUT)
-	iverilog -g2012 -DLANES=$(LANES) -DCHIP -I$(CHIP_NET) -o $(CHIP_OUT)/tb.vvp asic/sram_sp_sky130.sv $(SRAM_MODELS) \
+	iverilog -g2012 -DLANES=$(LANES) -DCHIP -I$(CHIP_NET) -o $(CHIP_OUT)/tb.vvp $(SRAM_SIM) \
 	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv $(TB) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb.vvp +MEM=$(CHIP_NET) +N=$(N) | tee $(CHIP_OUT)/sim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/sim.log
 
-chip-top-sim: $(CHIP_NET)/weights.hex $(if $(CHIP_MACROS),$(SRAM_MODELS))
+chip-top-sim: $(CHIP_NET)/weights.hex $(if $(CHIP_MACROS),$(SRAM_DEP))
 	@mkdir -p $(CHIP_OUT)
-	iverilog -g2012 -I$(CHIP_NET) -o $(CHIP_OUT)/tb_top.vvp $(if $(CHIP_MACROS),asic/sram_sp_sky130.sv $(SRAM_MODELS),rtl/sram_sp.sv) \
+	iverilog -g2012 -I$(CHIP_NET) -o $(CHIP_OUT)/tb_top.vvp $(if $(CHIP_MACROS),$(SRAM_SIM),rtl/sram_sp.sv) \
 	    rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb_top.vvp +MEM=$(CHIP_NET) +N=$(N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/top_sim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/top_sim.log
@@ -201,10 +228,10 @@ test-spi-host:
 	$(PY) tests/test_spi_host.py
 
 chip-prep:
-	NET=$(CHIP_NET) PY=$(PY) asic/chip_prep.sh $(CHIP_PERIOD)
+	NET=$(CHIP_NET) PY=$(PY) SRAM=$(SRAM) asic/chip_prep.sh $(CHIP_PERIOD)
 
 chip:
-	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) asic/chip.sh
+	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) SRAM=$(SRAM) asic/chip.sh
 
 # chip_top in its ring of pads (asic/chip_pads.sv, the PDK's sky130_fd_io
 # cells): `chip-pads-sim` runs tb_chip_top through the pads' models (Icarus,
@@ -241,11 +268,16 @@ chip-caravel-sim: $(CHIP_NET)/weights.hex
 chip-caravel:
 	NET=$(CHIP_NET) PY=$(PY) PERIOD=$(CHIP_PERIOD) CARAVEL=1 asic/chip.sh
 
+# ChipFoundry's precheck on that layout, locally, in its Docker image
+# (asic/precheck.sh: 20 minutes on an Apple machine, where x86 is emulated)
+chip-precheck:
+	asic/precheck.sh $(CHIP_OUT)/runs/caravel
+
 CHIP_CARAVEL_NL ?= $(CHIP_OUT)/runs/caravel/final/nl/user_project_wrapper.nl.v
-chip-caravel-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
+chip-caravel-gatesim: $(CHIP_NET)/weights.hex $(CF_SRAM_V)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
-	iverilog -g2012 -DCARAVEL -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_caravel_gl.vvp \
-	    asic/sram_sp_sky130.sv $(SRAM_MODELS) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
+	iverilog -g2012 -DCARAVEL -DGATE -DFUNCTIONAL -Dfunctional -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_caravel_gl.vvp \
+	    $(CF_SRAM_V) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
 	    $(CHIP_CARAVEL_NL) $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb_caravel_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/caravel_gatesim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/caravel_gatesim.log
@@ -269,10 +301,10 @@ chip-pads-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
 	vvp -n $(CHIP_OUT)/tb_pads_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | grep -v -e '^ *$$' -e 'top_vrefcapv2' -e '^ *100$$' | tee $(CHIP_OUT)/pads_gatesim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/pads_gatesim.log
 
-chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_MODELS)
+chip-gatesim: $(CHIP_NET)/weights.hex $(SRAM_DEP)
 	@test -n "$(SKY130_V)" || (echo "no SKY130 cell models: run make asic once, or set SKY130_V"; exit 1)
 	iverilog -g2012 -DGATE -DFUNCTIONAL -DUNIT_DELAY='#1' -I$(CHIP_NET) -o $(CHIP_OUT)/tb_gl.vvp \
-	    asic/sram_sp_sky130.sv $(SRAM_MODELS) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
+	    $(SRAM_SIM) $(SKY130_V)/primitives.v $(SKY130_V)/sky130_fd_sc_hd.v \
 	    $(CHIP_NL) $(TB_TOP) 2> $(CHIP_OUT)/iverilog.log || (cat $(CHIP_OUT)/iverilog.log; exit 1)
 	vvp -n $(CHIP_OUT)/tb_gl.vvp +MEM=$(CHIP_NET) +N=$(CHIP_N) +SPI_HALF=$(SPI_HALF) | tee $(CHIP_OUT)/gatesim.log
 	@grep -q "RESULT: PASS" $(CHIP_OUT)/gatesim.log
