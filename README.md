@@ -888,8 +888,10 @@ through the UART; 42 of 42 deliberate mistakes fail it. `make fpga-sim
 HDMI=1` puts the same monitor on the whole wrapper. On the board the
 diffusion build drew the ten digits with every logit of the 200 inferences
 equal to the golden model's, and all 20 frames were taken (18.3 s in all);
-a monitor on the connector showed the digits 0 to 9. The test pattern and
-the colour mode were not looked at on a monitor.
+a monitor on the connector showed the digits 0 to 9, and a colour frame sent
+with `tools/hdmi_host.py demo` as it was drawn (rings of colour, the white
+frame on all four sides, the corner mark at the top left). The test pattern
+was not looked at on a monitor.
 
 **16 MAC lanes on the board.** The wrapper takes a network compiled for 8
 or 16 lanes (`make fpga NET=build/cifar10-p16 SDRAM=1`): a word is
