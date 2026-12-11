@@ -5,6 +5,8 @@
 # instances.
 #   usage: asic/chip_prep.sh [period_ps]      (run from the repo root)
 #   NET=build/<network>   the network the memories are sized for (default build/cnn)
+#   SRAM=cf               ChipFoundry's CF_SRAM_1024x32 (asic/sram_sp_cf.sv)
+#                         instead of the PDK's OpenRAM macros
 #   output, in build/chip:
 #     chip_top_syn.v     the netlist, mapped the way syn/synth.sh maps
 #     macros.txt         its macro instances: <instance> <macro>
@@ -29,9 +31,27 @@ module $1 (
 endmodule
 END
 }
-bb sky130_sram_1kbyte_1rw1r_8x1024_8 8 10 1
-bb sky130_sram_1kbyte_1rw1r_32x256_8 32 8 4
-bb sky130_sram_2kbyte_1rw1r_32x512_8 32 9 4
+rm -f $OUT/macros/*.v
+if [ "$SRAM" = cf ]; then
+    SRAM_SP=asic/sram_sp_cf.sv
+    MACRO_RE='CF_SRAM_[0-9x]+'
+    cat > $OUT/macros/CF_SRAM_1024x32.v <<END
+(* blackbox *)
+module CF_SRAM_1024x32 (
+    input CLKin, input EN, input R_WB, input [9:0] AD, input [31:0] BEN, input [31:0] DI,
+    output [31:0] DO, input TM, input SM, input WLBI, input WLOFF,
+    input ScanInCC, input ScanInDL, input ScanInDR, output ScanOutCC,
+    input vpwrac, input vpwrpc
+);
+endmodule
+END
+else
+    SRAM_SP=asic/sram_sp_sky130.sv
+    MACRO_RE='sky130_sram_[a-z0-9_]+'
+    bb sky130_sram_1kbyte_1rw1r_8x1024_8 8 10 1
+    bb sky130_sram_1kbyte_1rw1r_32x256_8 32 8 4
+    bb sky130_sram_2kbyte_1rw1r_32x512_8 32 9 4
+fi
 # and the cell asic/sram_sp_sky130.sv puts on each macro's clock
 echo '(* blackbox *) module sky130_fd_sc_hd__clkbuf_16 (input A, output X); endmodule' > $OUT/ckbuf.v
 
@@ -40,14 +60,14 @@ echo '(* blackbox *) module sky130_fd_sc_hd__clkbuf_16 (input A, output X); endm
 # a name without dots or brackets is one no tool has to escape. Their clock
 # buffers (...g_c[0].u_ck) become ck_wmem_r1_c0.
 yosys -q -l $OUT/elab.log -p "
-    read_verilog -sv -I$NET $OUT/macros/*.v $OUT/ckbuf.v asic/sram_sp_sky130.sv rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv
+    read_verilog -sv -I$NET $OUT/macros/*.v $OUT/ckbuf.v $SRAM_SP rtl/dot_unit.sv rtl/nn_accel.sv asic/nn_chip.sv asic/chip_top.sv
     hierarchy -check -top chip_top
     proc; flatten; opt_clean
-    tee -o $OUT/macros_raw.txt select -list t:sky130_sram* t:sky130_fd_sc_hd__clkbuf_16
+    tee -o $OUT/macros_raw.txt select -list t:sky130_sram* t:CF_SRAM* t:sky130_fd_sc_hd__clkbuf_16
     write_rtlil $OUT/chip_top.il
 "
 sed -e 's|^chip_top/||' $OUT/macros_raw.txt | while read -r inst; do
-    new=$(echo "$inst" | sed -e 's/^u_chip\.u_acc\.//' -e 's/^g_[a-z]*\.//' -e 's/\.g_macro\.g_r\[/_r/' -e 's/\]\.g_c\[/_c/' -e 's/\]\.[a-z0-9_.]*g_k\.u$//' -e 's/^u_\(.*\)\]\.u_ck$/ck_\1/')
+    new=$(echo "$inst" | sed -e 's/^u_chip\.u_acc\.//' -e 's/^g_[a-z]*\.//' -e 's/\.g_macro\.g_r\[/_r/' -e 's/\]\.g_c\[/_c/' -e 's/\]\.[a-z0-9_.]*g_k\.u$//' -e 's/\]\.u$//' -e 's/^u_\(.*\)\]\.u_ck$/ck_\1/')
     echo "rename $inst $new"
 done > $OUT/rename.ys
 ! grep -q '[].[]' <<END
@@ -97,7 +117,7 @@ rm $OUT/chip_top_map.v
 sed -i.bak -e 's/^\(  *output\) signed /\1 /' -e 's/^\(  *wire\) signed /\1 /' $OUT/chip_top_syn.v && rm $OUT/chip_top_syn.v.bak
 ! grep -q -E "signed|^ *assign" $OUT/chip_top_syn.v
 # <instance> <macro>, from the netlist itself
-grep -E '^ *sky130_sram_[a-z0-9_]+ ' $OUT/chip_top_syn.v | awk '{print $2, $1}' | sort > $OUT/macros.txt
+grep -E "^ *$MACRO_RE " $OUT/chip_top_syn.v | awk '{print $2, $1}' | sort > $OUT/macros.txt
 test "$(grep -c . $OUT/macros.txt)" = "$(grep -c ' u_[a-z0-9_]*$' $OUT/rename.ys)"
 test "$(grep -c -E '^ *sky130_fd_sc_hd__clkbuf_16 +ck_' $OUT/chip_top_syn.v)" = "$(grep -c . $OUT/macros.txt)"
 grep -E "Chip area|sequential" $OUT/syn_stat_$PERIOD.txt
