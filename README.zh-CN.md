@@ -406,7 +406,9 @@ SDRAM 的读数据在 54 MHz 下于 READ 命令之后 2.5 个周期（下降沿�
 
 `tb_nn_accel` 不需要 FPGA 就能检查同一套机制：`make sim WEXT=1` 以 `W_EXT` 构建加速器，由测试平台扮演加载器，按 `wseg.hex` 逐层加载；编译器现在会把这个文件和权重写在一起。`make sdram-test` 构建一个单独的比特流，把整片 SDRAM 写一遍再读回来核对（8 MB 用 0.08 秒）；它在板上通过了。
 
-**DDR3，给下一块板子用（目前只在仿真里）。** Tang Mega 138K Pro 的 DDR3 接在高云的 DDR3 IP 后面，这个 IP 的用户侧每个 100 MHz 周期传一个 256 位的突发（3.2 GB/s）。`fpga/ddr3_fetch.sv` 用它填同一个权重环：按层的顺序读突发、拆开，每个周期往环里写一个字。权重字可以从 DDR3 的任意一个字开始（`w_org`），所以一段权重可能从突发中间开始。只有读 FIFO 放得下数据时它才发读命令，因为没法让 IP 等一等。它也负责上传权重：把字拼成突发写进去。`tb/ddr3_model.sv` 是 IP 的替身。它是照着 IP 的端口列表和 Sipeed 给这块板子写的 DDR3 测试写的，没有依据高云的文档。它模拟校准、刷新、换行、随机停顿和按顺序返回的读数据，任何违反协议的地方都记为错误。它的时序是估的，最终要以板子为准。`make sim DDR3=1 W_RING=1` 让一个网络经过这两者运行，环和它最大的一层一样大。测试平台把权重上传两次，第二次往后错一个字，此时可能还有读命令在路上。残差测试网络、4 位测试网络、语言模型和它在 16 通道下的 4 位版本，在 40% 的随机停顿和 1 到 2,000 个周期的读延迟下，每个 logit 都一致。在取权重模块里故意放的 14 处错误全部被抓住。
+**DDR3，给下一块板子用（目前只在仿真里）：取权重模块。** Tang Mega 138K Pro 的 DDR3 接在高云的 DDR3 IP 后面，这个 IP 的用户侧每个 100 MHz 周期传一个 256 位的突发（3.2 GB/s）。`fpga/ddr3_fetch.sv` 用它填同一个权重环：按层的顺序读突发、拆开，每个周期往环里写一个字。权重字可以从 DDR3 的任意一个字开始（`w_org`），所以一段权重可能从突发中间开始。只有读 FIFO 放得下数据时它才发读命令，因为没法让 IP 等一等。它也负责上传权重：把字拼成突发写进去。`tb/ddr3_model.sv` 是 IP 的替身。它是照着 IP 的端口列表和 Sipeed 给这块板子写的 DDR3 测试写的，没有依据高云的文档。它模拟校准、刷新、换行、随机停顿和按顺序返回的读数据，任何违反协议的地方都记为错误。它的时序是估的，最终要以板子为准。`make sim DDR3=1 W_RING=1` 让一个网络经过这两者运行，环和它最大的一层一样大。测试平台把权重上传两次，第二次往后错一个字，此时可能还有读命令在路上。残差测试网络、4 位测试网络、语言模型和它在 16 通道下的 4 位版本，在 40% 的随机停顿和 1 到 2,000 个周期的读延迟下，每个 logit 都一致。在取权重模块里故意放的 14 处错误全部被抓住。
+
+**Tang Mega 138K Pro 的设计（已构建，尚未上板）。** `fpga/tangmega138k/` 把这个取权重模块放到板子上：`top.sv` 里是 PLL（把板上的 50 MHz 变成 100 MHz 参考时钟和 400 MHz 内存时钟）、高云的 DDR3 IP 和 `core.sv`；`core.sv` 跑在 IP 的 100 MHz 用户时钟上，包含流式读权重的加速器、取权重模块和 Tang Nano 的串口协议，支持 8、16 或 32 条通道。串口是 2 Mbaud，因为 3 Mbaud 除不尽 100 MHz。新增命令 `S` 回答 DDR3 是否已校准；校准之前发来的权重会被忽略。出结果之前，两个 LED 显示 PLL 锁定和校准完成。`make mega-sim NET=build/<net>` 让核心配合 DDR3 模型运行，`make mega-top-sim` 连顶层一起，PLL 和 IP 用替身；8、16、32 条通道下，在最小的环、40% 的停顿和 2,000 个周期的读延迟下，每个 logit 都一致。故意放的 20 处错误抓住了 18 处。`make mega` 用 Gowin EDA 生成比特流（`MEGA_HOST=user@host` 通过 ssh 在另一台机器上运行）；DDR3 IP 在构建时生成，不在本仓库里。32 条通道的 4 位字符语言模型占 12% 的逻辑、340 块块 RAM 中的 158 块、298 个 DSP 中的 29 个。时序还没过：用户时钟只到 72.2 MHz，而 IP 需要 100 MHz，延迟大部分在走线上（8 条通道的残差测试网络：91.5 MHz）。工具更强的布局布线选项反而更差（61.9 MHz）。板子还没到，所以校准、IP 的握手、复位按键的极性和串口都还要在板上确认。
 
 **让一层流过比它小的环。** 大模型的一层放不进任何一块 FPGA：Qwen2.5-0.5B 的一个 MLP 矩阵按 8 位就有 4.4 MB，而 138K 的块 RAM 一共只有约 750 KB。打开 `W_STREAM` 后，加速器不再等一整层装好。取权重模块一被问到就把这一层交出去，并报告这一层已经有多少个字进了环（`wl_have`）；下一个要用的权重字还没到，地址遍历就停一个周期。加速器报告它用完了多少个字（`wl_free`），取权重模块把后面的字写在它们上面。只有一个输出像素的层（全连接层，或解码器每次生成一个 token 时的任何一层）按顺序把权重读一遍，所以可以比环长。有多个输出像素的层（卷积、一次输入好几个 token 的提示词）每个像素都要重读一遍权重，所以仍然要整层放进环。`make sim DDR3=1 W_RING=0` 用能工作的最小的环（`tools/min_ring.py`）：字符级语言模型只要 17 个字，而它最大的一层有 1,088 个字。这样每个 logit 也都一致。这么小的环装不下 DDR3 读延迟期间的字，语言模型有三分之一的时间在等权重；环有 64 个字时就完全不用等。层放不进环的模型要做 prefill，就得改循环顺序：每个权重字先乘完所有 token，再换下一个字。在流式逻辑里故意放了 15 处错误，抓住了 13 处。另外两处不会改变结果：一处只是让上传之后的预取晚一点开始；另一处让读和覆盖同一个字的写之间少了一个周期的余量，仿真里的存储器在同一个沿上先读后写，读到的仍是旧值（板上的块 RAM 不一定这样）。
 
@@ -763,7 +765,7 @@ asic/precheck.sh            # ChipFoundry 的预检查，用它的 Docker 镜像
 - `tests/make_residual_net.py`：生成一个随机的小型残差网络，用于 RTL 回归。
 - `tests/test_compiler.py`：编译器的测试。
 - `tb/tb_nn_accel.sv`：自检测试平台。
-- `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）。
+- `fpga/`：Tang Nano 20K 演示工程、串口、构建脚本和门级仿真模型；`ddr3_fetch.sv` 是给下一块板子的 DDR3 用的取权重模块（配合 `tb/ddr3_model.sv`）；`fpga/tangmega138k/` 是围绕它的 Tang Mega 138K Pro 设计。
 - `tools/host.py`：串口接口的主机端。
 - `tools/spi_host.py`：芯片 SPI 接口的主机端，可接仿真或板子（`fpga/uart_spi.sv` 是 UART 转 SPI 的桥；`fpga/tangnano20k/chip_board.sv` 是芯片顶层在板上的封装）。
 - `asic/`：逻辑部分在 SKY130 上的物理设计：`prep.sh` 把逻辑与存储器分开并完成映射，`run.sh` 和 `config.yaml` 运行 LibreLane，`nn_accel_wrap.sv` 把存储器接回去以便仿真，`report.py` 汇总一次运行的结果；`sram_sp_sky130.sv` 是用 PDK 的 SRAM 宏搭出来的存储器，`sram_plan.py` 列出宏和它们的面积；`nn_chip.sv`、`chip_top.sv`（包在它外面的 SPI 从机）、`chip_prep.sh`、`chip.sh` 和 `chip_cnn.yaml` 把逻辑和一个网络的宏放进同一份版图；`chip_pads.sv`、`pads_prep.sh`、`chip_cnn_pads.yaml`、`pad_cfg.tcl` 和 `pdn_cfg.tcl` 再给它加上一圈焊盘；`finish.sh`（`finish_fill.sh`、`finish_gds.py`、`finish_fill.drc`、`finish_report.py`）加上密封环和填充并检查它们（`finish_fill2.py` 是跟着空隙走的填充，`finish_map.py` 画出某一层的密度分布；`finish_slack.tcl`、`finish_wires.py` 和 `finish_trim.py` 让填充避开裕量小的线网，`finish_rc.py` 和 `finish_rc_def.py` 把成品里的填充放进流程的寄生提取）。
@@ -794,6 +796,8 @@ make flash-sim     # SPI 闪存读取器配合闪存模型仿真
 make gpu-run NET=build/cnn   # 在显卡上运行编译好的网络（Linux，Vulkan）
 make asic          # 在 SKY130 上对逻辑做布局布线（Docker，35 分钟）
 make sim DDR3=1 W_RING=1 MEM=build/charlm  # 权重来自 DDR3 模型
+make mega-sim NET=build/charlm4-p32  # Tang Mega 138K Pro 的设计配合这个模型
+make mega NET=build/charlm4-p32 MEGA_HOST=user@host  # 它的比特流（Gowin EDA，Linux）
 
 python tools/host.py --port <串口设备> ping
 python tools/host.py --port <串口设备> run --n 10000

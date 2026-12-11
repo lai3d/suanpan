@@ -41,11 +41,17 @@ Protocol (see fpga/tangnano20k/top.sv):
     'T' + uint16 (LE)        -> 'K'   tok_pos for the following inputs
     'W' + weight words (LE)  -> 'K'   (bitstreams built with SDRAM=1: the
                                        weights go to SDRAM, once per power-up)
+    'S'                      -> one byte (Tang Mega 138K Pro only, see
+                                       fpga/tangmega138k/core.sv): bit 0, the
+                                       DDR3 is calibrated; 'W' is ignored
+                                       until then, and answers 'E' if a word
+                                       was lost on the way to the DDR3
     'N'                      -> as 'I' (standalone mode only: plays the next
                                        image from the flash, like a press of S1)
 
 n_out is the network's output count, read from meta.hex. A word is as many
-bytes as the network has MAC lanes (8 or 16, meta.hex's fifth word).
+bytes as the network has MAC lanes (8 or 16, or 32 on the Tang Mega 138K
+Pro, whose UART runs at 2 Mbaud: --baud 2000000; meta.hex's fifth word).
 
 Standalone mode (bitstreams built with FLASH=1, the default): `flashimg`
 writes the network's weights and its first n test images into flash.bin, in
@@ -144,6 +150,19 @@ def cmd_cycles(args):
         reply = read_cycles(port)
     print_cycles(reply)
     return 0 if reply[0] is not None else 1
+
+
+def cmd_status(args):
+    """The Tang Mega 138K Pro's 'S': is its DDR3 calibrated?"""
+    with open_port(args) as port:
+        port.reset_input_buffer()
+        port.write(b"S")
+        reply = port.read(1)
+    if len(reply) != 1 or reply[0] > 1:
+        print(f"status: FAILED (got {reply!r})")
+        return 1
+    print("status: DDR3", "calibrated" if reply[0] else "not calibrated")
+    return 0 if reply[0] else 1
 
 
 def cmd_weights(args):
@@ -400,7 +419,7 @@ def cmd_frames(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=["ping", "run", "cycles", "weights", "frames", "flashimg",
+    ap.add_argument("command", choices=["ping", "status", "run", "cycles", "weights", "frames", "flashimg",
                                         "listen", "play", "generate", "diffuse"])
     ap.add_argument("--port", help="serial device of the board's USB bridge")
     ap.add_argument("--baud", type=int, default=3_000_000)
@@ -413,7 +432,7 @@ def main():
     args = ap.parse_args()
     if args.command not in ("frames", "flashimg") and not args.port:
         ap.error("--port is required to talk to a board")
-    return {"ping": cmd_ping, "run": cmd_run, "cycles": cmd_cycles,
+    return {"ping": cmd_ping, "status": cmd_status, "run": cmd_run, "cycles": cmd_cycles,
             "weights": cmd_weights, "frames": cmd_frames, "flashimg": cmd_flashimg,
             "listen": cmd_listen, "play": cmd_play, "generate": cmd_generate,
             "diffuse": cmd_diffuse}[args.command](args)

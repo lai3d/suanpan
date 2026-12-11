@@ -251,6 +251,16 @@ jobs:
           make sim PY=python MEM=build/lmtest N=40 DDR3=1 W_RING=0 DDR3_ORG=5
           make sim PY=python LANES=16 MEM=build/charlm4-p16 N=30 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
 
+      # about a minute and a half: the 138K's UART wrapper round the
+      # accelerator and the fetcher, then with the board's top level too
+      - name: Tang Mega 138K Pro design with the DDR3 model (fpga/tangmega138k, RTL simulation)
+        run: |
+          make mega-sim PY=python NET=build/restest
+          make mega-sim PY=python NET=build/restest W_RING=0 DDR3_LAT=2000 DDR3_ORG=5 MEGA_MREG=0
+          make mega-sim PY=python NET=build/lmtest FPGA_N=20 W_RING=0 DDR3_ORG=5
+          make mega-sim PY=python NET=build/w4test-p16 FPGA_N=4 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
+          make mega-top-sim PY=python NET=build/restest
+
   # The gate-level simulation alone takes about 20 minutes, so it runs as a
   # job of its own, in parallel, with its own time limit.
   gatesim:
@@ -446,6 +456,8 @@ jobs:
           make sim PY=python MEM=build/charlm4-p32 LANES=32 N=30 DDR3=1 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
           make sim PY=python MEM=build/charlm4-p32 LANES=32 N=12 DDR3=1 W_RING=0 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=3
           make sim PY=python MEM=build/lmtest-p32 LANES=32 N=40 DDR3=1 W_RING=0 DDR3_ORG=5
+          make mega-sim PY=python NET=build/restest-p32 W_RING=1 DDR3_STALL=40 DDR3_LAT=30 DDR3_ORG=1
+          make mega-sim PY=python NET=build/lmtest-p32 FPGA_N=20 W_RING=0 DDR3_ORG=3
           make synth LANES=32
 
       # here because this job has the most time left
